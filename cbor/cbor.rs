@@ -141,6 +141,46 @@
 //! `#[cbor(tagged)]` for `[variant_index, {field_key: value, ...}]`, or
 //! `#[cbor(key = N)]` on variants for an integer-keyed map.
 //!
+//! Named fields of map-mode variants use text keys by default. Adding
+//! `#[cbor(key = N)]` to any field switches that variant's payload to an
+//! integer-keyed map; every non-skipped field must then have a key:
+//!
+//! ```
+//! # #[cfg(all(feature = "derive", feature = "alloc"))]
+//! # {
+//! use cbor::{Decode, Encode};
+//!
+//! #[derive(Encode, Decode)]
+//! enum Message {
+//!     #[cbor(key = 1)]
+//!     Data {
+//!         #[cbor(key = 0)]
+//!         id: u64,
+//!         #[cbor(key = 1)]
+//!         body: String,
+//!     },
+//! }
+//!
+//! assert_eq!(
+//!     cbor::to_vec(&Message::Data { id: 7, body: "hi".into() }),
+//!     vec![0xa1, 0x01, 0xa2, 0x00, 0x07, 0x01, 0x62, b'h', b'i'],
+//! );
+//! # }
+//! ```
+//!
+//! Map keys are emitted in canonical order by default; use
+//! `#[cbor(declaration_order)]` to keep declaration order. Named map fields
+//! support `#[cbor(skip)]`, `#[cbor(skip_if_none)]` and
+//! `#[cbor(skip_if = "...")]`. Tuple variant payloads are positional arrays:
+//! `#[cbor(skip)]` emits `null` to preserve positions, while conditional
+//! omission is only supported on map fields (named variant fields, tagged
+//! fields and structs).
+//!
+//! Attributes that have no meaning for a representation are rejected at
+//! compile time instead of being silently ignored. For example, `key` is
+//! rejected on array fields and tuple payloads, `index` is rejected in map
+//! modes, and `rename` is rejected where integer keys are emitted.
+//!
 //! # Byte strings
 //!
 //! `Vec<T>` and `&[T]` are CBOR arrays. Annotate a `Vec<u8>`, `&[u8]` or

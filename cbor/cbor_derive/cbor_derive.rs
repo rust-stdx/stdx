@@ -43,11 +43,16 @@ use syn::{
 ///
 /// Field and variant attributes:
 ///
-/// - `#[cbor(key = N)]` — integer map key
-/// - `#[cbor(index = N)]` — explicit array position or variant index
-/// - `#[cbor(rename = "...")]`
+/// - `#[cbor(key = N)]` — integer map key. On a named field of a map or
+///   tagged enum variant, switches that field map to integer keys; every
+///   non-skipped field must then have a key.
+/// - `#[cbor(index = N)]` — explicit array position or variant index. Only
+///   supported by array structs and by array, `index_only` and tagged enums.
+/// - `#[cbor(rename = "...")]` — text key; rejected where integer keys or
+///   positions are used.
 /// - `#[cbor(skip)]`, `#[cbor(default)]`, `#[cbor(default = "path")]`
-/// - `#[cbor(skip_if_none)]`, `#[cbor(skip_if = "path")]`
+/// - `#[cbor(skip_if_none)]`, `#[cbor(skip_if = "path")]` — only supported
+///   on map fields and tagged fields
 /// - `#[cbor(bytes)]` — encode `Vec<u8>`/`&[u8]` as a byte string
 /// - `#[cbor(with = "module")]`, `#[cbor(encode_with = "...")]`,
 ///   `#[cbor(decode_with = "...")]`
@@ -57,6 +62,16 @@ use syn::{
 /// `#[cbor(array)]` for `[variant_index, fields...]`, `#[cbor(index_only)]`
 /// for an integer index, `#[cbor(tagged)]` for `[variant_index, {field_key:
 /// value, ...}]`, or `#[cbor(key = N)]` on variants for an integer-keyed map.
+///
+/// Named fields of map-mode variants use text keys by default. If any field
+/// has `#[cbor(key = N)]`, the variant payload becomes an integer-keyed map
+/// and every non-skipped field must have a key. Map keys are emitted in
+/// canonical order unless `#[cbor(declaration_order)]` is set. `skip`,
+/// `skip_if_none` and `skip_if` are supported on named map fields; tuple
+/// variant payloads are positional arrays where `skip` emits `null`.
+///
+/// Attributes that have no meaning for an enum representation are rejected
+/// at compile time rather than being silently ignored.
 #[proc_macro_derive(Encode, attributes(cbor))]
 pub fn derive_encode(input: TokenStream) -> TokenStream {
     match expand(input.into(), Direction::Encode) {
@@ -76,7 +91,7 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direction {
     Encode,
     Decode,
@@ -372,6 +387,9 @@ fn expand(input: TokenStream2, direction: Direction) -> syn::Result<TokenStream2
             return Err(syn::Error::new(input.ident.span(), "`tagged` requires an enum"));
         }
     }
+    if container.index_only && !matches!(input.data, Data::Enum(_)) {
+        return Err(syn::Error::new(input.ident.span(), "`index_only` requires an enum"));
+    }
     if container.transparent {
         if container.map || container.array {
             return Err(syn::Error::new(
@@ -474,6 +492,24 @@ fn expand_struct(
         return Err(syn::Error::new(input.ident.span(), "`array` cannot be combined with `key`"));
     }
     if array {
+        if container.rename_all.is_some() {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "`rename_all` has no effect on array structs",
+            ));
+        }
+        if container.declaration_order {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "`declaration_order` has no effect on array structs",
+            ));
+        }
+        if container.deny_unknown_fields {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "`deny_unknown_fields` has no effect on array structs",
+            ));
+        }
         for field in &fields {
             if field.attrs.skip_if_none || field.attrs.skip_if.is_some() {
                 return Err(syn::Error::new(
@@ -481,6 +517,19 @@ fn expand_struct(
                     "conditional omission is not supported for array structs; use Option or #[cbor(skip)]",
                 ));
             }
+            if field.attrs.rename.is_some() {
+                return Err(syn::Error::new(field.span, "`rename` is not supported on array struct fields"));
+            }
+        }
+    } else {
+        if has_key && container.rename_all.is_some() {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "`rename_all` has no effect on integer-keyed structs",
+            ));
+        }
+        if let Some(field) = fields.iter().find(|field| field.attrs.index.is_some()) {
+            return Err(syn::Error::new(field.span, "`index` is only supported on array struct fields"));
         }
     }
     if !array && data.fields.iter().any(|f| f.ident.is_none()) && !has_key {
@@ -494,6 +543,170 @@ fn expand_struct(
     } else {
         expand_struct_map(input, container, &fields, direction)
     }
+}
+
+/// Emit a complete map body for `fields` and `keys`.
+///
+/// `access` returns an expression of type `&T` for each field. The result is
+/// `let mut __len ...; e.map(__len)?; ...`, so callers that need a nested map
+/// can emit the outer envelope themselves.
+fn encode_map_fields(
+    container: &ContainerAttrs,
+    fields: &[FieldInfo],
+    keys: &[WireKey],
+    krate: &Path,
+    direction: Direction,
+    access: impl Fn(&FieldInfo) -> TokenStream2,
+) -> syn::Result<TokenStream2> {
+    let mut len_terms = Vec::new();
+    for (field, _) in fields.iter().zip(keys.iter()) {
+        if field.attrs.skip {
+            continue;
+        }
+        len_terms.push(1usize);
+    }
+    let base_len = len_terms.len();
+    let mut len_adjust = Vec::new();
+    let mut body = Vec::new();
+    let order = key_order(keys, container.declaration_order);
+    for &index in &order {
+        let field = &fields[index];
+        let key = &keys[index];
+        if field.attrs.skip {
+            let value = access(field);
+            body.push(quote!(let _ = #value;));
+            continue;
+        }
+        let value = access(field);
+        let key_write = keys_write(krate, key)?;
+        if field.attrs.skip_if_none {
+            len_adjust.push(quote! {
+                if (#value).is_none() { __len -= 1; }
+            });
+            let value_ty = option_inner(&field.ty).unwrap_or(&field.ty);
+            let encode_expr = encode_field_expr(krate, value_ty, &field.attrs, &quote!(__value), direction)?;
+            body.push(quote! {
+                if let ::core::option::Option::Some(__value) = #value {
+                    #key_write
+                    #encode_expr
+                }
+            });
+        } else if let Some(pred) = &field.attrs.skip_if {
+            let encode_expr = encode_field_expr(krate, &field.ty, &field.attrs, &value, direction)?;
+            len_adjust.push(quote! {
+                if #pred(#value) { __len -= 1; }
+            });
+            body.push(quote! {
+                if !#pred(#value) {
+                    #key_write
+                    #encode_expr
+                }
+            });
+        } else {
+            let encode_expr = encode_field_expr(krate, &field.ty, &field.attrs, &value, direction)?;
+            body.push(quote! {
+                #key_write
+                #encode_expr
+            });
+        }
+    }
+    Ok(quote! {
+        let mut __len: usize = #base_len;
+        #(#len_adjust)*
+        e.map(__len)?;
+        #(#body)*
+    })
+}
+
+/// Emit a complete map decode body for `fields` and `keys`.
+///
+/// `ident` returns the local `Option<T>` binding for a field and `construct`
+/// must be an expression that returns `cbor::Result<Self>` (usually `Ok(...)`).
+fn decode_map_fields(
+    container: &ContainerAttrs,
+    fields: &[FieldInfo],
+    keys: &[WireKey],
+    krate: &Path,
+    construct: TokenStream2,
+    ident: impl Fn(&FieldInfo, usize) -> Ident,
+) -> syn::Result<TokenStream2> {
+    let mut declarations = Vec::new();
+    let mut arms = Vec::new();
+    let small = fields.len() <= 128;
+    if small {
+        declarations.push(quote!(let mut __seen: u128 = 0u128;));
+    } else {
+        let n = fields.len();
+        declarations.push(quote!(let mut __seen = [false; #n];));
+    }
+    let has_key = keys.iter().any(|key| matches!(key, WireKey::Int(_)));
+    let all_non_negative = keys.iter().all(|key| match key {
+        WireKey::Int(value) => *value >= 0,
+        _ => true,
+    });
+    for (index, (field, key)) in fields.iter().zip(keys.iter()).enumerate() {
+        let binding = ident(field, index);
+        let ty = &field.ty;
+        declarations.push(quote!(let mut #binding: ::core::option::Option<#ty> = ::core::option::Option::None;));
+        if field.attrs.skip {
+            continue;
+        }
+        let key_match = key_match(krate, key, !all_non_negative)?;
+        let decode_expr = decode_field_expr(krate, &field.ty, &field.attrs, Direction::Decode)?;
+        let seen_check = if small {
+            let flag = quote!(1u128 << #index);
+            quote! {
+                if __seen & #flag != 0 { return Err(#krate::Error::duplicate_key().at(__start)); }
+                __seen |= #flag;
+            }
+        } else {
+            quote! {
+                if __seen[#index] { return Err(#krate::Error::duplicate_key().at(__start)); }
+                __seen[#index] = true;
+            }
+        };
+        arms.push(quote! {
+            #key_match => {
+                #seen_check
+                #binding = ::core::option::Option::Some(#decode_expr);
+            }
+        });
+    }
+    let key_read = if has_key && all_non_negative {
+        quote!(let __key = d.u64()?;)
+    } else if has_key {
+        quote!(let __key = d.i64()?;)
+    } else {
+        quote!(let __key = d.text()?;)
+    };
+    let unknown_arm = if container.deny_unknown_fields {
+        quote!(_ => { return Err(#krate::Error::message("unknown field").at(d.position())); })
+    } else {
+        quote!(_ => { d.skip()?; })
+    };
+    Ok(quote! {
+        #(#declarations)*
+        match d.map()? {
+            ::core::option::Option::Some(__len) => {
+                for _ in 0..__len {
+                    #key_read
+                    match __key {
+                        #(#arms)*
+                        #unknown_arm
+                    }
+                }
+            }
+            ::core::option::Option::None => loop {
+                if d.is_break() { d.read_break()?; break; }
+                #key_read
+                match __key {
+                    #(#arms)*
+                    #unknown_arm
+                }
+            }
+        }
+        #construct
+    })
 }
 
 fn expand_struct_map(
@@ -511,66 +724,17 @@ fn expand_struct_map(
     match direction {
         Direction::Encode => {
             let (impl_generics, ty_generics, where_clause) = encode_generics(input, container, &krate);
-            let mut len_terms = Vec::new();
-            for (field, _) in fields.iter().zip(keys.iter()) {
-                if field.attrs.skip {
-                    continue;
-                }
-                len_terms.push(1usize);
-            }
-            let base_len = len_terms.len();
-            let mut len_adjust = Vec::new();
-            let mut body = Vec::new();
-            let order = key_order(&keys, container.declaration_order);
-            for &index in &order {
-                let field = &fields[index];
-                let key = &keys[index];
-                if field.attrs.skip {
-                    continue;
-                }
+            let map = encode_map_fields(container, fields, &keys, &krate, direction, |field| {
                 let access = field_access(field);
-                let key_write = keys_write(&krate, key)?;
-                if field.attrs.skip_if_none {
-                    len_adjust.push(quote! {
-                        if #access.is_none() { __len -= 1; }
-                    });
-                    let value_ty = option_inner(&field.ty).unwrap_or(&field.ty);
-                    let encode_expr = encode_field_expr(&krate, value_ty, &field.attrs, &quote!(__value), direction)?;
-                    body.push(quote! {
-                        if let ::core::option::Option::Some(__value) = &#access {
-                            #key_write
-                            #encode_expr
-                        }
-                    });
-                } else if let Some(pred) = &field.attrs.skip_if {
-                    let encode_expr = encode_field_expr(&krate, &field.ty, &field.attrs, &quote!(&#access), direction)?;
-                    len_adjust.push(quote! {
-                        if #pred(&#access) { __len -= 1; }
-                    });
-                    body.push(quote! {
-                        if !#pred(&#access) {
-                            #key_write
-                            #encode_expr
-                        }
-                    });
-                } else {
-                    let encode_expr = encode_field_expr(&krate, &field.ty, &field.attrs, &quote!(&#access), direction)?;
-                    body.push(quote! {
-                        #key_write
-                        #encode_expr
-                    });
-                }
-            }
+                quote!(&#access)
+            })?;
             Ok(quote! {
                 impl #impl_generics #krate::Encode for #name #ty_generics #where_clause {
                     fn encode<W: #krate::Write>(&self, e: &mut #krate::Encoder<W>)
                         -> ::core::result::Result<(), W::Error>
                     {
                         #tag_write
-                        let mut __len: usize = #base_len;
-                        #(#len_adjust)*
-                        e.map(__len)?;
-                        #(#body)*
+                        #map
                         Ok(())
                     }
                 }
@@ -579,65 +743,10 @@ fn expand_struct_map(
         Direction::Decode => {
             let (impl_generics, ty_generics, where_clause) = decode_generics(input, container, &krate)?;
             let lifetime = decode_lifetime(input);
-            let mut declarations = Vec::new();
-            let mut arms = Vec::new();
-            let mut init = Vec::new();
-            if fields.len() <= 128 {
-                init.push(quote!(let mut __seen: u128 = 0u128;));
-            } else {
-                let n = fields.len();
-                init.push(quote!(let mut __seen = [false; #n];));
-            }
-            let all_non_negative = keys.iter().all(|key| match key {
-                WireKey::Int(value) => *value >= 0,
-                _ => true,
-            });
-            for (index, (field, key)) in fields.iter().zip(keys.iter()).enumerate() {
-                let ident = field_ident(field, index);
-                let ty = &field.ty;
-                declarations.push(quote!(let mut #ident: ::core::option::Option<#ty> = ::core::option::Option::None;));
-                if field.attrs.skip {
-                    continue;
-                }
-                let key_match = key_match(&krate, key, !all_non_negative)?;
-                let decode_expr = decode_field_expr(&krate, &field.ty, &field.attrs, direction)?;
-                let seen_check = if fields.len() <= 128 {
-                    let flag = quote!(1u128 << #index);
-                    quote! {
-                        if __seen & #flag != 0 { return Err(#krate::Error::duplicate_key().at(__start)); }
-                        __seen |= #flag;
-                    }
-                } else {
-                    quote! {
-                        if __seen[#index] { return Err(#krate::Error::duplicate_key().at(__start)); }
-                        __seen[#index] = true;
-                    }
-                };
-                arms.push(quote! {
-                    #key_match => {
-                        #seen_check
-                        #ident = ::core::option::Option::Some(#decode_expr);
-                    }
-                });
-            }
             let construct = struct_construct(fields, container, &krate)?;
-            let has_key = fields.iter().any(|f| f.attrs.key.is_some());
-            let key_read = if has_key && all_non_negative {
-                quote!(let __key = d.u64()?;)
-            } else if has_key {
-                quote!(let __key = d.i64()?;)
-            } else {
-                quote!(let __key = d.text()?;)
-            };
-            let unknown_arm = if container.deny_unknown_fields {
-                quote!(_ => { return Err(#krate::Error::message("unknown field").at(d.position())); })
-            } else {
-                quote!(_ => { d.skip()?; })
-            };
-            let loop_body = quote! {
-                #(#arms)*
-                #unknown_arm
-            };
+            let body = decode_map_fields(container, fields, &keys, &krate, quote!(Ok(#construct)), |field, index| {
+                field_ident(field, index)
+            })?;
             Ok(quote! {
                 impl #impl_generics #krate::Decode<#lifetime> for #name #ty_generics #where_clause {
                     fn decode(d: &mut #krate::Decoder<#lifetime>) -> #krate::Result<Self> {
@@ -645,26 +754,7 @@ fn expand_struct_map(
                         d.enter_depth()?;
                         let result = (|| {
                             let __start = d.position();
-                            #(#declarations)*
-                            #(#init)*
-                            match d.map()? {
-                                ::core::option::Option::Some(__len) => {
-                                    for _ in 0..__len {
-                                        #key_read
-                                        match __key {
-                                            #loop_body
-                                        }
-                                    }
-                                }
-                                ::core::option::Option::None => loop {
-                                    if d.is_break() { d.read_break()?; break; }
-                                    #key_read
-                                    match __key {
-                                        #loop_body
-                                    }
-                                }
-                            }
-                            Ok(#construct)
+                            #body
                         })();
                         d.leave_depth();
                         result
@@ -781,6 +871,15 @@ fn expand_struct_array(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnumMode {
+    ExternalMap,
+    IntMap,
+    Array,
+    IndexOnly,
+    Tagged,
+}
+
 fn expand_enum(
     input: &DeriveInput,
     container: &ContainerAttrs,
@@ -793,12 +892,27 @@ fn expand_enum(
     let tag_write = container.tag.map(|tag| quote!(e.tag(#tag)?;));
     let tag_read = tag_check(container, &krate);
 
+    if container.index_only && (container.array || container.map || container.tagged) {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "`index_only` cannot be combined with `map`, `array` or `tagged`",
+        ));
+    }
+
+    let mode = if container.index_only {
+        EnumMode::IndexOnly
+    } else if container.tagged {
+        EnumMode::Tagged
+    } else if container.array {
+        EnumMode::Array
+    } else if has_key {
+        EnumMode::IntMap
+    } else {
+        EnumMode::ExternalMap
+    };
+    validate_enum_attributes(container, &variants, mode)?;
+
     if container.index_only {
-        for variant in &variants {
-            if !variant.fields.is_empty() {
-                return Err(syn::Error::new(variant.span, "`index_only` requires unit variants"));
-            }
-        }
         return expand_enum_index_only(input, container, &variants, direction, &krate, &tag_write, &tag_read);
     }
 
@@ -811,6 +925,186 @@ fn expand_enum(
     }
 
     expand_enum_map(input, container, &variants, direction, &krate, &tag_write, &tag_read, has_key)
+}
+
+/// Reject attributes that would otherwise be silently ignored by an enum
+/// representation.
+fn validate_enum_attributes(container: &ContainerAttrs, variants: &[VariantInfo], mode: EnumMode) -> syn::Result<()> {
+    if container.rename_all.is_some() && !enum_has_text_keys(variants, mode)? {
+        let span = variants.first().map(|v| v.span);
+        let error = syn::Error::new(
+            span.unwrap_or_else(Span::call_site),
+            "`rename_all` has no effect on this enum representation",
+        );
+        return Err(error);
+    }
+    if container.declaration_order && matches!(mode, EnumMode::Array | EnumMode::IndexOnly) {
+        let span = variants.first().map(|v| v.span);
+        let error = syn::Error::new(
+            span.unwrap_or_else(Span::call_site),
+            "`declaration_order` is only supported by map and tagged enums",
+        );
+        return Err(error);
+    }
+    if container.deny_unknown_fields && matches!(mode, EnumMode::Array | EnumMode::IndexOnly) {
+        let span = variants.first().map(|v| v.span);
+        let error = syn::Error::new(
+            span.unwrap_or_else(Span::call_site),
+            "`deny_unknown_fields` is only supported by map and tagged enums",
+        );
+        return Err(error);
+    }
+
+    for variant in variants {
+        validate_variant_attributes(&variant.attrs, variant.span, mode)?;
+        let fields = field_infos(&variant.fields)?;
+        let variant_has_key = fields.iter().any(|field| field.attrs.key.is_some());
+        let named = matches!(variant.fields, Fields::Named(_));
+        let single = matches!(&variant.fields, Fields::Unnamed(fields) if fields.unnamed.len() == 1);
+        for field in &fields {
+            validate_enum_field_attributes(&field.attrs, field.span, mode, named, single, variant_has_key)?;
+        }
+    }
+    Ok(())
+}
+
+fn enum_has_text_keys(variants: &[VariantInfo], mode: EnumMode) -> syn::Result<bool> {
+    Ok(match mode {
+        EnumMode::ExternalMap => true,
+        EnumMode::IntMap => {
+            let mut found = false;
+            for variant in variants {
+                if !matches!(variant.fields, Fields::Named(_)) {
+                    continue;
+                }
+                for field in field_infos(&variant.fields)? {
+                    if !field.attrs.skip && field.attrs.key.is_none() {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        }
+        EnumMode::Array | EnumMode::IndexOnly | EnumMode::Tagged => false,
+    })
+}
+
+fn validate_variant_attributes(attrs: &FieldAttrs, span: Span, mode: EnumMode) -> syn::Result<()> {
+    if attrs.key.is_some() && attrs.index.is_some() {
+        return Err(syn::Error::new(span, "`key` and `index` are mutually exclusive"));
+    }
+    if attrs.key.is_some() && mode != EnumMode::IntMap {
+        return Err(syn::Error::new(
+            span,
+            "`key` on variants is only supported by integer-keyed map enums",
+        ));
+    }
+    if attrs.index.is_some() && !matches!(mode, EnumMode::Array | EnumMode::IndexOnly | EnumMode::Tagged) {
+        return Err(syn::Error::new(
+            span,
+            "`index` on variants is only supported by array, index_only and tagged enums",
+        ));
+    }
+    if attrs.rename.is_some() && mode != EnumMode::ExternalMap {
+        return Err(syn::Error::new(
+            span,
+            "`rename` on variants is only supported by externally tagged map enums",
+        ));
+    }
+    let unsupported = [
+        ("skip", attrs.skip),
+        ("default", attrs.default.is_some()),
+        ("skip_if_none", attrs.skip_if_none),
+        ("skip_if", attrs.skip_if.is_some()),
+        ("borrow", attrs.borrow),
+        ("bytes", attrs.bytes),
+        ("with", attrs.with.is_some()),
+        ("encode_with", attrs.encode_with.is_some()),
+        ("decode_with", attrs.decode_with.is_some()),
+    ];
+    for (name, present) in unsupported {
+        if present {
+            return Err(syn::Error::new(span, format!("`{name}` is not supported on enum variants")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_enum_field_attributes(
+    attrs: &FieldAttrs,
+    span: Span,
+    mode: EnumMode,
+    named: bool,
+    single: bool,
+    variant_has_key: bool,
+) -> syn::Result<()> {
+    let reject = |message: &str| Err(syn::Error::new(span, message.to_string()));
+    match mode {
+        EnumMode::ExternalMap | EnumMode::IntMap => {
+            if named {
+                if attrs.index.is_some() {
+                    return reject("`index` on named map fields");
+                }
+                if variant_has_key && attrs.rename.is_some() {
+                    return reject("`rename` on an integer-keyed field");
+                }
+            } else if single {
+                if attrs.key.is_some() {
+                    return reject("`key` on a newtype variant field; use named fields or an embedded struct");
+                }
+                if attrs.index.is_some() {
+                    return reject("`index` on a map variant field");
+                }
+                if attrs.rename.is_some() {
+                    return reject("`rename` on a newtype variant field");
+                }
+                if attrs.skip {
+                    return reject("`skip` on a newtype variant field");
+                }
+                if attrs.skip_if_none || attrs.skip_if.is_some() {
+                    return reject("conditional omission on a newtype variant field");
+                }
+            } else {
+                if attrs.key.is_some() {
+                    return reject("`key` on a tuple variant field");
+                }
+                if attrs.index.is_some() {
+                    return reject("`index` on a map variant field");
+                }
+                if attrs.rename.is_some() {
+                    return reject("`rename` on a tuple variant field");
+                }
+                if attrs.skip_if_none || attrs.skip_if.is_some() {
+                    return reject("conditional omission on a tuple variant payload");
+                }
+            }
+        }
+        EnumMode::Tagged => {
+            if attrs.index.is_some() {
+                return reject("`index` on a tagged field; use `key`");
+            }
+            if attrs.rename.is_some() {
+                return reject("`rename` on a tagged field; use `key`");
+            }
+        }
+        EnumMode::Array => {
+            if attrs.key.is_some() {
+                return reject("`key` on an array enum field");
+            }
+            if attrs.index.is_some() {
+                return reject("`index` on an array enum field");
+            }
+            if attrs.rename.is_some() {
+                return reject("`rename` on an array enum field");
+            }
+            if attrs.skip_if_none || attrs.skip_if.is_some() {
+                return reject("conditional omission on a fixed-position array enum field");
+            }
+        }
+        EnumMode::IndexOnly => {}
+    }
+    Ok(())
 }
 
 /// Integer-keyed map keys for one enum variant's fields.
@@ -868,62 +1162,18 @@ fn expand_enum_tagged(
                     continue;
                 }
 
+                let fields = field_infos(&variant.fields)?;
                 let keys = variant_field_keys(&variant.fields)?;
-                let order = key_order(&keys, container.declaration_order);
-                let total = keys.iter().filter(|key| !matches!(key, WireKey::Skip(_))).count();
-                let mut len_adjust = Vec::new();
-                let mut body = Vec::new();
-                for &position in &order {
-                    let field = variant.fields.iter().nth(position).expect("field position");
-                    let attrs = parse_field(&field.attrs)?;
-                    let binding = &bindings[position];
-                    if attrs.skip {
-                        body.push(quote! {
-                            let _ = #binding;
-                        });
-                        continue;
-                    }
-                    let key_write = keys_write(krate, &keys[position])?;
-                    if attrs.skip_if_none {
-                        len_adjust.push(quote! {
-                            if #binding.is_none() { __len -= 1; }
-                        });
-                        let value_ty = option_inner(&field.ty).unwrap_or(&field.ty);
-                        let encode_expr = encode_field_expr(krate, value_ty, &attrs, &quote!(__value), direction)?;
-                        body.push(quote! {
-                            if let ::core::option::Option::Some(__value) = #binding {
-                                #key_write
-                                #encode_expr
-                            }
-                        });
-                    } else if let Some(pred) = &attrs.skip_if {
-                        let encode_expr = encode_field_expr(krate, &field.ty, &attrs, &quote!(#binding), direction)?;
-                        len_adjust.push(quote! {
-                            if #pred(#binding) { __len -= 1; }
-                        });
-                        body.push(quote! {
-                            if !#pred(#binding) {
-                                #key_write
-                                #encode_expr
-                            }
-                        });
-                    } else {
-                        let encode_expr = encode_field_expr(krate, &field.ty, &attrs, &quote!(#binding), direction)?;
-                        body.push(quote! {
-                            #key_write
-                            #encode_expr
-                        });
-                    }
-                }
+                let map = encode_map_fields(container, &fields, &keys, krate, direction, |field| {
+                    let binding = &bindings[field.position];
+                    quote!(#binding)
+                })?;
 
                 arms.push(quote! {
                     #pattern => {
-                        let mut __len: usize = #total;
-                        #(#len_adjust)*
                         e.array(2)?;
                         e.u64(#index)?;
-                        e.map(__len)?;
-                        #(#body)*
+                        #map
                     }
                 });
             }
@@ -956,79 +1206,15 @@ fn expand_enum_tagged(
                     continue;
                 }
 
+                let fields = field_infos(&variant.fields)?;
                 let keys = variant_field_keys(&variant.fields)?;
-                let all_non_negative = keys.iter().all(|key| match key {
-                    WireKey::Int(value) => *value >= 0,
-                    _ => true,
-                });
-                let key_read = if all_non_negative {
-                    quote!(let __key = d.u64()?;)
-                } else {
-                    quote!(let __key = d.i64()?;)
-                };
-                let small = variant.fields.len() <= 128;
-                let mut declarations = Vec::new();
-                if small {
-                    declarations.push(quote!(let mut __seen: u128 = 0u128;));
-                } else {
-                    let n = variant.fields.len();
-                    declarations.push(quote!(let mut __seen = [false; #n];));
-                }
-                let mut map_arms = Vec::new();
-                for (position, field) in variant.fields.iter().enumerate() {
-                    let binding = format_ident!("__f{position}");
-                    let ty = &field.ty;
-                    let attrs = parse_field(&field.attrs)?;
-                    declarations
-                        .push(quote!(let mut #binding: ::core::option::Option<#ty> = ::core::option::Option::None;));
-                    if attrs.skip {
-                        continue;
-                    }
-                    let key_match = key_match(krate, &keys[position], !all_non_negative)?;
-                    let decode_expr = decode_field_expr(krate, &field.ty, &attrs, direction)?;
-                    let seen_check = if small {
-                        let flag = quote!(1u128 << #position);
-                        quote! {
-                            if __seen & #flag != 0 { return Err(#krate::Error::duplicate_key().at(__start)); }
-                            __seen |= #flag;
-                        }
-                    } else {
-                        quote! {
-                            if __seen[#position] { return Err(#krate::Error::duplicate_key().at(__start)); }
-                            __seen[#position] = true;
-                        }
-                    };
-                    map_arms.push(quote! {
-                        #key_match => {
-                            #seen_check
-                            #binding = ::core::option::Option::Some(#decode_expr);
-                        }
-                    });
-                }
                 let construct = variant_construct(ident, &variant.fields, krate)?;
+                let body = decode_map_fields(container, &fields, &keys, krate, construct, |_, position| {
+                    format_ident!("__f{position}")
+                })?;
                 arms.push(quote! {
                     #index => {
-                        #(#declarations)*
-                        match d.map()? {
-                            ::core::option::Option::Some(__len) => {
-                                for _ in 0..__len {
-                                    #key_read
-                                    match __key {
-                                        #(#map_arms)*
-                                        _ => { d.skip()?; }
-                                    }
-                                }
-                            }
-                            ::core::option::Option::None => loop {
-                                if d.is_break() { d.read_break()?; break; }
-                                #key_read
-                                match __key {
-                                    #(#map_arms)*
-                                    _ => { d.skip()?; }
-                                }
-                            }
-                        }
-                        #construct
+                        #body
                     }
                 });
             }
@@ -1140,7 +1326,7 @@ fn expand_enum_array(
                             body.push(quote!(e.null()?;));
                         } else {
                             let binding = &bindings[i];
-                            body.push(quote!(#krate::Encode::encode(#binding, e)?;));
+                            body.push(encode_field_expr(krate, &field.ty, &attrs, &quote!(#binding), direction)?);
                         }
                     }
                     Ok(quote! {
@@ -1294,44 +1480,38 @@ fn expand_enum_map(
                 let payload = match &variant.fields {
                     Fields::Unit => quote!(e.null()?;),
                     Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                        quote!(#krate::Encode::encode(__f0, e)?;)
+                        let field = &fields.unnamed[0];
+                        let attrs = parse_field(&field.attrs)?;
+                        if attrs.skip {
+                            quote!(e.null()?;)
+                        } else {
+                            encode_field_expr(krate, &field.ty, &attrs, &quote!(__f0), direction)?
+                        }
                     }
                     Fields::Unnamed(fields) => {
                         let len = fields.unnamed.len();
-                        let body = bindings.iter().map(|b| quote!(#krate::Encode::encode(#b, e)?;));
+                        let mut body = Vec::new();
+                        for (i, field) in fields.unnamed.iter().enumerate() {
+                            let attrs = parse_field(&field.attrs)?;
+                            let binding = &bindings[i];
+                            if attrs.skip {
+                                body.push(quote!(e.null()?;));
+                            } else {
+                                body.push(encode_field_expr(krate, &field.ty, &attrs, &quote!(#binding), direction)?);
+                            }
+                        }
                         quote! {
                             e.array(#len)?;
                             #(#body)*
                         }
                     }
-                    Fields::Named(fields) => {
-                        let mut body = Vec::new();
-                        for (i, field) in fields.named.iter().enumerate() {
-                            let attrs = parse_field(&field.attrs)?;
-                            if attrs.skip {
-                                continue;
-                            }
-                            let field_name = attrs
-                                .rename
-                                .clone()
-                                .or_else(|| field.ident.as_ref().map(unraw))
-                                .unwrap();
-                            let field_name = if attrs.rename.is_some() {
-                                field_name
-                            } else {
-                                container.rename_all.map(|r| r.apply(&field_name)).unwrap_or(field_name)
-                            };
-                            let binding = &bindings[i];
-                            body.push(quote! {
-                                e.text(#field_name)?;
-                                #krate::Encode::encode(#binding, e)?;
-                            });
-                        }
-                        let len = body.len();
-                        quote! {
-                            e.map(#len)?;
-                            #(#body)*
-                        }
+                    Fields::Named(_) => {
+                        let fields = field_infos(&variant.fields)?;
+                        let field_keys = map_keys(container, &fields)?;
+                        encode_map_fields(container, &fields, &field_keys, krate, direction, |field| {
+                            let binding = &bindings[field.position];
+                            quote!(#binding)
+                        })?
                     }
                 };
                 arms.push(quote! {
@@ -1523,103 +1703,24 @@ fn decode_variant_payload(
                 #construct
             })
         }
-        Fields::Named(fields) => {
-            let mut declarations = Vec::new();
-            let mut decode_arms = Vec::new();
-            let mut construct_fields = Vec::new();
-            if fields.named.len() <= 128 {
-                declarations.push(quote!(let mut __seen: u128 = 0u128;));
-            } else {
-                let n = fields.named.len();
-                declarations.push(quote!(let mut __seen = [false; #n];));
-            }
-            for (i, field) in fields.named.iter().enumerate() {
-                let field_ident = field.ident.as_ref().unwrap();
-                let binding = format_ident!("__f{i}");
-                let ty = &field.ty;
-                let attrs = parse_field(&field.attrs)?;
-                declarations
-                    .push(quote!(let mut #binding: ::core::option::Option<#ty> = ::core::option::Option::None;));
-                let name = attrs.rename.clone().or_else(|| Some(unraw(field_ident))).unwrap();
-                let name = if attrs.rename.is_some() {
-                    name
-                } else {
-                    container.rename_all.map(|r| r.apply(&name)).unwrap_or(name)
-                };
-                if !attrs.skip {
-                    let decode_expr = decode_field_expr(krate, &field.ty, &attrs, Direction::Decode)?;
-                    let seen_check = if fields.named.len() <= 128 {
-                        let flag = quote!(1u128 << #i);
-                        quote! {
-                            if __seen & #flag != 0 { return Err(#krate::Error::duplicate_key().at(__start)); }
-                            __seen |= #flag;
-                        }
-                    } else {
-                        quote! {
-                            if __seen[#i] { return Err(#krate::Error::duplicate_key().at(__start)); }
-                            __seen[#i] = true;
-                        }
-                    };
-                    decode_arms.push(quote! {
-                        #name => {
-                            #seen_check
-                            #binding = ::core::option::Option::Some(#decode_expr);
-                        }
-                    });
-                }
-                let value = if attrs.skip {
-                    quote!(::core::default::Default::default())
-                } else if attrs.default.is_some() || attrs.skip_if.is_some() {
-                    quote!(#binding.unwrap_or_default())
-                } else if is_option(&field.ty) {
-                    quote!(#binding.unwrap_or(::core::option::Option::None))
-                } else {
-                    quote!(match #binding {
-                        ::core::option::Option::Some(v) => v,
-                        ::core::option::Option::None => return Err(#krate::Error::missing_field(stringify!(#field_ident)).at(d.position())),
-                    })
-                };
-                construct_fields.push(quote!(#field_ident: #value));
-            }
-            let unknown_arm = if container.deny_unknown_fields {
-                quote!(_ => { return Err(#krate::Error::message("unknown field").at(d.position())); })
-            } else {
-                quote!(_ => { d.skip()?; })
-            };
-            Ok(quote! {
-                #(#declarations)*
-                let mut __i = 0usize;
-                match d.map()? {
-                    ::core::option::Option::Some(__len) => {
-                        for _ in 0..__len {
-                            let __key = d.text()?;
-                            match __key {
-                                #(#decode_arms)*
-                                #unknown_arm
-                            }
-                            __i += 1;
-                        }
-                    }
-                    ::core::option::Option::None => loop {
-                        if d.is_break() { d.read_break()?; break; }
-                        let __key = d.text()?;
-                        match __key {
-                            #(#decode_arms)*
-                            #unknown_arm
-                        }
-                        __i += 1;
-                    }
-                }
-                let _ = __i;
-                Ok(Self::#ident { #(#construct_fields),* })
+        Fields::Named(_) => {
+            let fields = field_infos(&variant.fields)?;
+            let keys = map_keys(container, &fields)?;
+            let construct = variant_construct(ident, &variant.fields, krate)?;
+            decode_map_fields(container, &fields, &keys, krate, construct, |_, position| {
+                format_ident!("__f{position}")
             })
         }
     }
 }
 
 fn struct_fields(data: &DataStruct) -> syn::Result<Vec<FieldInfo>> {
+    field_infos(&data.fields)
+}
+
+fn field_infos(fields: &Fields) -> syn::Result<Vec<FieldInfo>> {
     let mut out = Vec::new();
-    for (position, field) in data.fields.iter().enumerate() {
+    for (position, field) in fields.iter().enumerate() {
         let attrs = parse_field(&field.attrs)?;
         validate_field(&attrs, field)?;
         out.push(FieldInfo {
@@ -1637,6 +1738,9 @@ fn validate_field(attrs: &FieldAttrs, field: &Field) -> syn::Result<()> {
     if attrs.key.is_some() && attrs.index.is_some() {
         return Err(syn::Error::new(field.span(), "`key` and `index` are mutually exclusive"));
     }
+    if attrs.key.is_some() && attrs.rename.is_some() {
+        return Err(syn::Error::new(field.span(), "`key` and `rename` are mutually exclusive"));
+    }
     if attrs.bytes && attrs.with.is_some() {
         return Err(syn::Error::new(field.span(), "`bytes` and `with` are mutually exclusive"));
     }
@@ -1644,6 +1748,21 @@ fn validate_field(attrs: &FieldAttrs, field: &Field) -> syn::Result<()> {
         return Err(syn::Error::new(
             field.span(),
             "`skip` cannot be combined with `default`, `skip_if_none` or `skip_if`",
+        ));
+    }
+    if attrs.skip
+        && (attrs.key.is_some()
+            || attrs.index.is_some()
+            || attrs.rename.is_some()
+            || attrs.borrow
+            || attrs.bytes
+            || attrs.with.is_some()
+            || attrs.encode_with.is_some()
+            || attrs.decode_with.is_some())
+    {
+        return Err(syn::Error::new(
+            field.span(),
+            "`skip` cannot be combined with encoding or decoding attributes",
         ));
     }
     Ok(())
@@ -2079,6 +2198,8 @@ fn variant_construct(ident: &Ident, fields: &Fields, krate: &Path) -> syn::Resul
                 Some(path) => quote!(#binding.unwrap_or_else(|| #path())),
                 None => quote!(#binding.unwrap_or_default()),
             }
+        } else if attrs.skip_if_none || attrs.skip_if.is_some() {
+            quote!(#binding.unwrap_or_default())
         } else if is_option(&field.ty) {
             quote!(#binding.unwrap_or(::core::option::Option::None))
         } else {
@@ -2278,5 +2399,446 @@ mod tests {
             }
         };
         assert!(expand(input.to_token_stream(), Direction::Decode).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod enum_attribute_tests {
+    use quote::quote;
+
+    use super::*;
+
+    fn assert_error(input: TokenStream2, needle: &str) {
+        for direction in [Direction::Encode, Direction::Decode] {
+            let error = expand(input.clone(), direction).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(needle),
+                "direction {direction:?}: expected {needle:?}, got {message:?}"
+            );
+        }
+    }
+
+    fn assert_ok(input: TokenStream2) {
+        for direction in [Direction::Encode, Direction::Decode] {
+            if let Err(error) = expand(input.clone(), direction) {
+                panic!("direction {direction:?} failed: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn named_variant_field_keys_are_accepted_in_both_map_modes() {
+        assert_ok(quote! {
+            enum E {
+                V {
+                    #[cbor(key = 0)]
+                    a: u64,
+                },
+            }
+        });
+        assert_ok(quote! {
+            enum E {
+                #[cbor(key = 4)]
+                V {
+                    #[cbor(key = 0)]
+                    a: u64,
+                },
+            }
+        });
+    }
+
+    #[test]
+    fn all_variants_need_a_key_in_an_integer_keyed_enum() {
+        assert_error(
+            quote! {
+                enum E {
+                    #[cbor(key = 0)]
+                    A,
+                    B,
+                }
+            },
+            "all variants need `key = N`",
+        );
+    }
+
+    #[test]
+    fn named_variant_field_keys_must_be_complete() {
+        assert_error(
+            quote! {
+                enum E {
+                    V {
+                        #[cbor(key = 0)]
+                        a: u64,
+                        b: u64,
+                    },
+                }
+            },
+            "all fields need `key = N`",
+        );
+    }
+
+    #[test]
+    fn key_and_rename_are_mutually_exclusive() {
+        assert_error(
+            quote! {
+                enum E {
+                    V {
+                        #[cbor(key = 0)]
+                        #[cbor(rename = "a")]
+                        a: u64,
+                    },
+                }
+            },
+            "`key` and `rename` are mutually exclusive",
+        );
+    }
+
+    #[test]
+    fn key_and_index_are_mutually_exclusive() {
+        assert_error(
+            quote! {
+                enum E {
+                    V {
+                        #[cbor(key = 0)]
+                        #[cbor(index = 0)]
+                        a: u64,
+                    },
+                }
+            },
+            "`key` and `index` are mutually exclusive",
+        );
+    }
+
+    #[test]
+    fn field_keys_are_rejected_on_array_and_tuple_payloads() {
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                enum E {
+                    V {
+                        #[cbor(key = 0)]
+                        a: u64,
+                    },
+                }
+            },
+            "`key` on an array enum field",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    V(#[cbor(key = 0)] u64),
+                }
+            },
+            "`key` on a newtype variant field",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    V(#[cbor(key = 0)] u64, u64),
+                }
+            },
+            "`key` on a tuple variant field",
+        );
+    }
+
+    #[test]
+    fn variant_key_is_rejected_outside_int_keyed_map_mode() {
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                enum E {
+                    #[cbor(key = 0)]
+                    V,
+                }
+            },
+            "`key` on variants is only supported by integer-keyed map enums",
+        );
+        assert_error(
+            quote! {
+                #[cbor(tagged)]
+                enum E {
+                    #[cbor(key = 0)]
+                    V,
+                }
+            },
+            "`key` on variants is only supported by integer-keyed map enums",
+        );
+    }
+
+    #[test]
+    fn variant_index_is_rejected_in_map_modes() {
+        assert_error(
+            quote! {
+                enum E {
+                    #[cbor(index = 2)]
+                    V,
+                }
+            },
+            "`index` on variants is only supported by array, index_only and tagged enums",
+        );
+    }
+
+    #[test]
+    fn variant_rename_is_only_allowed_with_external_tagging() {
+        assert_error(
+            quote! {
+                #[cbor(tagged)]
+                enum E {
+                    #[cbor(rename = "V")]
+                    V,
+                }
+            },
+            "`rename` on variants is only supported by externally tagged map enums",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    #[cbor(key = 0)]
+                    #[cbor(rename = "V")]
+                    V,
+                }
+            },
+            "`rename` on variants is only supported by externally tagged map enums",
+        );
+    }
+
+    #[test]
+    fn rename_all_requires_an_emitted_text_key() {
+        assert_error(
+            quote! {
+                #[cbor(tagged)]
+                #[cbor(rename_all = "camelCase")]
+                enum E {
+                    V,
+                }
+            },
+            "`rename_all` has no effect on this enum representation",
+        );
+        assert_error(
+            quote! {
+                #[cbor(rename_all = "camelCase")]
+                enum E {
+                    #[cbor(key = 0)]
+                    V {
+                        #[cbor(key = 0)]
+                        a: u64,
+                    },
+                }
+            },
+            "`rename_all` has no effect on this enum representation",
+        );
+    }
+
+    #[test]
+    fn declaration_order_and_deny_unknown_fields_are_rejected_for_positional_arrays() {
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                #[cbor(declaration_order)]
+                enum E {
+                    V,
+                }
+            },
+            "`declaration_order` is only supported by map and tagged enums",
+        );
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                #[cbor(deny_unknown_fields)]
+                enum E {
+                    V,
+                }
+            },
+            "`deny_unknown_fields` is only supported by map and tagged enums",
+        );
+    }
+
+    #[test]
+    fn conditional_omission_is_rejected_for_fixed_position_fields() {
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                enum E {
+                    V(#[cbor(skip_if_none)] Option<u64>),
+                }
+            },
+            "conditional omission on a fixed-position array enum field",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    V(#[cbor(skip_if = "is_zero")] u64, u64),
+                }
+            },
+            "conditional omission on a tuple variant payload",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    V(#[cbor(skip_if = "is_zero")] u64),
+                }
+            },
+            "conditional omission on a newtype variant field",
+        );
+    }
+
+    #[test]
+    fn skip_cannot_be_combined_with_key_or_rename() {
+        assert_error(
+            quote! {
+                enum E {
+                    V {
+                        #[cbor(skip)]
+                        #[cbor(key = 0)]
+                        a: u64,
+                    },
+                }
+            },
+            "`skip` cannot be combined with encoding or decoding attributes",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    V {
+                        #[cbor(skip)]
+                        #[cbor(rename = "a")]
+                        a: u64,
+                    },
+                }
+            },
+            "`skip` cannot be combined with encoding or decoding attributes",
+        );
+    }
+
+    #[test]
+    fn variant_only_attributes_are_rejected() {
+        assert_error(
+            quote! {
+                enum E {
+                    #[cbor(skip)]
+                    V,
+                }
+            },
+            "`skip` is not supported on enum variants",
+        );
+        assert_error(
+            quote! {
+                enum E {
+                    #[cbor(default)]
+                    V,
+                }
+            },
+            "`default` is not supported on enum variants",
+        );
+    }
+
+    #[test]
+    fn struct_attributes_are_validated_against_the_representation() {
+        assert_error(
+            quote! {
+                struct S {
+                    #[cbor(index = 0)]
+                    a: u64,
+                }
+            },
+            "`index` is only supported on array struct fields",
+        );
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                struct S {
+                    #[cbor(rename = "a")]
+                    a: u64,
+                }
+            },
+            "`rename` is not supported on array struct fields",
+        );
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                #[cbor(rename_all = "camelCase")]
+                struct S {
+                    a: u64,
+                }
+            },
+            "`rename_all` has no effect on array structs",
+        );
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                #[cbor(declaration_order)]
+                struct S {
+                    a: u64,
+                }
+            },
+            "`declaration_order` has no effect on array structs",
+        );
+        assert_error(
+            quote! {
+                #[cbor(array)]
+                #[cbor(deny_unknown_fields)]
+                struct S {
+                    a: u64,
+                }
+            },
+            "`deny_unknown_fields` has no effect on array structs",
+        );
+        assert_error(
+            quote! {
+                #[cbor(rename_all = "camelCase")]
+                struct S {
+                    #[cbor(key = 0)]
+                    a: u64,
+                }
+            },
+            "`rename_all` has no effect on integer-keyed structs",
+        );
+        assert_error(
+            quote! {
+                #[cbor(index_only)]
+                struct S {
+                    a: u64,
+                }
+            },
+            "`index_only` requires an enum",
+        );
+    }
+
+    #[test]
+    fn remaining_supported_combinations_still_expand() {
+        assert_ok(quote! {
+            #[cbor(tagged)]
+            enum E {
+                V {
+                    #[cbor(key = 0)]
+                    a: u64,
+                },
+            }
+        });
+        assert_ok(quote! {
+            #[cbor(index_only)]
+            enum E {
+                #[cbor(index = 3)]
+                V,
+            }
+        });
+        assert_ok(quote! {
+            enum E {
+                V {
+                    #[cbor(rename = "a")]
+                    a: u64,
+                },
+            }
+        });
+        assert_ok(quote! {
+            #[cbor(rename_all = "camelCase")]
+            enum E {
+                V {
+                    #[cbor(key = 0)]
+                    a: u64,
+                },
+            }
+        });
     }
 }
