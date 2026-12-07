@@ -473,8 +473,8 @@ fn case_response(case: Case) -> Vec<u8> {
 /// certificate, so nothing has to be signed.
 fn server_config() -> Arc<ServerConfig> {
     let provider = Arc::new(crypto_rustls::default_provider());
-    let key = crypto::p256::SecretKey::generate().expect("generate key");
-    let der = crypto::encoding::pkcs8::encode_p256_pkcs8_der(&key).expect("encode key");
+    let key = crypto::p384::SecretKey::generate().expect("generate key");
+    let der = crypto::encoding::pkcs8::encode_p384_pkcs8_der(&key);
     let signing_key = provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.to_vec())))
