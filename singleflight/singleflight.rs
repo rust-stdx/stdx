@@ -592,7 +592,9 @@ where
 mod test {
     use std::{
         hint::black_box,
+        pin::pin,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::{Context, Poll, Waker},
         time::Duration,
     };
 
@@ -1323,83 +1325,54 @@ mod test {
         assert_eq!(group.in_flight(), 0);
     }
 
-    /// A duplicate waiter with a small `Copy` value must not allocate on the
-    /// heap. The leader still allocates its `Arc<Entry>`.
+    /// Duplicate waiters with a small `Copy` value must not allocate, even
+    /// though they park until the leader publishes its value.
+    ///
+    /// The waiter futures are polled by hand instead of through a runtime:
+    /// `Runtime::block_on` also allocates for tokio's boxed root future and
+    /// its lazily initialised parker, and those costs vary by platform.
     #[test]
     fn duplicate_waiters_do_not_allocate_per_waiter() {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let group = Group::<&'static str, u64>::new();
-        runtime.block_on(group.call_async("warm", || async { 0u64 }));
-
-        let barrier = Arc::new(Barrier::new(6));
-        let release = Arc::new(tokio::sync::Notify::new());
-
-        let group_leader = group.clone();
-        let barrier_leader = barrier.clone();
-        let release_leader = release.clone();
-        let leader = async move {
-            group_leader
-                .call_async("hot", || async move {
-                    barrier_leader.wait().await;
-                    release_leader.notified().await;
-                    7u64
-                })
-                .await
-        };
-        let group_waiter1 = group.clone();
-        let barrier_waiter1 = barrier.clone();
-        let waiter1 = async move {
-            barrier_waiter1.wait().await;
-            group_waiter1.call_async("hot", || async { 99u64 }).await
-        };
-        let group_waiter2 = group.clone();
-        let barrier_waiter2 = barrier.clone();
-        let waiter2 = async move {
-            barrier_waiter2.wait().await;
-            group_waiter2.call_async("hot", || async { 98u64 }).await
-        };
-        let group_waiter3 = group.clone();
-        let barrier_waiter3 = barrier.clone();
-        let waiter3 = async move {
-            barrier_waiter3.wait().await;
-            group_waiter3.call_async("hot", || async { 97u64 }).await
-        };
-        let group_waiter4 = group.clone();
-        let barrier_waiter4 = barrier.clone();
-        let waiter4 = async move {
-            barrier_waiter4.wait().await;
-            group_waiter4.call_async("hot", || async { 96u64 }).await
-        };
-        let barrier_releaser = barrier.clone();
-        let release_releaser = release.clone();
-        let releaser = async move {
-            barrier_releaser.wait().await;
-            tokio::task::yield_now().await;
-            release_releaser.notify_one();
-        };
-
-        let ((), counters) = alloc_counter::measure(|| {
-            runtime.block_on(async {
-                let (leader_call, waiter1, waiter2, waiter3, waiter4, ()) =
-                    tokio::join!(leader, waiter1, waiter2, waiter3, waiter4, releaser);
-                assert_eq!(leader_call.val, 7);
-                for waiter in [waiter1, waiter2, waiter3, waiter4] {
-                    assert_eq!(waiter.val, 7);
-                    assert!(waiter.shared);
-                }
-            });
+        let entry = Arc::new(Entry::<&'static str, u64> {
+            key: "hot",
+            state: Mutex::new(State::Pending),
+            notify: Notify::new(),
         });
 
-        // One allocation for the leader's Arc<Entry>, plus a small fixed amount
-        // of executor/barrier bookkeeping. Crucially, the count must not grow
-        // by one per waiter: four waiters must stay well below five calls.
-        assert!(
-            counters.calls <= 4,
-            "unexpected allocations: {} ({} bytes)",
-            counters.calls,
-            counters.bytes
+        let mut waiters = [
+            pin!(wait_for(&entry)),
+            pin!(wait_for(&entry)),
+            pin!(wait_for(&entry)),
+            pin!(wait_for(&entry)),
+        ];
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let ((), counters) = alloc_counter::measure(|| {
+            // Registering the waits must not touch the heap.
+            for waiter in &mut waiters {
+                assert!(waiter.as_mut().poll(&mut cx).is_pending());
+            }
+
+            *lock(&entry.state) = State::Done(7u64);
+            entry.notify.notify_waiters();
+
+            // Neither must collecting the published value.
+            for waiter in &mut waiters {
+                match waiter.as_mut().poll(&mut cx) {
+                    Poll::Ready(Wait::Done(value)) => assert_eq!(value, 7),
+                    Poll::Ready(Wait::Aborted(_)) | Poll::Pending => {
+                        panic!("waiter did not observe the published value")
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            counters.calls, 0,
+            "four waiters allocated {} times ({} bytes)",
+            counters.calls, counters.bytes
         );
-        assert_eq!(group.in_flight(), 0);
         black_box(&counters);
     }
 
