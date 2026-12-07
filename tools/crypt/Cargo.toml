@@ -16,6 +16,7 @@ path = "crypt.rs"
 
 [dependencies]
 crypto = { path = "../../crypto" }
+padme = { path = "../../padme" }
+random = { path = "../../random", default-features = false, features = ["std"] }
 term = { path = "../../term" }
 zeroize = { path = "../../zeroize", default-features = false, features = ["derive", "alloc"] }
-random = { path = "../../random", features = ["std"] }

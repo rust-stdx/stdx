@@ -1,18 +1,69 @@
+//! Password-based file encryption, as a command-line tool.
+//!
+//! `crypt` encrypts a file with a password and decrypts it again. The file
+//! format is designed so that the encrypted size reveals only a Padmé size
+//! class rather than the exact plaintext length.
+//!
+//! # Usage
+//!
+//! ```text
+//! crypt <encrypt|decrypt> <in> <out>
+//! ```
+//!
+//! The password is read from the terminal without echo. When encrypting it is
+//! requested twice. The input and output paths must differ; both files are
+//! processed in full, so large inputs are held in memory.
+//!
+//! # Scheme
+//!
+//! Encryption draws a fresh 32-byte random nonce seed and derives an Argon2id
+//! root key from the password and a salt derived from that seed. The root key
+//! is expanded with SHAKE256 into domain-separated subkeys for the two AEADs.
+//! The plaintext is padded and then encrypted with AEGIS-256, and the result is
+//! wrapped once more with XChaCha20-Poly1305. Both layers use a distinct,
+//! seed-derived nonce.
+//!
+//! The output file is:
+//!
+//! ```text
+//! nonce_seed (32) || XChaCha20-Poly1305( AEGIS-256( padding_size || plaintext || padding ) )
+//! ```
+//!
+//! `padding_size` is a little-endian `u64` holding the number of padding
+//! bytes. The padding is random data sized so that the plaintext plus padding
+//! region matches [`padme::padded_len`], which hides the exact plaintext
+//! length behind a small number of size classes. Length hiding only concerns
+//! the size; the padding bytes themselves are inside both authenticated layers
+//! and are discarded on decryption.
+//!
+//! # Security notes
+//!
+//! * The password is the only secret. An attacker holding the encrypted file
+//!   can try passwords offline, so use a strong, unique password.
+//! * Argon2id is deliberately expensive (about 1 GiB of memory and 8 passes by
+//!   default) to slow down guessing.
+//! * The tool provides confidentiality and integrity, not deniability: a wrong
+//!   password or a modified file fails authentication instead of producing
+//!   garbled plaintext.
+
 use std::{env, fs, process};
 
-use crypto::{Aead, Xof, aegis::Aegis256X2, chacha::XChaCha20Poly1305, sha3::Shake256};
+use crypto::{Aead, Xof, aegis::Aegis256, chacha::XChaCha20Poly1305, sha3::Shake256};
+use random::{Rng, SystemRng, TryRng};
 use zeroize::{Zeroize, Zeroizing};
 
 const KEY_LENGTH: usize = 32;
 const NONCE_SEED_LENGTH: usize = 32;
+const PADDING_SIZE_LENGTH: usize = size_of::<u64>();
 
 const KDF_INFO_XCHACHA20_POLY1305_KEY: &str = "crypt XChaCha20-Poly1305 key";
 const KDF_INFO_XCHACHA20_POLY1305_NONCE: &str = "crypt XChaCha20-Poly1305 nonce";
 const XCHACHA20_POLY1305_NONCE_LENGTH: usize = 24;
 
-const KDF_INFO_AEGIS256X2_KEY: &str = "crypt AEGIS-256X2 key";
-const KDF_INFO_AEGIS256X2_NONCE: &str = "crypt AEGIS-256X2 nonce";
-const AEGIS256X2_NONCE_LENGTH: usize = 32;
+const KDF_INFO_AEGIS256_KEY: &str = "crypt AEGIS-256 key";
+const KDF_INFO_AEGIS256_NONCE: &str = "crypt AEGIS-256 nonce";
+const AEGIS256_NONCE_LENGTH: usize = 32;
+const AEGIS256_TAG_LENGTH: usize = 32;
 
 const ARGON2_SALT_LENGTH: usize = 32;
 const ARGON2_ITERATIONS: u32 = 8;
@@ -85,10 +136,56 @@ fn production_params() -> crypto::argon2::Params {
     }
 }
 
+/// Pads `plaintext` for the inner encryption layer.
+///
+/// The returned buffer is `padding_size (u64 LE) || plaintext || padding`,
+/// where the padding length comes from [`padme`] and the padding bytes are
+/// random. Returns an error if the padded length cannot be represented.
+fn pad(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let padding_len = padme::padding_len(plaintext.len());
+
+    let total_len = plaintext
+        .len()
+        .checked_add(PADDING_SIZE_LENGTH)
+        .and_then(|len| len.checked_add(padding_len))
+        .ok_or_else(|| "plaintext is too large to pad".to_string())?;
+
+    let mut padded = vec![0u8; total_len];
+    padded[..PADDING_SIZE_LENGTH].copy_from_slice(&(padding_len as u64).to_le_bytes());
+    padded[PADDING_SIZE_LENGTH..PADDING_SIZE_LENGTH + plaintext.len()].copy_from_slice(plaintext);
+
+    random::thread_rng().fill_bytes(&mut padded[PADDING_SIZE_LENGTH + plaintext.len()..]);
+
+    Ok(padded)
+}
+
+/// Strips the padding added by [`pad`].
+///
+/// The AEAD layer has already authenticated the buffer, so the padding
+/// contents are not inspected; only the encoded length is used. Returns an
+/// error if the buffer is too short to contain the size or if the size points
+/// outside the buffer.
+fn unpad(padded: &[u8]) -> Result<&[u8], String> {
+    let header = padded
+        .get(..PADDING_SIZE_LENGTH)
+        .ok_or_else(|| "decrypted data is too short to contain the padding size".to_string())?;
+    let padding_len = u64::from_le_bytes(header.try_into().unwrap());
+    let padding_len =
+        usize::try_from(padding_len).map_err(|_| "decrypted data has an invalid padding size".to_string())?;
+
+    let data_end = padded
+        .len()
+        .checked_sub(padding_len)
+        .filter(|&end| end >= PADDING_SIZE_LENGTH)
+        .ok_or_else(|| "decrypted data has an invalid padding size".to_string())?;
+
+    Ok(&padded[PADDING_SIZE_LENGTH..data_end])
+}
+
 // Returns nonce_seed (32 bytes) || xchacha20_poly1305_ciphertext
 //
 // xchacha20_poly1305_nonce = derive_key(nonce_seed, "...", 24)
-// aegis256x2_nonce         = derive_key(nonce_seed, "...", 32)
+// aegis256_nonce           = derive_key(nonce_seed, "...", 32)
 // argon2_salt              = derive_key(nonce_seed, "...", 32)
 fn encrypt(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     encrypt_with_params(password, plaintext, &production_params())
@@ -96,22 +193,25 @@ fn encrypt(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Encrypt `plaintext` with `password` using explicit Argon2id parameters.
 fn encrypt_with_params(password: &[u8], plaintext: &[u8], params: &crypto::argon2::Params) -> Result<Vec<u8>, String> {
-    let nonce_seed: [u8; NONCE_SEED_LENGTH] = random::random();
+    let mut nonce_seed = [0u8; NONCE_SEED_LENGTH];
+    SystemRng
+        .try_fill_bytes(&mut nonce_seed)
+        .map_err(|error| format!("failed to obtain system entropy: {error}"))?;
 
     let xchacha20_nonce = derive_key::<XCHACHA20_POLY1305_NONCE_LENGTH>(&nonce_seed, KDF_INFO_XCHACHA20_POLY1305_NONCE);
-    let aegis256x2_nonce = derive_key::<AEGIS256X2_NONCE_LENGTH>(&nonce_seed, KDF_INFO_AEGIS256X2_NONCE);
+    let aegis256_nonce = derive_key::<AEGIS256_NONCE_LENGTH>(&nonce_seed, KDF_INFO_AEGIS256_NONCE);
     let argon2_salt = derive_key::<ARGON2_SALT_LENGTH>(&nonce_seed, KDF_INFO_ARGON2_SALT);
 
     let root_key = argon2_derive_key(password, argon2_salt.as_slice(), params)?;
 
-    let aegis256x2_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_AEGIS256X2_KEY);
+    let aegis256_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_AEGIS256_KEY);
     let xchacha20_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_XCHACHA20_POLY1305_KEY);
 
-    // Encrypt inner layer with AEGIS-256X2
-    let aegis = Aegis256X2::<16>::new(&aegis256x2_key);
-    let mut inner_buf = plaintext.to_vec();
+    // Encrypt inner layer with AEGIS-256
+    let aegis = Aegis256::<AEGIS256_TAG_LENGTH>::new(&aegis256_key);
+    let mut inner_buf = pad(plaintext)?;
     let tag = aegis
-        .encrypt_in_place(&mut inner_buf, aegis256x2_nonce.as_slice(), &[])
+        .encrypt_in_place(&mut inner_buf, aegis256_nonce.as_slice(), &[])
         .map_err(|e| e.to_string())?;
     inner_buf.extend_from_slice(tag.as_ref());
 
@@ -142,12 +242,12 @@ fn decrypt_with_params(password: &[u8], ciphertext: &[u8], params: &crypto::argo
     let ciphertext = &ciphertext[NONCE_SEED_LENGTH..];
 
     let xchacha20_nonce = derive_key::<XCHACHA20_POLY1305_NONCE_LENGTH>(nonce_seed, KDF_INFO_XCHACHA20_POLY1305_NONCE);
-    let aegis256x2_nonce = derive_key::<AEGIS256X2_NONCE_LENGTH>(nonce_seed, KDF_INFO_AEGIS256X2_NONCE);
+    let aegis256_nonce = derive_key::<AEGIS256_NONCE_LENGTH>(nonce_seed, KDF_INFO_AEGIS256_NONCE);
     let argon2_salt = derive_key::<ARGON2_SALT_LENGTH>(nonce_seed, KDF_INFO_ARGON2_SALT);
 
     let root_key = argon2_derive_key(password, argon2_salt.as_slice(), params)?;
 
-    let aegis256x2_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_AEGIS256X2_KEY);
+    let aegis256_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_AEGIS256_KEY);
     let xchacha20_key = derive_key::<KEY_LENGTH>(root_key.as_slice(), KDF_INFO_XCHACHA20_POLY1305_KEY);
 
     // Decrypt outer layer with XChaCha20-Poly1305
@@ -156,20 +256,20 @@ fn decrypt_with_params(password: &[u8], ciphertext: &[u8], params: &crypto::argo
         .decrypt(ciphertext, &*xchacha20_nonce, &[])
         .map_err(|e| format!("error decrypting data with XChaCha20-Poly1305: {e}"))?;
 
-    // Decrypt inner layer with AEGIS-256X2
-    if inner_ciphertext.len() < Aegis256X2::<16>::TAG_SIZE {
-        return Err("ciphertext is too short for AEGIS-256X2 tag".to_string());
+    // Decrypt inner layer with AEGIS-256
+    if inner_ciphertext.len() < AEGIS256_TAG_LENGTH {
+        return Err("ciphertext is too short for AEGIS-256 tag".to_string());
     }
 
-    let aegis = Aegis256X2::<16>::new(&aegis256x2_key);
-    let tag_pos = inner_ciphertext.len() - Aegis256X2::<16>::TAG_SIZE;
-    let tag: [u8; 16] = inner_ciphertext[tag_pos..].try_into().unwrap();
+    let aegis = Aegis256::<AEGIS256_TAG_LENGTH>::new(&aegis256_key);
+    let tag_pos = inner_ciphertext.len() - AEGIS256_TAG_LENGTH;
+    let tag: [u8; AEGIS256_TAG_LENGTH] = inner_ciphertext[tag_pos..].try_into().unwrap();
     let mut plaintext_buf = inner_ciphertext[..tag_pos].to_vec();
     aegis
-        .decrypt_in_place(&mut plaintext_buf, aegis256x2_nonce.as_slice(), &[], &tag)
-        .map_err(|_| "error decrypting data with AEGIS-256X2: authentication failed".to_string())?;
+        .decrypt_in_place(&mut plaintext_buf, aegis256_nonce.as_slice(), &[], &tag)
+        .map_err(|_| "error decrypting data with AEGIS-256: authentication failed".to_string())?;
 
-    Ok(plaintext_buf)
+    Ok(unpad(&plaintext_buf)?.to_vec())
 }
 
 fn derive_key<const N: usize>(root_key: &[u8], info: &str) -> Zeroizing<[u8; N]> {
@@ -307,6 +407,35 @@ mod tests {
             String::from_utf8_lossy(&plaintext),
             i
         );
+    }
+
+    #[test]
+    fn test_pad_layout_matches_padme() {
+        for len in [0usize, 1, 2, 3, 7, 8, 15, 16, 31, 32, 100, 1024] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let padded = pad(&data).unwrap_or_else(|e| panic!("error padding {len} bytes: {e}"));
+
+            let expected_padding = padme::padding_len(len);
+            assert_eq!(padded.len(), PADDING_SIZE_LENGTH + padme::padded_len(len), "len {len}");
+
+            let encoded = u64::from_le_bytes(padded[..PADDING_SIZE_LENGTH].try_into().unwrap());
+            assert_eq!(encoded as usize, expected_padding, "len {len}");
+            assert_eq!(&padded[PADDING_SIZE_LENGTH..PADDING_SIZE_LENGTH + len], &data[..], "len {len}");
+
+            let unpadded = unpad(&padded).unwrap_or_else(|e| panic!("error unpadding {len} bytes: {e}"));
+            assert_eq!(unpadded, &data[..], "len {len}");
+        }
+    }
+
+    #[test]
+    fn test_unpad_rejects_invalid_payloads() {
+        assert!(unpad(&[]).is_err());
+        assert!(unpad(&[0u8; PADDING_SIZE_LENGTH - 1]).is_err());
+
+        // Padding size larger than the bytes following the header.
+        let mut padded = 9u64.to_le_bytes().to_vec();
+        padded.extend_from_slice(&[0u8; 8]);
+        assert!(unpad(&padded).is_err());
     }
 
     #[test]
