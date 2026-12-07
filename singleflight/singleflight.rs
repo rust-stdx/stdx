@@ -1331,6 +1331,11 @@ mod test {
     /// The waiter futures are polled by hand instead of through a runtime:
     /// `Runtime::block_on` also allocates for tokio's boxed root future and
     /// its lazily initialised parker, and those costs vary by platform.
+    ///
+    /// On pthread platforms (such as macOS), `std::sync::Mutex` allocates its
+    /// mutex on first lock, so the entry's state mutex and `Notify`'s waiter
+    /// list are locked once before measuring. Linux uses the allocation-free
+    /// futex backend, which is why this warm-up is invisible there.
     #[test]
     fn duplicate_waiters_do_not_allocate_per_waiter() {
         let entry = Arc::new(Entry::<&'static str, u64> {
@@ -1339,14 +1344,21 @@ mod test {
             notify: Notify::new(),
         });
 
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Warm the two mutexes the measurement touches: registering a waiter
+        // locks both `entry.state` and the waiter list inside `Notify`.
+        {
+            let mut warmup = pin!(wait_for(&entry));
+            assert!(warmup.as_mut().poll(&mut cx).is_pending());
+        }
+
         let mut waiters = [
             pin!(wait_for(&entry)),
             pin!(wait_for(&entry)),
             pin!(wait_for(&entry)),
             pin!(wait_for(&entry)),
         ];
-
-        let mut cx = Context::from_waker(Waker::noop());
 
         let ((), counters) = alloc_counter::measure(|| {
             // Registering the waits must not touch the heap.
