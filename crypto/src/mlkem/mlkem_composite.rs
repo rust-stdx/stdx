@@ -1,71 +1,62 @@
-//! Composite ML-KEM-1024 + X25519 hybrid KEM (`MLKEM1024-X25519`).
+//! Composite ML-KEM-1024 hybrids: `MLKEM1024-P384` and `MLKEM1024-X448`.
 //!
-//! This module implements the UG framework from
-//! [draft-irtf-cfrg-hybrid-kems-12]: ML-KEM-1024 is composed with the
-//! Curve25519 nominal group from
-//! [draft-irtf-cfrg-concrete-hybrid-kems-04] using the `UniversalCombiner`.
-//! The construction is inspired by X-Wing, but includes both PQ and
-//! traditional ciphertexts and encapsulation keys in the combiner.
+//! This module implements the CG framework from
+//! [draft-irtf-cfrg-hybrid-kems-12] with the concrete ML-KEM-1024 and
+//! P-384/Curve448 nominal groups. The shared secret is
+//! `SHA3-256(ss_PQ ‖ ss_T ‖ ct_T ‖ ek_T ‖ Label)`.
 //!
-//! # Construction
+//! # `MLKEM1024-P384`
+//!
+//! [`MlKem1024P384SecretKey`] is the standardized hybrid KEM from
+//! [draft-irtf-cfrg-concrete-hybrid-kems-04] Section 4.3. It combines
+//! ML-KEM-1024 with P-384 (secp384r1) using the CG combiner and the label
+//! `MLKEM1024-P384`.
 //!
 //! | Value | Encoding | Size |
 //! | --- | --- | --- |
 //! | Decapsulation key | 32-byte seed | 32 B |
-//! | Encapsulation key | ML-KEM-1024 `ek` ‖ X25519 public key | 1600 B |
-//! | Ciphertext | ML-KEM-1024 `ct` ‖ X25519 ephemeral public key | 1600 B |
+//! | Encapsulation key | ML-KEM-1024 `ek` ‖ P-384 uncompressed public key | 1665 B |
+//! | Ciphertext | ML-KEM-1024 `ct` ‖ P-384 ephemeral public key | 1665 B |
 //! | Shared secret | `SHA3-256` output | 32 B |
 //!
-//! Key generation expands the seed with SHAKE256 into 96 bytes. The first
-//! 64 bytes are the ML-KEM-1024 key-generation seed (`d ‖ z`) and the last
-//! 32 bytes are the X25519 scalar seed:
+//! Deterministic encapsulation takes 80 bytes: the first 32 bytes are the
+//! ML-KEM-1024 message and the last 48 bytes seed the P-384 scalar.
 //!
-//! ```text
-//! seed_full = SHAKE256(seed, 96)
-//! seed_PQ   = seed_full[0..64]
-//! seed_T    = seed_full[64..96]
+//! # `MLKEM1024-X448`
 //!
-//! (dk_PQ, ek_PQ) = ML-KEM-1024.KeyGen_internal(seed_PQ[0..32], seed_PQ[32..64])
-//! dk_T = seed_T
-//! ek_T = X25519(dk_T, 9)
+//! [`MlKem1024X448SecretKey`] applies the same CG construction with X448 as
+//! the nominal group and the label `MLKEM1024-X448`. **No IETF document
+//! specifies this composite KEM.** The TLS group
+//! `MLKEM1024X448` in `draft-preussmattsson-tls-mlkem1024-x448-01` instead
+//! concatenates the raw ML-KEM and X448 shared secrets and relies on the TLS
+//! key schedule; that construction is implemented in `crypto_rustls`, not
+//! here. This type is an stdx extension and only interoperates with
+//! implementations that adopt the same combiner and label.
 //!
-//! dk_H = seed
-//! ek_H = ek_PQ ‖ ek_T
-//! ```
+//! | Value | Encoding | Size |
+//! | --- | --- | --- |
+//! | Decapsulation key | 32-byte seed | 32 B |
+//! | Encapsulation key | ML-KEM-1024 `ek` ‖ X448 public key | 1624 B |
+//! | Ciphertext | ML-KEM-1024 `ct` ‖ X448 ephemeral public key | 1624 B |
+//! | Shared secret | `SHA3-256` output | 32 B |
 //!
-//! Encapsulation and decapsulation use the universal combiner, with
-//! `SHA3-256` as the KDF and the 16-byte ASCII label `MLKEM1024-X25519`:
+//! Deterministic encapsulation takes 88 bytes: the first 32 bytes are the
+//! ML-KEM-1024 message and the last 56 bytes seed the ephemeral X448 scalar.
 //!
-//! ```text
-//! ss_H = SHA3-256(ss_PQ ‖ ss_T ‖ ct_PQ ‖ ct_T ‖ ek_PQ ‖ ek_T ‖ LABEL)
-//! ```
+//! # Key generation
 //!
-//! Deterministic encapsulation takes 64 bytes of randomness: the first 32
-//! bytes are the ML-KEM-1024 message `m`, and the last 32 bytes seed the
-//! ephemeral X25519 scalar.
+//! The 32-byte seed is expanded with SHAKE256 into the ML-KEM-1024 seed and
+//! the traditional scalar seed. `MLKEM1024-P384` expands to 112 bytes
+//! (64 + 48); `MLKEM1024-X448` expands to 120 bytes (64 + 56).
 //!
-//! # Rejection behaviour
-//!
-//! ML-KEM-1024 is implicitly rejecting: an invalid ciphertext produces a
-//! deterministic pseudorandom shared secret. The X25519 component is
-//! explicitly rejecting: a low-order encapsulation key is rejected by
-//! [`MlKem1024X25519PublicKey::from_bytes`], and a low-order ciphertext
-//! component makes [`MlKem1024X25519SecretKey::decapsulate`] return
-//! [`MlKem1024X25519Error::InvalidCiphertext`]. This follows the explicit
-//! rejection path permitted by the framework and by RFC 7748, which allows
-//! aborting when the X25519 shared secret is all zeros. Rejection depends only
-//! on public data (the key or ciphertext), so it does not leak secrets.
-//!
-//! Non-canonical X25519 public keys are accepted and reduced modulo the field
-//! prime, as required by RFC 7748. The combiner binds the canonical encoding
-//! of `ek_T`, but the exact bytes of `ct_T` as received.
+//! P-384 uses the draft's `RandomScalar` rejection sampling: if the 48-byte
+//! candidate is zero or at least the group order, key generation or
+//! encapsulation returns an error. The probability is below `2^-192`.
 //!
 //! # Security
 //!
-//! The hybrid shared secret remains secure if either ML-KEM-1024 or X25519 is
-//! secure. A key pair generated here **must not** be reused with ML-KEM-1024,
-//! X25519, or another hybrid KEM, and component keys must not be used
-//! standalone.
+//! A hybrid key must not be reused with ML-KEM-1024, P-384, X448, or another
+//! hybrid KEM, and component keys must not be used standalone.
 //!
 //! [draft-irtf-cfrg-hybrid-kems-12]: https://datatracker.ietf.org/doc/draft-irtf-cfrg-hybrid-kems/
 //! [draft-irtf-cfrg-concrete-hybrid-kems-04]: https://datatracker.ietf.org/doc/draft-irtf-cfrg-concrete-hybrid-kems/
@@ -77,132 +68,149 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use super::{
     mlkem::SHARED_SECRET_SIZE,
     mlkem1024::{CIPHERTEXT_SIZE_1024, PUBLIC_KEY_SIZE_1024, PublicKey1024, SecretKey1024},
+    wipe,
 };
 use crate::{
     Hasher, RandomError,
-    curve25519::x25519,
+    curve448::x448,
+    p384,
     sha3::{Sha3_256, Shake256},
 };
 
-/// Size in bytes of a `MLKEM1024-X25519` seed and decapsulation key.
-pub const MLKEM_1024_X25519_SEED_SIZE: usize = 32;
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// MLKEM1024-P384
+////////////////////////////////////////////////////////////////////////////////////////////////////
 
-/// Size in bytes of an encoded `MLKEM1024-X25519` decapsulation key.
-pub const MLKEM_1024_X25519_SECRET_KEY_SIZE: usize = MLKEM_1024_X25519_SEED_SIZE;
+/// Size in bytes of a `MLKEM1024-P384` seed and decapsulation key.
+pub const MLKEM_1024_P384_SEED_SIZE: usize = 32;
 
-/// Size in bytes of an encoded `MLKEM1024-X25519` encapsulation key.
-pub const MLKEM_1024_X25519_PUBLIC_KEY_SIZE: usize = PUBLIC_KEY_SIZE_1024 + x25519::KEY_SIZE;
+/// Size in bytes of an encoded `MLKEM1024-P384` decapsulation key.
+pub const MLKEM_1024_P384_SECRET_KEY_SIZE: usize = MLKEM_1024_P384_SEED_SIZE;
 
-/// Size in bytes of a `MLKEM1024-X25519` ciphertext.
-pub const MLKEM_1024_X25519_CIPHERTEXT_SIZE: usize = CIPHERTEXT_SIZE_1024 + x25519::KEY_SIZE;
+/// Size in bytes of an encoded `MLKEM1024-P384` encapsulation key.
+pub const MLKEM_1024_P384_PUBLIC_KEY_SIZE: usize = PUBLIC_KEY_SIZE_1024 + p384::PUBLIC_KEY_UNCOMPRESSED_SIZE;
 
-/// Size in bytes of a `MLKEM1024-X25519` shared secret.
-pub const MLKEM_1024_X25519_SHARED_SECRET_SIZE: usize = SHARED_SECRET_SIZE;
+/// Size in bytes of a `MLKEM1024-P384` ciphertext.
+pub const MLKEM_1024_P384_CIPHERTEXT_SIZE: usize = CIPHERTEXT_SIZE_1024 + p384::PUBLIC_KEY_UNCOMPRESSED_SIZE;
+
+/// Size in bytes of a `MLKEM1024-P384` shared secret.
+pub const MLKEM_1024_P384_SHARED_SECRET_SIZE: usize = SHARED_SECRET_SIZE;
 
 /// Size in bytes of the randomness consumed by deterministic encapsulation.
 ///
-/// The first 32 bytes are the ML-KEM-1024 message; the last 32 bytes seed the
-/// ephemeral X25519 scalar.
-pub const MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE: usize = 32 + x25519::KEY_SIZE;
+/// The first 32 bytes are the ML-KEM-1024 message; the last 48 bytes are the
+/// P-384 `RandomScalar` seed.
+pub const MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE: usize = 32 + p384::SECRET_KEY_SIZE;
+
+/// ASCII label bound into the CG combiner.
+pub const MLKEM_1024_P384_LABEL: &[u8] = b"MLKEM1024-P384";
 
 /// Size in bytes of the SHAKE256 output used to expand a seed.
-const EXPANDED_SEED_SIZE: usize = 64 + x25519::KEY_SIZE;
+const P384_EXPANDED_SEED_SIZE: usize = 64 + p384::SECRET_KEY_SIZE;
 
-/// ASCII label bound into the universal combiner.
-pub const MLKEM_1024_X25519_LABEL: &[u8] = b"MLKEM1024-X25519";
-
-/// Error type for `MLKEM1024-X25519` operations.
+/// Error type for `MLKEM1024-P384` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MlKem1024X25519Error {
+pub enum MlKem1024P384Error {
     /// The decapsulation key encoding has the wrong length, or the internal
     /// ML-KEM-1024 decapsulation-key check failed.
     InvalidSecretKey,
     /// The encapsulation key is malformed: the ML-KEM-1024 modulus check
-    /// failed, or the X25519 component is a low-order point.
+    /// failed, or the P-384 component is not a valid public key.
     InvalidPublicKey,
-    /// The X25519 ciphertext component is a low-order point, so the shared
-    /// secret would be all zeros.
+    /// The P-384 ciphertext component is not a valid public key.
     InvalidCiphertext,
+    /// The P-384 scalar derived from the seed was zero or at least the group
+    /// order. This has probability below `2^-192` for a random seed.
+    InvalidRandomness,
     /// No random number generator is available or it failed.
     Random(RandomError),
 }
 
-impl core::fmt::Display for MlKem1024X25519Error {
+impl core::fmt::Display for MlKem1024P384Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            MlKem1024X25519Error::InvalidSecretKey => write!(f, "secret key is not valid"),
-            MlKem1024X25519Error::InvalidPublicKey => write!(f, "public key is not valid"),
-            MlKem1024X25519Error::InvalidCiphertext => write!(f, "ciphertext is not valid"),
-            MlKem1024X25519Error::Random(err) => write!(f, "{err}"),
+            MlKem1024P384Error::InvalidSecretKey => write!(f, "secret key is not valid"),
+            MlKem1024P384Error::InvalidPublicKey => write!(f, "public key is not valid"),
+            MlKem1024P384Error::InvalidCiphertext => write!(f, "ciphertext is not valid"),
+            MlKem1024P384Error::InvalidRandomness => write!(f, "randomness is not valid"),
+            MlKem1024P384Error::Random(err) => write!(f, "{err}"),
         }
     }
 }
 
-impl core::error::Error for MlKem1024X25519Error {}
+impl core::error::Error for MlKem1024P384Error {}
 
-impl From<RandomError> for MlKem1024X25519Error {
+impl From<RandomError> for MlKem1024P384Error {
     fn from(err: RandomError) -> Self {
-        MlKem1024X25519Error::Random(err)
+        MlKem1024P384Error::Random(err)
     }
 }
 
-/// `MLKEM1024-X25519` decapsulation (secret) key.
+/// `MLKEM1024-P384` decapsulation (secret) key.
 ///
-/// The interoperable encoding is a 32-byte seed. The ML-KEM-1024 and X25519
-/// component keys are derived from it with SHAKE256, and the expanded
-/// components are cached in this value.
+/// The interoperable encoding is a 32-byte seed. The ML-KEM-1024 and P-384
+/// component keys are derived from it with SHAKE256 and cached in this value.
 ///
 /// # Example
 ///
 /// ```
-/// use crypto::mlkem::MlKem1024X25519SecretKey;
+/// use crypto::mlkem::MlKem1024P384SecretKey;
 ///
-/// let (secret_key, public_key) = MlKem1024X25519SecretKey::generate().unwrap();
+/// let (secret_key, public_key) = MlKem1024P384SecretKey::generate().unwrap();
 /// let (shared_secret, ciphertext) = public_key.encapsulate().unwrap();
 /// let decapsulated = secret_key.decapsulate(&ciphertext).unwrap();
 /// assert_eq!(shared_secret, decapsulated);
 /// ```
 #[derive(Clone)]
 #[cfg_attr(feature = "zeroize", derive(Zeroize, ZeroizeOnDrop))]
-pub struct MlKem1024X25519SecretKey {
-    seed: [u8; MLKEM_1024_X25519_SEED_SIZE],
+pub struct MlKem1024P384SecretKey {
+    seed: [u8; MLKEM_1024_P384_SEED_SIZE],
     mlkem_secret_key: SecretKey1024,
-    x25519_secret_key: x25519::SecretKey,
-    x25519_public_key_bytes: [u8; x25519::KEY_SIZE],
+    p384_secret_key: p384::SecretKey,
+    p384_public_key_bytes: [u8; p384::PUBLIC_KEY_UNCOMPRESSED_SIZE],
 }
 
-impl PartialEq for MlKem1024X25519SecretKey {
+impl PartialEq for MlKem1024P384SecretKey {
     fn eq(&self, other: &Self) -> bool {
-        // The seed deterministically expands to every other field.
         constant_time_eq(&self.seed, &other.seed)
     }
 }
 
-impl Eq for MlKem1024X25519SecretKey {}
+impl Eq for MlKem1024P384SecretKey {}
 
-impl MlKem1024X25519SecretKey {
+impl MlKem1024P384SecretKey {
     /// Creates a decapsulation key from its 32-byte seed.
     ///
-    /// The seed is expanded deterministically; every 32-byte value is a valid
-    /// encoding. Use [`MlKem1024X25519SecretKey::generate`] for a fresh random
-    /// key.
-    pub fn from_bytes(bytes: &[u8; MLKEM_1024_X25519_SECRET_KEY_SIZE]) -> Self {
-        Self::expand(bytes).0
+    /// The seed is expanded deterministically. Every 32-byte value is a valid
+    /// encoding except for the cryptographically negligible fraction for
+    /// which the derived P-384 scalar is rejected. Use
+    /// [`MlKem1024P384SecretKey::generate`] for a fresh random key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024P384Error::InvalidRandomness`] when the derived
+    /// P-384 scalar is zero or at least the group order.
+    pub fn from_bytes(bytes: &[u8; MLKEM_1024_P384_SECRET_KEY_SIZE]) -> Result<Self, MlKem1024P384Error> {
+        Ok(Self::expand(bytes)?.0)
     }
 
     /// Returns the 32-byte seed that encodes this decapsulation key.
-    pub fn to_bytes(&self) -> [u8; MLKEM_1024_X25519_SECRET_KEY_SIZE] {
+    pub fn to_bytes(&self) -> [u8; MLKEM_1024_P384_SECRET_KEY_SIZE] {
         self.seed
     }
 
     /// Generates a fresh random keypair.
     ///
-    /// Returns [`MlKem1024X25519Error::Random`] when the operating system's
-    /// random number generator is unavailable or fails.
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024P384Error::Random`] when the operating system's
+    /// random number generator is unavailable or fails, and
+    /// [`MlKem1024P384Error::InvalidRandomness`] with negligible probability
+    /// when the derived P-384 scalar is invalid.
     #[cfg(feature = "random")]
-    pub fn generate() -> Result<(Self, MlKem1024X25519PublicKey), MlKem1024X25519Error> {
-        let seed: [u8; MLKEM_1024_X25519_SEED_SIZE] = crate::random::bytes()?;
-        Ok(Self::generate_derand(&seed))
+    pub fn generate() -> Result<(Self, MlKem1024P384PublicKey), MlKem1024P384Error> {
+        let seed: [u8; MLKEM_1024_P384_SEED_SIZE] = crate::random::bytes()?;
+        Self::generate_derand(&seed)
     }
 
     /// Generates a keypair deterministically from a 32-byte seed.
@@ -211,18 +219,22 @@ impl MlKem1024X25519SecretKey {
     /// key generation. The same seed always produces the same keypair; it must
     /// not be reused for a real key.
     ///
-    /// The derived X25519 public key is a low-order point only with
-    /// cryptographically negligible probability; if that happened, key
-    /// generation still succeeds but encapsulation rejects the key.
-    pub fn generate_derand(seed: &[u8; MLKEM_1024_X25519_SEED_SIZE]) -> (Self, MlKem1024X25519PublicKey) {
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024P384Error::InvalidRandomness`] when the derived
+    /// P-384 scalar is zero or at least the group order.
+    pub fn generate_derand(
+        seed: &[u8; MLKEM_1024_P384_SEED_SIZE],
+    ) -> Result<(Self, MlKem1024P384PublicKey), MlKem1024P384Error> {
         Self::expand(seed)
     }
 
     /// Returns the encapsulation key corresponding to this decapsulation key.
-    pub fn public_key(&self) -> MlKem1024X25519PublicKey {
-        MlKem1024X25519PublicKey {
+    pub fn public_key(&self) -> MlKem1024P384PublicKey {
+        MlKem1024P384PublicKey {
             mlkem_public_key: self.mlkem_secret_key.public_key(),
-            x25519_public_key: x25519::PublicKey::from_bytes(&self.x25519_public_key_bytes),
+            p384_public_key: p384::PublicKey::from_bytes(&self.p384_public_key_bytes)
+                .expect("the cached P-384 public key is valid"),
         }
     }
 
@@ -231,238 +243,547 @@ impl MlKem1024X25519SecretKey {
     ///
     /// # Errors
     ///
-    /// Returns [`MlKem1024X25519Error::InvalidCiphertext`] when the X25519
-    /// ciphertext component is a low-order point (its shared secret would be
-    /// all zeros). Returns [`MlKem1024X25519Error::InvalidSecretKey`] only if
-    /// the internally expanded ML-KEM-1024 key fails its consistency check;
-    /// this cannot happen for a key produced by this module.
+    /// Returns [`MlKem1024P384Error::InvalidCiphertext`] when the P-384
+    /// ciphertext component is not a valid public key. Returns
+    /// [`MlKem1024P384Error::InvalidSecretKey`] only if the internally expanded
+    /// ML-KEM-1024 key fails its consistency check; this cannot happen for a
+    /// key produced by this module.
     pub fn decapsulate(
         &self,
-        ciphertext: &[u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE],
-    ) -> Result<[u8; MLKEM_1024_X25519_SHARED_SECRET_SIZE], MlKem1024X25519Error> {
+        ciphertext: &[u8; MLKEM_1024_P384_CIPHERTEXT_SIZE],
+    ) -> Result<[u8; MLKEM_1024_P384_SHARED_SECRET_SIZE], MlKem1024P384Error> {
         let (ct_pq, ct_t) = ciphertext.split_at(CIPHERTEXT_SIZE_1024);
         let ct_pq: &[u8; CIPHERTEXT_SIZE_1024] = ct_pq.try_into().expect("split length is fixed");
-        let ct_t: &[u8; x25519::KEY_SIZE] = ct_t.try_into().expect("split length is fixed");
+        let ct_t: &[u8; p384::PUBLIC_KEY_UNCOMPRESSED_SIZE] = ct_t.try_into().expect("split length is fixed");
 
         let mut ss_pq = self
             .mlkem_secret_key
             .decapsulate(ct_pq)
-            .map_err(|_| MlKem1024X25519Error::InvalidSecretKey)?;
+            .map_err(|_| MlKem1024P384Error::InvalidSecretKey)?;
 
-        let ct_t_key = x25519::PublicKey::from_bytes(ct_t);
+        let ct_t_key = p384::PublicKey::from_bytes(ct_t).map_err(|_| MlKem1024P384Error::InvalidCiphertext)?;
         let mut ss_t = self
-            .x25519_secret_key
+            .p384_secret_key
             .ecdh(&ct_t_key)
-            .map_err(|_| MlKem1024X25519Error::InvalidCiphertext)?;
+            .map_err(|_| MlKem1024P384Error::InvalidCiphertext)?;
 
-        let ek_pq = self.mlkem_secret_key.public_key().to_bytes();
-        let ss = combiner(&ss_pq, &ss_t, ct_pq, ct_t, &ek_pq, &self.x25519_public_key_bytes);
+        let ss = combiner_p384(&ss_pq, &ss_t, ct_t, &self.p384_public_key_bytes);
         wipe(&mut ss_pq);
         wipe(&mut ss_t);
         Ok(ss)
     }
 
-    fn expand(seed: &[u8; MLKEM_1024_X25519_SEED_SIZE]) -> (Self, MlKem1024X25519PublicKey) {
-        let mut expanded = [0u8; EXPANDED_SEED_SIZE];
+    fn expand(seed: &[u8; MLKEM_1024_P384_SEED_SIZE]) -> Result<(Self, MlKem1024P384PublicKey), MlKem1024P384Error> {
+        let mut expanded = [0u8; P384_EXPANDED_SEED_SIZE];
         Shake256::hash(seed, &mut expanded);
 
         let mlkem_coins: &[u8; 64] = expanded[..64].try_into().expect("split length is fixed");
         let (mlkem_secret_key, mlkem_public_key) = SecretKey1024::generate_derand(mlkem_coins);
 
-        let x25519_secret_key = x25519::SecretKey::from_bytes(
-            expanded[64..EXPANDED_SEED_SIZE]
+        let p384_secret_key = p384::SecretKey::from_bytes(
+            expanded[64..P384_EXPANDED_SEED_SIZE]
                 .try_into()
                 .expect("split length is fixed"),
-        );
-        let x25519_public_key_bytes = x25519_secret_key.public_key().to_bytes();
+        )
+        .map_err(|_| MlKem1024P384Error::InvalidRandomness)?;
+        let p384_public_key = p384_secret_key.public_key();
+        let p384_public_key_bytes = p384_public_key.to_bytes();
 
         wipe(&mut expanded);
 
-        let secret_key = MlKem1024X25519SecretKey {
+        let secret_key = MlKem1024P384SecretKey {
             seed: *seed,
             mlkem_secret_key,
-            x25519_secret_key,
-            x25519_public_key_bytes,
+            p384_secret_key,
+            p384_public_key_bytes,
         };
-        let public_key = MlKem1024X25519PublicKey {
+        let public_key = MlKem1024P384PublicKey {
             mlkem_public_key,
-            x25519_public_key: x25519::PublicKey::from_bytes(&x25519_public_key_bytes),
+            p384_public_key,
         };
-        (secret_key, public_key)
+        Ok((secret_key, public_key))
     }
 }
 
-impl From<&[u8; MLKEM_1024_X25519_SECRET_KEY_SIZE]> for MlKem1024X25519SecretKey {
-    fn from(bytes: &[u8; MLKEM_1024_X25519_SECRET_KEY_SIZE]) -> Self {
-        Self::from_bytes(bytes)
-    }
-}
-
-impl TryFrom<&[u8]> for MlKem1024X25519SecretKey {
-    type Error = MlKem1024X25519Error;
+impl TryFrom<&[u8]> for MlKem1024P384SecretKey {
+    type Error = MlKem1024P384Error;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Ok(Self::from_bytes(
-            bytes.try_into().map_err(|_| MlKem1024X25519Error::InvalidSecretKey)?,
-        ))
+        Self::from_bytes(bytes.try_into().map_err(|_| MlKem1024P384Error::InvalidSecretKey)?)
     }
 }
 
-/// `MLKEM1024-X25519` encapsulation (public) key.
+/// `MLKEM1024-P384` encapsulation (public) key.
 ///
-/// See [`MlKem1024X25519SecretKey`] for a usage example.
+/// See [`MlKem1024P384SecretKey`] for a usage example.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MlKem1024X25519PublicKey {
+pub struct MlKem1024P384PublicKey {
     mlkem_public_key: PublicKey1024,
-    x25519_public_key: x25519::PublicKey,
+    p384_public_key: p384::PublicKey,
 }
 
-impl MlKem1024X25519PublicKey {
-    /// Parses an encapsulation key from its 1600-byte encoding
-    /// (ML-KEM-1024 encapsulation key followed by the X25519 public key).
-    ///
-    /// Non-canonical X25519 encodings are reduced modulo the field prime, as
-    /// required by RFC 7748. Low-order X25519 points are rejected because they
-    /// would make the X25519 shared secret all zeros.
+impl MlKem1024P384PublicKey {
+    /// Parses an encapsulation key from its 1665-byte encoding
+    /// (ML-KEM-1024 encapsulation key followed by the uncompressed P-384
+    /// public key).
     ///
     /// # Errors
     ///
-    /// Returns [`MlKem1024X25519Error::InvalidPublicKey`] when the ML-KEM-1024
-    /// part fails the FIPS 203 modulus check or the X25519 part is a low-order
-    /// point.
-    pub fn from_bytes(bytes: &[u8; MLKEM_1024_X25519_PUBLIC_KEY_SIZE]) -> Result<Self, MlKem1024X25519Error> {
-        let (mlkem_bytes, x25519_bytes) = bytes.split_at(PUBLIC_KEY_SIZE_1024);
+    /// Returns [`MlKem1024P384Error::InvalidPublicKey`] when the ML-KEM-1024
+    /// part fails the FIPS 203 modulus check or the P-384 part is not a valid
+    /// uncompressed public key.
+    pub fn from_bytes(bytes: &[u8; MLKEM_1024_P384_PUBLIC_KEY_SIZE]) -> Result<Self, MlKem1024P384Error> {
+        let (mlkem_bytes, p384_bytes) = bytes.split_at(PUBLIC_KEY_SIZE_1024);
         let mlkem_public_key = PublicKey1024::from_bytes(mlkem_bytes.try_into().expect("split length is fixed"))
-            .map_err(|_| MlKem1024X25519Error::InvalidPublicKey)?;
+            .map_err(|_| MlKem1024P384Error::InvalidPublicKey)?;
 
-        let x25519_public_key = x25519::PublicKey::from_bytes(x25519_bytes.try_into().expect("split length is fixed"));
-        if x25519_public_key.is_low_order() {
-            return Err(MlKem1024X25519Error::InvalidPublicKey);
+        let p384_bytes: &[u8; p384::PUBLIC_KEY_UNCOMPRESSED_SIZE] =
+            p384_bytes.try_into().expect("split length is fixed");
+        if p384_bytes[0] != 0x04 {
+            return Err(MlKem1024P384Error::InvalidPublicKey);
         }
+        let p384_public_key =
+            p384::PublicKey::from_bytes(p384_bytes).map_err(|_| MlKem1024P384Error::InvalidPublicKey)?;
 
         Ok(Self {
             mlkem_public_key,
-            x25519_public_key,
+            p384_public_key,
         })
     }
 
-    /// Returns the 1600-byte encoding of this encapsulation key.
-    pub fn to_bytes(&self) -> [u8; MLKEM_1024_X25519_PUBLIC_KEY_SIZE] {
-        let mut bytes = [0u8; MLKEM_1024_X25519_PUBLIC_KEY_SIZE];
+    /// Returns the 1665-byte encoding of this encapsulation key.
+    pub fn to_bytes(&self) -> [u8; MLKEM_1024_P384_PUBLIC_KEY_SIZE] {
+        let mut bytes = [0u8; MLKEM_1024_P384_PUBLIC_KEY_SIZE];
         bytes[..PUBLIC_KEY_SIZE_1024].copy_from_slice(&self.mlkem_public_key.to_bytes());
-        bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&self.x25519_public_key.to_bytes());
+        bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&self.p384_public_key.to_bytes());
         bytes
     }
 
     /// Encapsulates a fresh random shared secret against this public key.
     ///
-    /// Returns [`MlKem1024X25519Error::Random`] when the operating system's
-    /// random number generator is unavailable or fails.
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024P384Error::Random`] when the operating system's
+    /// random number generator is unavailable or fails, and
+    /// [`MlKem1024P384Error::InvalidRandomness`] with negligible probability.
     #[cfg(feature = "random")]
     pub fn encapsulate(
         &self,
-    ) -> Result<
-        (
-            [u8; MLKEM_1024_X25519_SHARED_SECRET_SIZE],
-            [u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE],
-        ),
-        MlKem1024X25519Error,
-    > {
-        let randomness: [u8; MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE] = crate::random::bytes()?;
+    ) -> Result<([u8; MLKEM_1024_P384_SHARED_SECRET_SIZE], [u8; MLKEM_1024_P384_CIPHERTEXT_SIZE]), MlKem1024P384Error>
+    {
+        let randomness: [u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE] = crate::random::bytes()?;
         self.encapsulate_derand(&randomness)
     }
 
-    /// Encapsulates a shared secret using the given 64-byte randomness.
+    /// Encapsulates a shared secret using the given 80-byte randomness.
     ///
-    /// The first 32 bytes are the ML-KEM-1024 message and the last 32 bytes
-    /// seed the ephemeral X25519 scalar. The same randomness must not be
-    /// reused across encapsulations.
+    /// The first 32 bytes are the ML-KEM-1024 message and the last 48 bytes
+    /// seed the ephemeral P-384 scalar. The same randomness must not be reused
+    /// across encapsulations.
     ///
     /// # Errors
     ///
-    /// Returns [`MlKem1024X25519Error::InvalidPublicKey`] if the (already
-    /// validated) X25519 key produces an all-zero shared secret. This requires
-    /// either a malformed key or an ephemeral scalar congruent to zero, and is
-    /// cryptographically negligible.
+    /// Returns [`MlKem1024P384Error::InvalidRandomness`] when the ephemeral
+    /// P-384 scalar is invalid, and
+    /// [`MlKem1024P384Error::InvalidPublicKey`] if the ephemeral P-384 scalar
+    /// produces an all-zero shared secret (cryptographically negligible).
     pub fn encapsulate_derand(
         &self,
-        randomness: &[u8; MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE],
-    ) -> Result<
-        (
-            [u8; MLKEM_1024_X25519_SHARED_SECRET_SIZE],
-            [u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE],
-        ),
-        MlKem1024X25519Error,
-    > {
-        let (mlkem_coins, x25519_seed) = randomness.split_at(32);
+        randomness: &[u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE],
+    ) -> Result<([u8; MLKEM_1024_P384_SHARED_SECRET_SIZE], [u8; MLKEM_1024_P384_CIPHERTEXT_SIZE]), MlKem1024P384Error>
+    {
+        let (mlkem_coins, p384_seed) = randomness.split_at(32);
         let (mut ss_pq, ct_pq) = self
             .mlkem_public_key
             .encapsulate_derand(mlkem_coins.try_into().expect("split length is fixed"));
 
-        let ephemeral = x25519::SecretKey::from_bytes(x25519_seed.try_into().expect("split length is fixed"));
+        let ephemeral = p384::SecretKey::from_bytes(p384_seed.try_into().expect("split length is fixed"))
+            .map_err(|_| MlKem1024P384Error::InvalidRandomness)?;
         let ct_t = ephemeral.public_key().to_bytes();
         let mut ss_t = ephemeral
-            .ecdh(&self.x25519_public_key)
-            .map_err(|_| MlKem1024X25519Error::InvalidPublicKey)?;
+            .ecdh(&self.p384_public_key)
+            .map_err(|_| MlKem1024P384Error::InvalidPublicKey)?;
 
-        let ss = combiner(
-            &ss_pq,
-            &ss_t,
-            &ct_pq,
-            &ct_t,
-            &self.mlkem_public_key.to_bytes(),
-            &self.x25519_public_key.to_bytes(),
-        );
+        let ss = combiner_p384(&ss_pq, &ss_t, &ct_t, &self.p384_public_key.to_bytes());
         wipe(&mut ss_pq);
         wipe(&mut ss_t);
 
-        let mut ciphertext = [0u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE];
+        let mut ciphertext = [0u8; MLKEM_1024_P384_CIPHERTEXT_SIZE];
         ciphertext[..CIPHERTEXT_SIZE_1024].copy_from_slice(&ct_pq);
         ciphertext[CIPHERTEXT_SIZE_1024..].copy_from_slice(&ct_t);
         Ok((ss, ciphertext))
     }
 }
 
-impl TryFrom<&[u8]> for MlKem1024X25519PublicKey {
-    type Error = MlKem1024X25519Error;
+impl TryFrom<&[u8]> for MlKem1024P384PublicKey {
+    type Error = MlKem1024P384Error;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::from_bytes(bytes.try_into().map_err(|_| MlKem1024X25519Error::InvalidPublicKey)?)
+        Self::from_bytes(bytes.try_into().map_err(|_| MlKem1024P384Error::InvalidPublicKey)?)
     }
 }
 
-/// The UG `UniversalCombiner` with SHA3-256 as the KDF.
+/// The CG `C2PRICombiner` with SHA3-256 as the KDF.
 #[inline]
-fn combiner(
+fn combiner_p384(
     ss_pq: &[u8; SHARED_SECRET_SIZE],
-    ss_t: &[u8; x25519::SHARED_SECRET_SIZE],
-    ct_pq: &[u8; CIPHERTEXT_SIZE_1024],
-    ct_t: &[u8; x25519::KEY_SIZE],
-    ek_pq: &[u8; PUBLIC_KEY_SIZE_1024],
-    ek_t: &[u8; x25519::KEY_SIZE],
+    ss_t: &[u8; p384::ECDH_SHARED_SECRET_SIZE],
+    ct_t: &[u8; p384::PUBLIC_KEY_UNCOMPRESSED_SIZE],
+    ek_t: &[u8; p384::PUBLIC_KEY_UNCOMPRESSED_SIZE],
 ) -> [u8; SHARED_SECRET_SIZE] {
     let mut hasher = Sha3_256::new();
     hasher.update(ss_pq);
     hasher.update(ss_t);
-    hasher.update(ct_pq);
     hasher.update(ct_t);
-    hasher.update(ek_pq);
     hasher.update(ek_t);
-    hasher.update(MLKEM_1024_X25519_LABEL);
+    hasher.update(MLKEM_1024_P384_LABEL);
     hasher.sum().as_ref().try_into().expect("SHA3-256 output is 32 bytes")
 }
 
-/// Best-effort zeroization of intermediate secret material.
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// MLKEM1024-X448
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/// Size in bytes of a `MLKEM1024-X448` seed and decapsulation key.
+pub const MLKEM_1024_X448_SEED_SIZE: usize = 32;
+
+/// Size in bytes of an encoded `MLKEM1024-X448` decapsulation key.
+pub const MLKEM_1024_X448_SECRET_KEY_SIZE: usize = MLKEM_1024_X448_SEED_SIZE;
+
+/// Size in bytes of an encoded `MLKEM1024-X448` encapsulation key.
+pub const MLKEM_1024_X448_PUBLIC_KEY_SIZE: usize = PUBLIC_KEY_SIZE_1024 + x448::KEY_SIZE;
+
+/// Size in bytes of a `MLKEM1024-X448` ciphertext.
+pub const MLKEM_1024_X448_CIPHERTEXT_SIZE: usize = CIPHERTEXT_SIZE_1024 + x448::KEY_SIZE;
+
+/// Size in bytes of a `MLKEM1024-X448` shared secret.
+pub const MLKEM_1024_X448_SHARED_SECRET_SIZE: usize = SHARED_SECRET_SIZE;
+
+/// Size in bytes of the randomness consumed by deterministic encapsulation.
+///
+/// The first 32 bytes are the ML-KEM-1024 message; the last 56 bytes seed the
+/// ephemeral X448 scalar.
+pub const MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE: usize = 32 + x448::KEY_SIZE;
+
+/// ASCII label bound into the CG combiner.
+pub const MLKEM_1024_X448_LABEL: &[u8] = b"MLKEM1024-X448";
+
+/// Size in bytes of the SHAKE256 output used to expand a seed.
+const X448_EXPANDED_SEED_SIZE: usize = 64 + x448::KEY_SIZE;
+
+/// Error type for `MLKEM1024-X448` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlKem1024X448Error {
+    /// The decapsulation key encoding has the wrong length, or the internal
+    /// ML-KEM-1024 decapsulation-key check failed.
+    InvalidSecretKey,
+    /// The encapsulation key is malformed: the ML-KEM-1024 modulus check
+    /// failed, or the X448 component is a low-order point.
+    InvalidPublicKey,
+    /// The X448 ciphertext component is a low-order point, so the shared
+    /// secret would be all zeros.
+    InvalidCiphertext,
+    /// No random number generator is available or it failed.
+    Random(RandomError),
+}
+
+impl core::fmt::Display for MlKem1024X448Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MlKem1024X448Error::InvalidSecretKey => write!(f, "secret key is not valid"),
+            MlKem1024X448Error::InvalidPublicKey => write!(f, "public key is not valid"),
+            MlKem1024X448Error::InvalidCiphertext => write!(f, "ciphertext is not valid"),
+            MlKem1024X448Error::Random(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl core::error::Error for MlKem1024X448Error {}
+
+impl From<RandomError> for MlKem1024X448Error {
+    fn from(err: RandomError) -> Self {
+        MlKem1024X448Error::Random(err)
+    }
+}
+
+/// `MLKEM1024-X448` decapsulation (secret) key.
+///
+/// The interoperable encoding is a 32-byte seed. The ML-KEM-1024 and X448
+/// component keys are derived from it with SHAKE256 and cached in this value.
+///
+/// This KEM is an stdx extension; see the module documentation. It is not the
+/// TLS `MLKEM1024X448` group.
+///
+/// # Example
+///
+/// ```
+/// use crypto::mlkem::MlKem1024X448SecretKey;
+///
+/// let (secret_key, public_key) = MlKem1024X448SecretKey::generate().unwrap();
+/// let (shared_secret, ciphertext) = public_key.encapsulate().unwrap();
+/// let decapsulated = secret_key.decapsulate(&ciphertext).unwrap();
+/// assert_eq!(shared_secret, decapsulated);
+/// ```
+#[derive(Clone)]
+#[cfg_attr(feature = "zeroize", derive(Zeroize, ZeroizeOnDrop))]
+pub struct MlKem1024X448SecretKey {
+    seed: [u8; MLKEM_1024_X448_SEED_SIZE],
+    mlkem_secret_key: SecretKey1024,
+    x448_secret_key: x448::SecretKey,
+    x448_public_key_bytes: [u8; x448::KEY_SIZE],
+}
+
+impl PartialEq for MlKem1024X448SecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.seed, &other.seed)
+    }
+}
+
+impl Eq for MlKem1024X448SecretKey {}
+
+impl MlKem1024X448SecretKey {
+    /// Creates a decapsulation key from its 32-byte seed.
+    ///
+    /// The seed is expanded deterministically; every 32-byte value is a valid
+    /// encoding.
+    pub fn from_bytes(bytes: &[u8; MLKEM_1024_X448_SECRET_KEY_SIZE]) -> Self {
+        Self::expand(bytes).0
+    }
+
+    /// Returns the 32-byte seed that encodes this decapsulation key.
+    pub fn to_bytes(&self) -> [u8; MLKEM_1024_X448_SECRET_KEY_SIZE] {
+        self.seed
+    }
+
+    /// Generates a fresh random keypair.
+    ///
+    /// Returns [`MlKem1024X448Error::Random`] when the operating system's
+    /// random number generator is unavailable or fails.
+    #[cfg(feature = "random")]
+    pub fn generate() -> Result<(Self, MlKem1024X448PublicKey), MlKem1024X448Error> {
+        let seed: [u8; MLKEM_1024_X448_SEED_SIZE] = crate::random::bytes()?;
+        Ok(Self::generate_derand(&seed))
+    }
+
+    /// Generates a keypair deterministically from a 32-byte seed.
+    ///
+    /// This is intended for test vectors and protocols that need reproducible
+    /// key generation. The same seed always produces the same keypair; it must
+    /// not be reused for a real key.
+    pub fn generate_derand(seed: &[u8; MLKEM_1024_X448_SEED_SIZE]) -> (Self, MlKem1024X448PublicKey) {
+        Self::expand(seed)
+    }
+
+    /// Returns the encapsulation key corresponding to this decapsulation key.
+    pub fn public_key(&self) -> MlKem1024X448PublicKey {
+        MlKem1024X448PublicKey {
+            mlkem_public_key: self.mlkem_secret_key.public_key(),
+            x448_public_key: x448::PublicKey::from_bytes(&self.x448_public_key_bytes),
+        }
+    }
+
+    /// Decapsulates `ciphertext`, recovering the shared secret encapsulated in
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024X448Error::InvalidCiphertext`] when the X448
+    /// ciphertext component is a low-order point (its shared secret would be
+    /// all zeros). Returns [`MlKem1024X448Error::InvalidSecretKey`] only if the
+    /// internally expanded ML-KEM-1024 key fails its consistency check; this
+    /// cannot happen for a key produced by this module.
+    pub fn decapsulate(
+        &self,
+        ciphertext: &[u8; MLKEM_1024_X448_CIPHERTEXT_SIZE],
+    ) -> Result<[u8; MLKEM_1024_X448_SHARED_SECRET_SIZE], MlKem1024X448Error> {
+        let (ct_pq, ct_t) = ciphertext.split_at(CIPHERTEXT_SIZE_1024);
+        let ct_pq: &[u8; CIPHERTEXT_SIZE_1024] = ct_pq.try_into().expect("split length is fixed");
+        let ct_t: &[u8; x448::KEY_SIZE] = ct_t.try_into().expect("split length is fixed");
+
+        let mut ss_pq = self
+            .mlkem_secret_key
+            .decapsulate(ct_pq)
+            .map_err(|_| MlKem1024X448Error::InvalidSecretKey)?;
+
+        let ct_t_key = x448::PublicKey::from_bytes(ct_t);
+        let mut ss_t = self
+            .x448_secret_key
+            .ecdh(&ct_t_key)
+            .map_err(|_| MlKem1024X448Error::InvalidCiphertext)?;
+
+        let ss = combiner_x448(&ss_pq, &ss_t, ct_t, &self.x448_public_key_bytes);
+        wipe(&mut ss_pq);
+        wipe(&mut ss_t);
+        Ok(ss)
+    }
+
+    fn expand(seed: &[u8; MLKEM_1024_X448_SEED_SIZE]) -> (Self, MlKem1024X448PublicKey) {
+        let mut expanded = [0u8; X448_EXPANDED_SEED_SIZE];
+        Shake256::hash(seed, &mut expanded);
+
+        let mlkem_coins: &[u8; 64] = expanded[..64].try_into().expect("split length is fixed");
+        let (mlkem_secret_key, mlkem_public_key) = SecretKey1024::generate_derand(mlkem_coins);
+
+        let x448_secret_key = x448::SecretKey::from_bytes(
+            expanded[64..X448_EXPANDED_SEED_SIZE]
+                .try_into()
+                .expect("split length is fixed"),
+        );
+        let x448_public_key_bytes = x448_secret_key.public_key().to_bytes();
+
+        wipe(&mut expanded);
+
+        let secret_key = MlKem1024X448SecretKey {
+            seed: *seed,
+            mlkem_secret_key,
+            x448_secret_key,
+            x448_public_key_bytes,
+        };
+        let public_key = MlKem1024X448PublicKey {
+            mlkem_public_key,
+            x448_public_key: x448::PublicKey::from_bytes(&x448_public_key_bytes),
+        };
+        (secret_key, public_key)
+    }
+}
+
+impl From<&[u8; MLKEM_1024_X448_SECRET_KEY_SIZE]> for MlKem1024X448SecretKey {
+    fn from(bytes: &[u8; MLKEM_1024_X448_SECRET_KEY_SIZE]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for MlKem1024X448SecretKey {
+    type Error = MlKem1024X448Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self::from_bytes(
+            bytes.try_into().map_err(|_| MlKem1024X448Error::InvalidSecretKey)?,
+        ))
+    }
+}
+
+/// `MLKEM1024-X448` encapsulation (public) key.
+///
+/// See [`MlKem1024X448SecretKey`] for a usage example.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlKem1024X448PublicKey {
+    mlkem_public_key: PublicKey1024,
+    x448_public_key: x448::PublicKey,
+}
+
+impl MlKem1024X448PublicKey {
+    /// Parses an encapsulation key from its 1624-byte encoding
+    /// (ML-KEM-1024 encapsulation key followed by the X448 public key).
+    ///
+    /// Non-canonical X448 encodings are reduced modulo the field prime, as
+    /// required by RFC 7748. Low-order X448 points are rejected because they
+    /// would make the X448 shared secret all zeros.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024X448Error::InvalidPublicKey`] when the ML-KEM-1024
+    /// part fails the FIPS 203 modulus check or the X448 part is a low-order
+    /// point.
+    pub fn from_bytes(bytes: &[u8; MLKEM_1024_X448_PUBLIC_KEY_SIZE]) -> Result<Self, MlKem1024X448Error> {
+        let (mlkem_bytes, x448_bytes) = bytes.split_at(PUBLIC_KEY_SIZE_1024);
+        let mlkem_public_key = PublicKey1024::from_bytes(mlkem_bytes.try_into().expect("split length is fixed"))
+            .map_err(|_| MlKem1024X448Error::InvalidPublicKey)?;
+
+        let x448_public_key = x448::PublicKey::from_bytes(x448_bytes.try_into().expect("split length is fixed"));
+        if x448_public_key.is_low_order() {
+            return Err(MlKem1024X448Error::InvalidPublicKey);
+        }
+
+        Ok(Self {
+            mlkem_public_key,
+            x448_public_key,
+        })
+    }
+
+    /// Returns the 1624-byte encoding of this encapsulation key.
+    pub fn to_bytes(&self) -> [u8; MLKEM_1024_X448_PUBLIC_KEY_SIZE] {
+        let mut bytes = [0u8; MLKEM_1024_X448_PUBLIC_KEY_SIZE];
+        bytes[..PUBLIC_KEY_SIZE_1024].copy_from_slice(&self.mlkem_public_key.to_bytes());
+        bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&self.x448_public_key.to_bytes());
+        bytes
+    }
+
+    /// Encapsulates a fresh random shared secret against this public key.
+    ///
+    /// Returns [`MlKem1024X448Error::Random`] when the operating system's
+    /// random number generator is unavailable or fails.
+    #[cfg(feature = "random")]
+    pub fn encapsulate(
+        &self,
+    ) -> Result<([u8; MLKEM_1024_X448_SHARED_SECRET_SIZE], [u8; MLKEM_1024_X448_CIPHERTEXT_SIZE]), MlKem1024X448Error>
+    {
+        let randomness: [u8; MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE] = crate::random::bytes()?;
+        self.encapsulate_derand(&randomness)
+    }
+
+    /// Encapsulates a shared secret using the given 88-byte randomness.
+    ///
+    /// The first 32 bytes are the ML-KEM-1024 message and the last 56 bytes
+    /// seed the ephemeral X448 scalar. The same randomness must not be reused
+    /// across encapsulations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MlKem1024X448Error::InvalidPublicKey`] if the (already
+    /// validated) X448 key produces an all-zero shared secret. This requires
+    /// either a malformed key or an ephemeral scalar congruent to zero, and is
+    /// cryptographically negligible.
+    pub fn encapsulate_derand(
+        &self,
+        randomness: &[u8; MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE],
+    ) -> Result<([u8; MLKEM_1024_X448_SHARED_SECRET_SIZE], [u8; MLKEM_1024_X448_CIPHERTEXT_SIZE]), MlKem1024X448Error>
+    {
+        let (mlkem_coins, x448_seed) = randomness.split_at(32);
+        let (mut ss_pq, ct_pq) = self
+            .mlkem_public_key
+            .encapsulate_derand(mlkem_coins.try_into().expect("split length is fixed"));
+
+        let ephemeral = x448::SecretKey::from_bytes(x448_seed.try_into().expect("split length is fixed"));
+        let ct_t = ephemeral.public_key().to_bytes();
+        let mut ss_t = ephemeral
+            .ecdh(&self.x448_public_key)
+            .map_err(|_| MlKem1024X448Error::InvalidPublicKey)?;
+
+        let ss = combiner_x448(&ss_pq, &ss_t, &ct_t, &self.x448_public_key.to_bytes());
+        wipe(&mut ss_pq);
+        wipe(&mut ss_t);
+
+        let mut ciphertext = [0u8; MLKEM_1024_X448_CIPHERTEXT_SIZE];
+        ciphertext[..CIPHERTEXT_SIZE_1024].copy_from_slice(&ct_pq);
+        ciphertext[CIPHERTEXT_SIZE_1024..].copy_from_slice(&ct_t);
+        Ok((ss, ciphertext))
+    }
+}
+
+impl TryFrom<&[u8]> for MlKem1024X448PublicKey {
+    type Error = MlKem1024X448Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Self::from_bytes(bytes.try_into().map_err(|_| MlKem1024X448Error::InvalidPublicKey)?)
+    }
+}
+
+/// The CG `C2PRICombiner` with SHA3-256 as the KDF.
 #[inline]
-fn wipe(bytes: &mut [u8]) {
-    #[cfg(feature = "zeroize")]
-    {
-        bytes.zeroize();
-    }
-    #[cfg(not(feature = "zeroize"))]
-    {
-        let _ = bytes;
-    }
+fn combiner_x448(
+    ss_pq: &[u8; SHARED_SECRET_SIZE],
+    ss_t: &[u8; x448::SHARED_SECRET_SIZE],
+    ct_t: &[u8; x448::KEY_SIZE],
+    ek_t: &[u8; x448::KEY_SIZE],
+) -> [u8; SHARED_SECRET_SIZE] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(ss_pq);
+    hasher.update(ss_t);
+    hasher.update(ct_t);
+    hasher.update(ek_t);
+    hasher.update(MLKEM_1024_X448_LABEL);
+    hasher.sum().as_ref().try_into().expect("SHA3-256 output is 32 bytes")
 }
 
 #[cfg(test)]

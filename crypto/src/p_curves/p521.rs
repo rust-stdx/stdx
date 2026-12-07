@@ -384,6 +384,77 @@ impl Curve for P521 {
     const GENERATOR_X: CurveUint = GENERATOR_X;
     const GENERATOR_Y: CurveUint = GENERATOR_Y;
 
+    fn comb_base() -> [CurveUint; 6] {
+        [
+            CurveUint::from_limbs([
+                0x1036eb9b66fd07ca,
+                0x6ca52cc16b7fb490,
+                0x512e973ed3e0c270,
+                0x889980bf73d92d11,
+                0x38b4cfe4a4005eea,
+                0xb6f992cc8ceb4313,
+                0xd0ac2f8d6daf7c23,
+                0x1ccfbf17e32a93cb,
+                0x00000000000000c2,
+            ]),
+            CurveUint::from_limbs([
+                0x7bd9d6f12f508cca,
+                0xe82d7171595a72af,
+                0x25d0297697512873,
+                0xefc1de8b8cf39fbc,
+                0x25e6b77f9a1237f4,
+                0x9f3b73e7d4d98b5d,
+                0xe1fda62beccb07fe,
+                0xdb813b03625350cf,
+                0x0000000000000014,
+            ]),
+            CurveUint::from_limbs([
+                0x5f56b5a41bc0fa77,
+                0x6cdd6bb564fd36f5,
+                0xd0ac68b58a5b7c7f,
+                0x4a92d9bf09919ef9,
+                0xc305e12b71c3c520,
+                0x554a9d1cdb699aee,
+                0x7fde007761f54643,
+                0x99c13124479115ce,
+                0x0000000000000039,
+            ]),
+            CurveUint::from_limbs([
+                0x25f890e1c271ac2d,
+                0x1353ccd394b370ac,
+                0xc7b5adf6744d4011,
+                0x9ccd7687be378127,
+                0xa8489b5c06c4e3cd,
+                0x1945580a305505f9,
+                0x07190a204ab3b12b,
+                0x0ff53eb11534ea4d,
+                0x0000000000000159,
+            ]),
+            CurveUint::from_limbs([
+                0x05a704cc2934ed82,
+                0x647089fb989edd8c,
+                0xe0b239d40ce7c62d,
+                0x4c892ea6105a5eff,
+                0xa519395fd5ed6b04,
+                0x806c7003509ed794,
+                0x882e9886e70ce5c4,
+                0x50730ca1ff01f6a9,
+                0x0000000000000088,
+            ]),
+            CurveUint::from_limbs([
+                0x90a78a16dbcc5484,
+                0xc1ab078cfd454b50,
+                0x6f488252cb09e525,
+                0xdd663f53e19b2ed7,
+                0x16b10da1a67bf59c,
+                0xb47f6b9536bb770a,
+                0x6bdc8428777b2bce,
+                0xcd02ae3d561553f8,
+                0x0000000000000017,
+            ]),
+        ]
+    }
+
     #[inline]
     fn field_mul(a: &Self::U, b: &Self::U) -> Self::U {
         p521_fast_mul_mod(a, b)
@@ -449,6 +520,8 @@ pub fn is_valid_public_key(public_key: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(dead_code)]
+    use random::RngExt;
+
     use super::*;
     use crate::p_curves::p_curves;
 
@@ -900,50 +973,50 @@ mod tests {
 
     #[test]
     fn p521_fast_mul_mod_matches_generic() {
-        for _ in 0..1000 {
-            let a_bytes: [u8; 66] = random::random();
-            let b_bytes: [u8; 66] = random::random();
-            let a_opt = FieldElement::from_bytes(&a_bytes);
-            let b_opt = FieldElement::from_bytes(&b_bytes);
-            if a_opt.is_none() || b_opt.is_none() {
-                continue;
+        let one = U521::ONE;
+        let p_minus_1 = MODULUS_P.sub_raw(&one).0;
+        let p_minus_2 = p_minus_1.sub_raw(&one).0;
+        let edges = [
+            U521::ZERO,
+            one,
+            U521::from_u64(2),
+            U521::from_limbs([
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1,
+            ]),
+            U521::from_limbs([0, 0, 0, 0, 0, 0, 0, 0, 0x1ff]),
+            p_minus_1,
+            p_minus_2,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(
+                    p521_fast_mul_mod(&a, &b),
+                    a.mul_mod(&b, &MODULUS_P),
+                    "edge mismatch for {a:?} * {b:?}"
+                );
             }
-            let a = a_opt.unwrap();
-            let b = b_opt.unwrap();
-            let expected = U521::from_limbs({
-                let mut p = [0u64; 18];
-                for i in 0..9 {
-                    let mut c = 0u64;
-                    for j in 0..9 {
-                        let (v, cc) = mac(p[i + j], a.0.limbs[i], b.0.limbs[j], c);
-                        p[i + j] = v;
-                        c = cc;
-                    }
-                    p[i + 9] = c;
-                }
-                let mut rem = [0u64; 9];
-                for bi in (0..1152).rev() {
-                    let li = bi / 64;
-                    let pi = bi % 64;
-                    let bit = (p[li] >> pi) & 1;
-                    let mut shifted = [0u64; 9];
-                    let mut carry = bit;
-                    for j in 0..9 {
-                        let next = rem[j] >> 63;
-                        shifted[j] = (rem[j] << 1) | carry;
-                        carry = next;
-                    }
-                    let (red, br) = U521::from_limbs(shifted).sub_raw(&MODULUS_P);
-                    if carry == 1 || br == 0 {
-                        rem = red.limbs;
-                    } else {
-                        rem = shifted;
-                    }
-                }
-                rem
-            });
-            let fast = p521_fast_mul_mod(&a.0, &b.0);
-            assert_eq!(expected, fast, "mismatch in p521_fast_mul_mod");
+        }
+
+        let mut rng = random::thread_rng();
+        for _ in 0..20_000 {
+            let a_bytes: [u8; 66] = rng.random();
+            let b_bytes: [u8; 66] = rng.random();
+            let (Some(a), Some(b)) = (FieldElement::from_bytes(&a_bytes), FieldElement::from_bytes(&b_bytes)) else {
+                continue;
+            };
+            assert_eq!(
+                p521_fast_mul_mod(&a.0, &b.0),
+                a.0.mul_mod(&b.0, &MODULUS_P),
+                "mismatch in p521_fast_mul_mod"
+            );
         }
     }
 
@@ -981,6 +1054,64 @@ mod tests {
         let shared = ecdh(&private_key, &generator).unwrap();
         assert_eq!(shared, key.public_key().x_y().0);
         assert_eq!(shared, hex::decode_array::<66>((RFC6979_PUBLIC_X).as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn ecdh_rfc5903_section_8_3() {
+        // RFC 5903 Section 8.3 — 521-Bit Random ECP Group test vector.
+        let i_priv = hex::decode_array::<66>(
+            ("0037ade9319a89f4dabdb3ef411aaccca5123c61acab57b5393dce47608172a0\
+              95aa85a30fe1c2952c6771d937ba9777f5957b2639bab072462f68c27a57382d\
+              4a52")
+                .as_bytes(),
+        )
+        .unwrap();
+        let i_pub = hex::decode_array::<133>(
+            ("040015417e84dbf28c0ad3c278713349dc7df153c897a1891bd98bab4357c9ecbe\
+              e1e3bf42e00b8e380aeae57c2d107564941885942af5a7f4601723c4195d176c\
+              ed3e017cae20b6641d2eeb695786d8c946146239d099e18e1d5a514c739d7cb4\
+              a10ad8a788015ac405d7799dc75e7b7d5b6cf2261a6a7f1507438bf01beb6ca3\
+              926f9582")
+                .as_bytes(),
+        )
+        .unwrap();
+        let r_priv = hex::decode_array::<66>(
+            ("0145ba99a847af43793fdd0e872e7cdfa16be30fdc780f97bccc3f078380201e\
+              9c677d600b343757a3bdbf2a3163e4c2f869cca7458aa4a4effc311f5cb15168\
+              5eb9")
+                .as_bytes(),
+        )
+        .unwrap();
+        let r_pub = hex::decode_array::<133>(
+            ("0400d0b3975ac4b799f5bea16d5e13e9af971d5e9b984c9f39728b5e5739735a21\
+              9b97c356436adc6e95bb0352f6be64a6c2912d4ef2d0433ced2b6171640012d9\
+              460f015c68226383956e3bd066e797b623c27ce0eac2f551a10c2c724d985207\
+              7b87220b6536c5c408a1d2aebb8e86d678ae49cb57091f4732296579ab44fcd1\
+              7f0fc56a")
+                .as_bytes(),
+        )
+        .unwrap();
+        let expected_shared = hex::decode_array::<66>(
+            ("01144c7d79ae6956bc8edb8e7c787c4521cb086fa64407f97894e5e6b2d79b04\
+              d1427e73ca4baa240a34786859810c06b3c715a3a8cc3151f2bee417996d19f3\
+              ddea")
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let alice = SecretKey::from_bytes(&i_priv).unwrap();
+        let bob = SecretKey::from_bytes(&r_priv).unwrap();
+        let bob_pub = PublicKey::from_bytes(&r_pub).unwrap();
+        let alice_pub = PublicKey::from_bytes(&i_pub).unwrap();
+
+        assert_eq!(alice.public_key().to_bytes(), i_pub);
+        assert_eq!(bob.public_key().to_bytes(), r_pub);
+
+        let alice_shared = alice.ecdh(&bob_pub).unwrap();
+        let bob_shared = bob.ecdh(&alice_pub).unwrap();
+
+        assert_eq!(alice_shared, expected_shared);
+        assert_eq!(bob_shared, expected_shared);
     }
 
     #[test]
@@ -1122,8 +1253,9 @@ mod tests {
 
     #[test]
     fn sqrt_matches_squares_and_rejects_non_residues() {
+        let mut rng = random::thread_rng();
         for _ in 0..100 {
-            let bytes: [u8; 66] = random::random();
+            let bytes: [u8; 66] = rng.random();
             let Some(x) = FieldElement::from_bytes(&bytes) else {
                 continue;
             };
@@ -1135,9 +1267,10 @@ mod tests {
 
     #[test]
     fn ecdsa_sign_then_verify_consistent_for_random_keys() {
+        let mut rng = random::thread_rng();
         for _ in 0..5 {
             let key = SecretKey::generate().unwrap();
-            let msg = random::random::<[u8; 32]>();
+            let msg = rng.random::<[u8; 32]>();
             let sig = key.sign(&msg).unwrap();
             assert!(key.public_key().verify(&msg, &sig).is_ok());
         }
@@ -1442,5 +1575,12 @@ mod tests {
     #[test]
     fn rfc6979_state_zeroize_clears_drbg() {
         p_curves::test_support::rfc6979_state_zeroize_clears_drbg::<P521>();
+    }
+
+    #[test]
+    fn comb_matches_windowed_base() {
+        p_curves::test_support::comb_matches_windowed::<P521>();
+        p_curves::test_support::identity_is_additive_neutral::<P521>();
+        p_curves::test_support::zero_has_no_inverse::<P521>();
     }
 }

@@ -382,6 +382,47 @@ impl Curve for P224 {
     const GENERATOR_X: CurveUint = GENERATOR_X;
     const GENERATOR_Y: CurveUint = GENERATOR_Y;
 
+    fn comb_base() -> [CurveUint; 6] {
+        [
+            CurveUint::from_limbs([
+                0x5efd9675666ebbe9,
+                0x2a43bca7664d40ce,
+                0xf99bc52242df8d8a,
+                0x000000001f49bbb0,
+            ]),
+            CurveUint::from_limbs([
+                0x6229e0b892dc9c43,
+                0x10d0ece8608436e6,
+                0xb8d321dc858f1853,
+                0x000000009812dd4e,
+            ]),
+            CurveUint::from_limbs([
+                0xa00641966cab26e3,
+                0x3a0b91fb2991fab0,
+                0x5f8ebeefec27a4e1,
+                0x000000000499aa8a,
+            ]),
+            CurveUint::from_limbs([
+                0x507510407766af5d,
+                0xf70684d929610d54,
+                0x338c5b81d77aae82,
+                0x000000006916f6d4,
+            ]),
+            CurveUint::from_limbs([
+                0x6ee28cae2df5312d,
+                0x7c4cc71b61d16f5c,
+                0x899b4779b7619a3e,
+                0x0000000005c73240,
+            ]),
+            CurveUint::from_limbs([
+                0xda9f7f6382c73e3a,
+                0xfd5618615165c56b,
+                0xb08394641fab2116,
+                0x0000000072855882,
+            ]),
+        ]
+    }
+
     #[inline]
     fn field_mul(a: &Self::U, b: &Self::U) -> Self::U {
         a.mul_mod_barrett_w::<10>(b, &MODULUS_P, &P_MU)
@@ -436,6 +477,8 @@ pub fn is_valid_public_key(public_key: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(dead_code)]
+    use random::RngExt;
+
     use super::*;
     use crate::p_curves::p_curves;
 
@@ -977,8 +1020,9 @@ mod tests {
     fn sqrt_matches_squares_and_rejects_non_residues() {
         // Squares always have a root that squares back to the input, and that
         // root is one of the two square roots (±x).
+        let mut rng = random::thread_rng();
         for _ in 0..500 {
-            let bytes: [u8; 28] = random::random();
+            let bytes: [u8; 28] = rng.random();
             let Some(x) = FieldElement::from_bytes(&bytes) else {
                 continue;
             };
@@ -1024,9 +1068,10 @@ mod tests {
     fn barrett_mul_matches_generic() {
         // Verify the Barrett-based field and scalar multiplications match the
         // generic (bit-serial) Uint::mul_mod.
+        let mut rng = random::thread_rng();
         for _ in 0..1000 {
-            let a_bytes: [u8; 28] = random::random();
-            let b_bytes: [u8; 28] = random::random();
+            let a_bytes: [u8; 28] = rng.random();
+            let b_bytes: [u8; 28] = rng.random();
             let (Some(a), Some(b)) = (FieldElement::from_bytes(&a_bytes), FieldElement::from_bytes(&b_bytes)) else {
                 continue;
             };
@@ -1462,5 +1507,12 @@ mod tests {
     #[test]
     fn rfc6979_state_zeroize_clears_drbg() {
         p_curves::test_support::rfc6979_state_zeroize_clears_drbg::<P224>();
+    }
+
+    #[test]
+    fn comb_matches_windowed_base() {
+        p_curves::test_support::comb_matches_windowed::<P224>();
+        p_curves::test_support::identity_is_additive_neutral::<P224>();
+        p_curves::test_support::zero_has_no_inverse::<P224>();
     }
 }

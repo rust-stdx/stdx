@@ -7,11 +7,17 @@
 
 use alloc_counter::measure;
 use crypto::{
+    Hasher,
+    curve448::{ed448, x448},
     mldsa::{
-        MlDsa44SecretKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65SecretKey, MlDsa87Ed25519MessageRepresentative,
-        MlDsa87Ed25519SecretKey, MlDsa87Ed25519Signature, MlDsa87SecretKey,
+        MlDsa44Ed25519Sha512SecretKey, MlDsa44SecretKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65SecretKey,
+        MlDsa87EcdsaP384Sha512MessageRepresentative, MlDsa87EcdsaP384Sha512SecretKey, MlDsa87EcdsaP384Sha512Signature,
+        MlDsa87EcdsaP521Sha512MessageRepresentative, MlDsa87EcdsaP521Sha512SecretKey, MlDsa87EcdsaP521Sha512Signature,
+        MlDsa87Ed448Shake256MessageRepresentative, MlDsa87Ed448Shake256SecretKey, MlDsa87Ed448Shake256Signature,
+        MlDsa87SecretKey,
     },
     mlkem::{SecretKey768, SecretKey1024},
+    p384, p521,
 };
 
 /// Runs `f` and asserts it performed no allocations.
@@ -22,6 +28,36 @@ fn assert_no_alloc<R>(name: &str, f: impl FnOnce() -> R) {
         "{name} allocated {} time(s) / {} byte(s)",
         counts.calls, counts.bytes
     );
+}
+
+#[test]
+fn curve448_does_not_allocate() {
+    let seed = [0x5au8; 57];
+    let key = ed448::SecretKey::from_bytes(&seed);
+    let public_key = key.public_key();
+    let message = vec![0xa5u8; 10_000];
+    let signature = key.sign(&message);
+    let x_key = x448::SecretKey::from_bytes(&[0x33u8; 56]);
+    let x_public = x_key.public_key();
+
+    // Warm up the lazily initialized base table.
+    let _ = ed448::SecretKey::from_bytes(&seed).sign(b"warmup");
+
+    assert_no_alloc("ed448 keygen", || ed448::SecretKey::from_bytes(&seed));
+    assert_no_alloc("ed448 sign", || key.sign(&message));
+    assert_no_alloc("ed448 verify", || public_key.verify(&message, &signature));
+    assert_no_alloc("ed448 verify invalid", || public_key.verify(&message, &[0u8; 114]));
+    assert_no_alloc("ed448 parse public", || ed448::PublicKey::from_bytes(&public_key.to_bytes()));
+    assert_no_alloc("ed448 parse invalid public", || ed448::PublicKey::from_bytes(&[0u8; 57]));
+    assert_no_alloc("ed448 parse bad length", || ed448::SecretKey::try_from(&[0u8; 3][..]));
+    assert_no_alloc("ed448 context too long sign", || key.sign_with_context(b"m", &[0u8; 300]));
+    assert_no_alloc("ed448 context too long verify", || {
+        public_key.verify_with_context(b"m", &signature, &[0u8; 300])
+    });
+    assert_no_alloc("x448 keygen", || x448::SecretKey::from_bytes(&[0x33u8; 56]));
+    assert_no_alloc("x448 ecdh", || x_key.ecdh(&x_public));
+    assert_no_alloc("x448 ecdh low order", || x_key.ecdh(&x448::PublicKey::from_bytes(&[0u8; 56])));
+    assert_no_alloc("x448 parse bad length", || x448::PublicKey::try_from(&[0u8; 3][..]));
 }
 
 #[test]
@@ -72,6 +108,34 @@ fn ml_dsa_does_not_allocate() {
 }
 
 #[test]
+fn mldsa44_ed25519_does_not_allocate() {
+    let seed = [3u8; 64];
+    let rnd = [1u8; 32];
+    let msg = b"composite allocation regression";
+
+    let key = MlDsa44Ed25519Sha512SecretKey::new(&seed);
+    let public_key = key.public_key();
+    let signature = key.sign_derand(msg, b"ctx", &rnd).unwrap();
+    assert!(public_key.verify(msg, &signature, b"ctx").is_ok());
+
+    assert_no_alloc("mldsa44-ed25519 keygen", || MlDsa44Ed25519Sha512SecretKey::new(&seed));
+    assert_no_alloc("mldsa44-ed25519 sign", || key.sign_derand(msg, b"ctx", &rnd));
+    assert_no_alloc("mldsa44-ed25519 verify", || public_key.verify(msg, &signature, b"ctx"));
+
+    let ctx = [0u8; 256];
+    assert_no_alloc("mldsa44-ed25519 sign context too long", || key.sign_derand(msg, &ctx, &rnd));
+    assert_no_alloc("mldsa44-ed25519 verify context too long", || {
+        public_key.verify(msg, &signature, &ctx)
+    });
+
+    let mut bad_signature = signature;
+    bad_signature[0] ^= 1;
+    assert_no_alloc("mldsa44-ed25519 verify reject", || {
+        public_key.verify(msg, &bad_signature, b"ctx")
+    });
+}
+
+#[test]
 fn mldsa65_ed25519_does_not_allocate() {
     let seed = [3u8; 64];
     let rnd = [1u8; 32];
@@ -100,62 +164,190 @@ fn mldsa65_ed25519_does_not_allocate() {
 }
 
 #[test]
-fn mldsa87_ed25519_parallelhash256_does_not_allocate() {
-    let seed = [3u8; 64];
+fn mldsa87_ed448_shake256_does_not_allocate() {
+    let seed = [3u8; MlDsa87Ed448Shake256SecretKey::SIZE];
     let rnd = [1u8; 32];
     let ctx = b"ctx";
     let msg = vec![0x5au8; 10_000];
 
-    let key = MlDsa87Ed25519SecretKey::new(&seed);
+    let key = MlDsa87Ed448Shake256SecretKey::new(&seed);
     let public_key = key.public_key();
     let signature = key.sign_derand(&msg, ctx, &rnd).unwrap();
     assert!(public_key.verify(&msg, &signature, ctx).is_ok());
 
     let prehash = {
-        let mut hasher = MlDsa87Ed25519MessageRepresentative::hasher();
+        let mut hasher = MlDsa87Ed448Shake256MessageRepresentative::hasher();
         hasher.update(&msg);
         let mut out = [0u8; 64];
-        hasher.finalize_into(&mut out);
+        out.copy_from_slice(hasher.sum().as_ref());
         out
     };
     let prehashed_signature = key.sign_prehashed_derand(&prehash, ctx, &rnd).unwrap();
     assert_eq!(prehashed_signature, signature);
 
-    assert_no_alloc("mldsa87-ed25519 keygen", || MlDsa87Ed25519SecretKey::new(&seed));
-    assert_no_alloc("mldsa87-ed25519 sign", || key.sign_derand(&msg, ctx, &rnd));
-    assert_no_alloc("mldsa87-ed25519 verify", || public_key.verify(&msg, &signature, ctx));
-    assert_no_alloc("mldsa87-ed25519 streaming prehash", || {
-        let mut hasher = MlDsa87Ed25519MessageRepresentative::hasher();
+    assert_no_alloc("mldsa87-ed448 keygen", || MlDsa87Ed448Shake256SecretKey::new(&seed));
+    assert_no_alloc("mldsa87-ed448 sign", || key.sign_derand(&msg, ctx, &rnd));
+    assert_no_alloc("mldsa87-ed448 verify", || public_key.verify(&msg, &signature, ctx));
+    assert_no_alloc("mldsa87-ed448 streaming prehash", || {
+        let mut hasher = MlDsa87Ed448Shake256MessageRepresentative::hasher();
         hasher.update(&msg);
         let mut out = [0u8; 64];
-        hasher.finalize_into(&mut out);
+        out.copy_from_slice(hasher.sum().as_ref());
         out
     });
-    assert_no_alloc("mldsa87-ed25519 sign prehashed", || {
+    assert_no_alloc("mldsa87-ed448 sign prehashed", || {
         key.sign_prehashed_derand(&prehash, ctx, &rnd)
     });
-    assert_no_alloc("mldsa87-ed25519 verify prehashed", || {
+    assert_no_alloc("mldsa87-ed448 verify prehashed", || {
         public_key.verify_prehashed(&prehash, &signature, ctx)
     });
 
     let long_ctx = [0u8; 256];
-    assert_no_alloc("mldsa87-ed25519 sign context too long", || {
+    assert_no_alloc("mldsa87-ed448 sign context too long", || {
         key.sign_derand(msg.as_slice(), &long_ctx, &rnd)
     });
-    assert_no_alloc("mldsa87-ed25519 verify context too long", || {
+    assert_no_alloc("mldsa87-ed448 verify context too long", || {
         public_key.verify(msg.as_slice(), &signature, &long_ctx)
     });
-    assert_no_alloc("mldsa87-ed25519 sign prehashed context too long", || {
+    assert_no_alloc("mldsa87-ed448 sign prehashed context too long", || {
         key.sign_prehashed_derand(&prehash, &long_ctx, &rnd)
     });
-    assert_no_alloc("mldsa87-ed25519 verify prehashed context too long", || {
+    assert_no_alloc("mldsa87-ed448 verify prehashed context too long", || {
         public_key.verify_prehashed(&prehash, &signature, &long_ctx)
     });
 
     let mut bad_signature = signature.to_bytes();
     bad_signature[0] ^= 1;
-    let bad_signature = MlDsa87Ed25519Signature::from_bytes(&bad_signature);
-    assert_no_alloc("mldsa87-ed25519 verify reject", || {
+    let bad_signature = MlDsa87Ed448Shake256Signature::from_bytes(&bad_signature);
+    assert_no_alloc("mldsa87-ed448 verify reject", || {
+        public_key.verify(msg.as_slice(), &bad_signature, ctx)
+    });
+}
+
+#[test]
+fn mldsa87_ecdsa_p384_sha512_does_not_allocate() {
+    let seed = [3u8; 32];
+    let scalar = [1u8; 48];
+    let rnd = [1u8; 32];
+    let ctx = b"ctx";
+    let msg = vec![0x5au8; 10_000];
+
+    let key = MlDsa87EcdsaP384Sha512SecretKey::from_seeds(&seed, &scalar).unwrap();
+    let public_key = key.public_key();
+    let signature = key.sign_derand(&msg, ctx, &rnd).unwrap();
+    assert!(public_key.verify(&msg, &signature, ctx).is_ok());
+
+    let prehash = {
+        let mut hasher = MlDsa87EcdsaP384Sha512MessageRepresentative::hasher();
+        hasher.update(&msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hasher.sum().as_ref());
+        out
+    };
+    let prehashed_signature = key.sign_prehashed_derand(&prehash, ctx, &rnd).unwrap();
+    assert_eq!(prehashed_signature, signature);
+
+    assert_no_alloc("mldsa87-ecdsa-p384 keygen", || {
+        MlDsa87EcdsaP384Sha512SecretKey::from_seeds(&seed, &scalar)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 sign", || key.sign_derand(&msg, ctx, &rnd));
+    assert_no_alloc("mldsa87-ecdsa-p384 verify", || public_key.verify(&msg, &signature, ctx));
+    assert_no_alloc("mldsa87-ecdsa-p384 streaming prehash", || {
+        let mut hasher = MlDsa87EcdsaP384Sha512MessageRepresentative::hasher();
+        hasher.update(&msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hasher.sum().as_ref());
+        out
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 sign prehashed", || {
+        key.sign_prehashed_derand(&prehash, ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 verify prehashed", || {
+        public_key.verify_prehashed(&prehash, &signature, ctx)
+    });
+
+    let long_ctx = [0u8; 256];
+    assert_no_alloc("mldsa87-ecdsa-p384 sign context too long", || {
+        key.sign_derand(msg.as_slice(), &long_ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 verify context too long", || {
+        public_key.verify(msg.as_slice(), &signature, &long_ctx)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 sign prehashed context too long", || {
+        key.sign_prehashed_derand(&prehash, &long_ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p384 verify prehashed context too long", || {
+        public_key.verify_prehashed(&prehash, &signature, &long_ctx)
+    });
+
+    let mut bad_signature = signature.as_bytes().to_vec();
+    bad_signature[0] ^= 1;
+    let bad_signature = MlDsa87EcdsaP384Sha512Signature::from_bytes(&bad_signature).unwrap();
+    assert_no_alloc("mldsa87-ecdsa-p384 verify reject", || {
+        public_key.verify(msg.as_slice(), &bad_signature, ctx)
+    });
+}
+
+#[test]
+fn mldsa87_ecdsa_p521_sha512_does_not_allocate() {
+    let seed = [3u8; 32];
+    let scalar = [1u8; 66];
+    let rnd = [1u8; 32];
+    let ctx = b"ctx";
+    let msg = vec![0x5au8; 10_000];
+
+    let key = MlDsa87EcdsaP521Sha512SecretKey::from_seeds(&seed, &scalar).unwrap();
+    let public_key = key.public_key();
+    let signature = key.sign_derand(&msg, ctx, &rnd).unwrap();
+    assert!(public_key.verify(&msg, &signature, ctx).is_ok());
+
+    let prehash = {
+        let mut hasher = MlDsa87EcdsaP521Sha512MessageRepresentative::hasher();
+        hasher.update(&msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hasher.sum().as_ref());
+        out
+    };
+    let prehashed_signature = key.sign_prehashed_derand(&prehash, ctx, &rnd).unwrap();
+    assert_eq!(prehashed_signature, signature);
+
+    assert_no_alloc("mldsa87-ecdsa-p521 keygen", || {
+        MlDsa87EcdsaP521Sha512SecretKey::from_seeds(&seed, &scalar)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 sign", || key.sign_derand(&msg, ctx, &rnd));
+    assert_no_alloc("mldsa87-ecdsa-p521 verify", || public_key.verify(&msg, &signature, ctx));
+    assert_no_alloc("mldsa87-ecdsa-p521 streaming prehash", || {
+        let mut hasher = MlDsa87EcdsaP521Sha512MessageRepresentative::hasher();
+        hasher.update(&msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hasher.sum().as_ref());
+        out
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 sign prehashed", || {
+        key.sign_prehashed_derand(&prehash, ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 verify prehashed", || {
+        public_key.verify_prehashed(&prehash, &signature, ctx)
+    });
+
+    let long_ctx = [0u8; 256];
+    assert_no_alloc("mldsa87-ecdsa-p521 sign context too long", || {
+        key.sign_derand(msg.as_slice(), &long_ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 verify context too long", || {
+        public_key.verify(msg.as_slice(), &signature, &long_ctx)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 sign prehashed context too long", || {
+        key.sign_prehashed_derand(&prehash, &long_ctx, &rnd)
+    });
+    assert_no_alloc("mldsa87-ecdsa-p521 verify prehashed context too long", || {
+        public_key.verify_prehashed(&prehash, &signature, &long_ctx)
+    });
+
+    let mut bad_signature = signature.as_bytes().to_vec();
+    bad_signature[0] ^= 1;
+    let bad_signature = MlDsa87EcdsaP521Sha512Signature::from_bytes(&bad_signature).unwrap();
+    assert_no_alloc("mldsa87-ecdsa-p521 verify reject", || {
         public_key.verify(msg.as_slice(), &bad_signature, ctx)
     });
 }
@@ -200,11 +392,15 @@ fn repeated_operations_do_not_leak() {
         let sig = k.sign_derand(b"m", b"", &[4u8; 32]).unwrap();
         let _ = k.public_key().verify(b"m", &sig, b"");
 
+        let ck44 = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+        let csig44 = ck44.sign_derand(b"m", b"", &[5u8; 32]).unwrap();
+        let _ = ck44.public_key().verify(b"m", &csig44, b"");
+
         let ck = MlDsa65Ed25519Sha512SecretKey::new(&[5u8; 64]);
         let csig = ck.sign_derand(b"m", b"", &[6u8; 32]).unwrap();
         let _ = ck.public_key().verify(b"m", &csig, b"");
 
-        let ck87 = MlDsa87Ed25519SecretKey::new(&[7u8; 64]);
+        let ck87 = MlDsa87Ed448Shake256SecretKey::new(&[7u8; MlDsa87Ed448Shake256SecretKey::SIZE]);
         let csig87 = ck87.sign_derand(b"m", b"", &[8u8; 32]).unwrap();
         let _ = ck87.public_key().verify(b"m", &csig87, b"");
     }
@@ -658,4 +854,103 @@ fn aegis_does_not_allocate() {
         let mut stream = Aegis256X4Stream::new(&key, &nonce);
         stream.fill_keystream(&mut buffer);
     });
+}
+
+/// The prime-curve core is stack-only: key generation, ECDSA signing and
+/// verification, ECDH, SEC1 parsing and DER signature decoding must not touch
+/// the heap. (The PEM/PKCS#8 *encoders* allocate by design; those are not
+/// covered here.)
+#[test]
+fn prime_curves_do_not_allocate() {
+    let mut p521_sk = [0u8; 66];
+    p521_sk[65] = 1;
+    let p521_peer = {
+        let mut key = [0u8; 66];
+        key[64] = 1;
+        key
+    };
+
+    let sk384 = p384::SecretKey::from_bytes(&[0x42u8; 48]).unwrap();
+    let pk384 = sk384.public_key();
+    let peer384 = p384::SecretKey::from_bytes(&[0x24u8; 48]).unwrap().public_key();
+    let msg = [0x5au8; 64];
+    let sig384 = sk384.sign(&msg).unwrap();
+
+    let sk521 = p521::SecretKey::from_bytes(&p521_sk).unwrap();
+    let pk521 = sk521.public_key();
+    let peer521 = p521::SecretKey::from_bytes(&p521_peer).unwrap().public_key();
+    let sig521 = sk521.sign(&msg).unwrap();
+
+    assert_no_alloc("p384 keygen", || p384::SecretKey::from_bytes(&[0x42u8; 48]));
+    assert_no_alloc("p384 sign", || sk384.sign(&msg));
+    assert_no_alloc("p384 verify", || pk384.verify(&msg, &sig384));
+    assert_no_alloc("p384 verify invalid", || pk384.verify(&msg, &[0u8; 96]));
+    assert_no_alloc("p384 ecdh", || sk384.ecdh(&peer384));
+    assert_no_alloc("p384 parse public", || p384::PublicKey::from_bytes(&pk384.to_bytes()));
+    assert_no_alloc("p384 parse invalid public", || p384::PublicKey::from_bytes(&[0u8; 97]));
+    let der384 = crypto::encoding::ecdsa::encode_signature_der(&sig384[..48], &sig384[48..]);
+    assert_no_alloc("p384 der decode", || {
+        crypto::encoding::ecdsa::decode_p384_signature_der(&der384)
+    });
+
+    assert_no_alloc("p521 keygen", || p521::SecretKey::from_bytes(&p521_sk));
+    assert_no_alloc("p521 sign", || sk521.sign(&msg));
+    assert_no_alloc("p521 verify", || pk521.verify(&msg, &sig521));
+    assert_no_alloc("p521 verify invalid", || pk521.verify(&msg, &[0u8; 132]));
+    assert_no_alloc("p521 ecdh", || sk521.ecdh(&peer521));
+    assert_no_alloc("p521 parse public", || p521::PublicKey::from_bytes(&pk521.to_bytes()));
+    assert_no_alloc("p521 parse invalid public", || p521::PublicKey::from_bytes(&[0u8; 133]));
+    let der521 = crypto::encoding::ecdsa::encode_signature_der(&sig521[..66], &sig521[66..]);
+    assert_no_alloc("p521 der decode", || {
+        crypto::encoding::ecdsa::decode_p521_signature_der(&der521)
+    });
+}
+
+#[test]
+fn slh_dsa_does_not_allocate() {
+    use crypto::slh_dsa::*;
+
+    macro_rules! slh_dsa_case {
+        ($ty:ty, $seed_size:expr, $n:expr, $sig_size:expr) => {{
+            let seed = [0x5au8; $seed_size];
+            let key = <$ty>::new(&seed);
+            let public = key.public_key();
+            let public_bytes = public.to_bytes();
+            let rand: [u8; $n] = public_bytes[..$n].try_into().unwrap();
+
+            assert_no_alloc(concat!(stringify!($ty), " keygen"), || <$ty>::new(&seed));
+
+            let mut signature = [0u8; $sig_size];
+            key.sign_with_rand_into(&mut signature, b"allocation", b"ctx", &rand)
+                .unwrap();
+            assert_no_alloc(concat!(stringify!($ty), " sign"), || {
+                let mut signature = [0u8; $sig_size];
+                key.sign_with_rand_into(&mut signature, b"allocation", b"ctx", &rand)
+            });
+            assert_no_alloc(concat!(stringify!($ty), " verify"), || {
+                public.verify(b"allocation", &signature, b"ctx")
+            });
+            assert_no_alloc(concat!(stringify!($ty), " verify bad length"), || {
+                public.verify_slice(b"allocation", &signature[..signature.len() - 1], b"ctx")
+            });
+            assert_no_alloc(concat!(stringify!($ty), " context too long"), || {
+                let mut signature = [0u8; $sig_size];
+                key.sign_with_rand_into(&mut signature, b"allocation", &[0u8; 256], &rand)
+            });
+            assert_no_alloc(concat!(stringify!($ty), " parse short key"), || <$ty>::try_from(&seed[..1]));
+        }};
+    }
+
+    slh_dsa_case!(SlhDsaSha2_128sSecretKey, 48, 16, 7_856);
+    slh_dsa_case!(SlhDsaSha2_128fSecretKey, 48, 16, 17_088);
+    slh_dsa_case!(SlhDsaSha2_192sSecretKey, 72, 24, 16_224);
+    slh_dsa_case!(SlhDsaSha2_192fSecretKey, 72, 24, 35_664);
+    slh_dsa_case!(SlhDsaSha2_256sSecretKey, 96, 32, 29_792);
+    slh_dsa_case!(SlhDsaSha2_256fSecretKey, 96, 32, 49_856);
+    slh_dsa_case!(SlhDsaShake_128sSecretKey, 48, 16, 7_856);
+    slh_dsa_case!(SlhDsaShake_128fSecretKey, 48, 16, 17_088);
+    slh_dsa_case!(SlhDsaShake_192sSecretKey, 72, 24, 16_224);
+    slh_dsa_case!(SlhDsaShake_192fSecretKey, 72, 24, 35_664);
+    slh_dsa_case!(SlhDsaShake_256sSecretKey, 96, 32, 29_792);
+    slh_dsa_case!(SlhDsaShake_256fSecretKey, 96, 32, 49_856);
 }

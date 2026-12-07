@@ -405,6 +405,47 @@ impl Curve for P256 {
     const GENERATOR_X: CurveUint = GENERATOR_X;
     const GENERATOR_Y: CurveUint = GENERATOR_Y;
 
+    fn comb_base() -> [CurveUint; 6] {
+        [
+            CurveUint::from_limbs([
+                0x90e75cb48e14db63,
+                0x29493baaad651f7e,
+                0x8492592e326e25de,
+                0x0fa822bc2811aaa5,
+            ]),
+            CurveUint::from_limbs([
+                0xe41124545f462ee7,
+                0x34b1a65050fe82f5,
+                0x6f4ad4bcb3df188b,
+                0xbff44ae8f5dba80d,
+            ]),
+            CurveUint::from_limbs([
+                0x57c84fc9d789bd85,
+                0xfc35ff7dc297eac3,
+                0xfb982fd588c6766e,
+                0x447d739beedb5e67,
+            ]),
+            CurveUint::from_limbs([
+                0x0c7e33c972e25b32,
+                0x3d349b95a7fae500,
+                0xe12e9d953a4aaff7,
+                0x2d4825ab834131ee,
+            ]),
+            CurveUint::from_limbs([
+                0x6cf20ffb313728be,
+                0x96439591a3c6b94a,
+                0x2736ff8344315fc5,
+                0xa6d39677a7849276,
+            ]),
+            CurveUint::from_limbs([
+                0xf2bab833c357f5f4,
+                0x824a920c2284059b,
+                0x66b8babd2d27ecdf,
+                0x674f84749b0b8816,
+            ]),
+        ]
+    }
+
     #[inline]
     fn field_mul(a: &Self::U, b: &Self::U) -> Self::U {
         p256_fast_mul_mod(a, b)
@@ -461,6 +502,8 @@ pub fn is_valid_public_key(public_key: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(dead_code)]
+    use random::RngExt;
+
     use super::*;
     use crate::p_curves::p_curves;
 
@@ -1371,9 +1414,10 @@ mod tests {
     fn p256_fast_mul_mod_matches_generic() {
         // Verify that the P-256 fast mul matches the generic bit-serial mul_mod
         // for many random inputs
+        let mut rng = random::thread_rng();
         for _ in 0..1000 {
-            let a_bytes: [u8; 32] = random::random();
-            let b_bytes: [u8; 32] = random::random();
+            let a_bytes: [u8; 32] = rng.random();
+            let b_bytes: [u8; 32] = rng.random();
             let a_opt = FieldElement::from_bytes(&a_bytes);
             let b_opt = FieldElement::from_bytes(&b_bytes);
             if a_opt.is_none() || b_opt.is_none() {
@@ -1959,9 +2003,10 @@ mod tests {
 
     #[test]
     fn ecdsa_sign_then_verify_consistent_for_random_keys() {
+        let mut rng = random::thread_rng();
         for _ in 0..5 {
             let key = SecretKey::generate().unwrap();
-            let msg = random::random::<[u8; 32]>();
+            let msg = rng.random::<[u8; 32]>();
             let sig = key.sign(&msg).unwrap();
             assert!(key.public_key().verify(&msg, &sig).is_ok());
         }
@@ -2325,5 +2370,12 @@ mod tests {
     #[test]
     fn rfc6979_state_zeroize_clears_drbg() {
         p_curves::test_support::rfc6979_state_zeroize_clears_drbg::<P256>();
+    }
+
+    #[test]
+    fn comb_matches_windowed_base() {
+        p_curves::test_support::comb_matches_windowed::<P256>();
+        p_curves::test_support::identity_is_additive_neutral::<P256>();
+        p_curves::test_support::zero_has_no_inverse::<P256>();
     }
 }

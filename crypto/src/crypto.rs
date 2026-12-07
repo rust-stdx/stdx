@@ -24,6 +24,7 @@ pub mod blake2;
 pub mod blake3;
 pub mod chacha;
 pub mod curve25519;
+pub mod curve448;
 pub mod hkdf;
 pub mod hmac;
 pub mod mldsa;
@@ -33,13 +34,14 @@ pub mod poly1305;
 mod random;
 pub mod sha2;
 pub mod sha3;
+pub mod slh_dsa;
 pub mod turbohash;
 
-#[cfg(feature = "alloc")]
 pub mod encoding;
 mod p_curves;
 pub mod pbkdf2;
 pub mod rsa;
+pub mod sha1;
 pub(crate) use bytes::Bytes;
 pub use bytes::Hash;
 pub use p_curves::{p224, p256, p384, p521};
@@ -150,6 +152,8 @@ pub enum EllipticCurveError {
     Unspecified,
     InvalidSignature,
     InvalidSharedSecret,
+    /// The context string is longer than the signature scheme allows.
+    InvalidContext,
     Random(RandomError),
 }
 
@@ -160,6 +164,7 @@ impl core::fmt::Display for EllipticCurveError {
             EllipticCurveError::Unspecified => write!(f, "unknown error"),
             EllipticCurveError::InvalidSignature => write!(f, "signature is not valid"),
             EllipticCurveError::InvalidSharedSecret => write!(f, "shared secret is not valid"),
+            EllipticCurveError::InvalidContext => write!(f, "context is not valid"),
             EllipticCurveError::Random(err) => write!(f, "{err}"),
         }
     }

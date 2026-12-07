@@ -2,7 +2,7 @@ use super::der::{DerError, Reader};
 use crate::{
     curve25519::ed25519,
     p256::{PUBLIC_KEY_UNCOMPRESSED_SIZE, SECRET_KEY_SIZE, SecretKey},
-    p384,
+    p384, p521,
 };
 
 const PKCS8_DER_LEN: usize = 138;
@@ -30,6 +30,8 @@ pub enum Pkcs8Error {
     UnsupportedCurve,
     InvalidEd25519PrivateKey,
     InvalidMlDsaPrivateKey,
+    InvalidMlDsaCompositePrivateKey,
+    InvalidMlDsa87Ed448PrivateKey,
     MlDsaExpandedKeyNotSupported,
 }
 
@@ -61,6 +63,12 @@ impl core::fmt::Display for Pkcs8Error {
             Pkcs8Error::UnsupportedCurve => write!(f, "unsupported or missing named curve"),
             Pkcs8Error::InvalidEd25519PrivateKey => write!(f, "invalid Ed25519 private key"),
             Pkcs8Error::InvalidMlDsaPrivateKey => write!(f, "invalid ML-DSA private key"),
+            Pkcs8Error::InvalidMlDsaCompositePrivateKey => {
+                write!(f, "invalid composite ML-DSA private key")
+            }
+            Pkcs8Error::InvalidMlDsa87Ed448PrivateKey => {
+                write!(f, "invalid ML-DSA-87-Ed448-SHAKE256 private key")
+            }
             Pkcs8Error::MlDsaExpandedKeyNotSupported => write!(
                 f,
                 "ML-DSA private keys stored in expanded form cannot be loaded; \
@@ -208,6 +216,8 @@ pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
 pub const OID_SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 /// Object identifier for `secp384r1` / NIST P-384 (1.3.132.0.34).
 pub const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+/// Object identifier for `secp521r1` / NIST P-521 (1.3.132.0.35).
+pub const OID_SECP521R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 /// Object identifier for Ed25519 (1.3.101.112).
 pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 /// Object identifier for `rsaEncryption` (1.2.840.113549.1.1.1).
@@ -219,12 +229,15 @@ pub enum EcPrivateKey {
     P256(crate::p256::SecretKey),
     /// NIST P-384 (secp384r1).
     P384(crate::p384::SecretKey),
+    /// NIST P-521 (secp521r1).
+    P521(crate::p521::SecretKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Curve {
     P256,
     P384,
+    P521,
 }
 
 fn curve_from_oid(oid: &[u8]) -> Result<Curve, Pkcs8Error> {
@@ -232,6 +245,8 @@ fn curve_from_oid(oid: &[u8]) -> Result<Curve, Pkcs8Error> {
         Ok(Curve::P256)
     } else if oid == OID_SECP384R1 {
         Ok(Curve::P384)
+    } else if oid == OID_SECP521R1 {
+        Ok(Curve::P521)
     } else {
         Err(Pkcs8Error::UnsupportedCurve)
     }
@@ -251,12 +266,19 @@ fn build_ec_key(curve: Curve, scalar: &[u8]) -> Result<EcPrivateKey, Pkcs8Error>
             let key = crate::p384::SecretKey::from_bytes(&scalar).map_err(|_| Pkcs8Error::KeyDerivationFailed)?;
             Ok(EcPrivateKey::P384(key))
         }
+        Curve::P521 => {
+            let scalar: [u8; crate::p521::SECRET_KEY_SIZE] =
+                scalar.try_into().map_err(|_| Pkcs8Error::InvalidEcSecretKey)?;
+            let key = crate::p521::SecretKey::from_bytes(&scalar).map_err(|_| Pkcs8Error::KeyDerivationFailed)?;
+            Ok(EcPrivateKey::P521(key))
+        }
     }
 }
 
 /// Parses an RFC 5915 `ECPrivateKey`, returning the named curve (when the
-/// optional `[0] parameters` field is present) and the private scalar.
-fn parse_sec1(der: &[u8]) -> Result<(Option<Curve>, &[u8]), Pkcs8Error> {
+/// optional `[0] parameters` field is present), the private scalar, and the
+/// optional embedded public key.
+fn parse_sec1(der: &[u8]) -> Result<(Option<Curve>, &[u8], Option<&[u8]>), Pkcs8Error> {
     let mut outer = Reader::new(der);
     let mut seq = outer.read_sequence()?;
     outer.finish()?;
@@ -268,6 +290,7 @@ fn parse_sec1(der: &[u8]) -> Result<(Option<Curve>, &[u8]), Pkcs8Error> {
     let scalar = seq.read_octet_string()?;
 
     let mut curve = None;
+    let mut public_key = None;
     while !seq.is_empty() {
         match seq.peek_tag()? {
             0xa0 => {
@@ -284,37 +307,69 @@ fn parse_sec1(der: &[u8]) -> Result<(Option<Curve>, &[u8]), Pkcs8Error> {
             }
             0xa1 => {
                 let mut public = seq.read_explicit(0xa1)?;
-                let _ = public.read_bit_string()?;
+                public_key = Some(public.read_bit_string()?);
                 public.finish()?;
             }
             _ => return Err(Pkcs8Error::InvalidEcSecretKey),
         }
     }
 
-    Ok((curve, scalar))
+    Ok((curve, scalar, public_key))
 }
 
-/// Decodes a SEC1 / RFC 5915 `ECPrivateKey` DER into a P-256 or P-384 key.
+/// Checks an optional embedded public key against the key derived from the
+/// private scalar.
 ///
-/// The named curve must be present in the `[0] parameters` field; the optional
-/// embedded public key is ignored.
+/// A mismatch is rejected rather than silently ignored: the fixed-template
+/// P-256 decoder and the ML-DSA decoders already enforce this, and accepting a
+/// contradictory key material would be surprising.
+fn check_ec_public_key(key: &EcPrivateKey, embedded: Option<&[u8]>) -> Result<(), Pkcs8Error> {
+    let Some(embedded) = embedded else {
+        return Ok(());
+    };
+    let matches = match key {
+        EcPrivateKey::P256(key) => crate::p256::PublicKey::from_bytes(embedded)
+            .is_ok_and(|public| public.to_bytes() == key.public_key().to_bytes()),
+        EcPrivateKey::P384(key) => crate::p384::PublicKey::from_bytes(embedded)
+            .is_ok_and(|public| public.to_bytes() == key.public_key().to_bytes()),
+        EcPrivateKey::P521(key) => crate::p521::PublicKey::from_bytes(embedded)
+            .is_ok_and(|public| public.to_bytes() == key.public_key().to_bytes()),
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(Pkcs8Error::InvalidPublicKeyMismatch)
+    }
+}
+
+/// Decodes a SEC1 / RFC 5915 `ECPrivateKey` DER into a P-256, P-384 or P-521
+/// key.
+///
+/// The named curve must be present in the `[0] parameters` field. When the
+/// optional embedded public key is present it must match the key derived from
+/// the private scalar.
 ///
 /// Returns [`Pkcs8Error`] when the structure is malformed, the curve is not
-/// P-256 or P-384, or the scalar is not a valid private key.
+/// P-256, P-384 or P-521, the embedded public key does not match, or the scalar
+/// is not a valid private key.
 pub fn decode_ec_sec1_der(der: &[u8]) -> Result<EcPrivateKey, Pkcs8Error> {
-    let (curve, scalar) = parse_sec1(der)?;
+    let (curve, scalar, embedded) = parse_sec1(der)?;
     let curve = curve.ok_or(Pkcs8Error::UnsupportedCurve)?;
-    build_ec_key(curve, scalar)
+    let key = build_ec_key(curve, scalar)?;
+    check_ec_public_key(&key, embedded)?;
+    Ok(key)
 }
 
-/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing a P-256 or P-384 key.
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing a P-256, P-384 or P-521
+/// key.
 ///
 /// The curve is taken from the `AlgorithmIdentifier`; when the inner SEC1
-/// structure also carries a curve, both must agree.
+/// structure also carries a curve, both must agree. When it carries an embedded
+/// public key, that key must match the one derived from the private scalar.
 ///
 /// Returns [`Pkcs8Error`] when the structure is malformed, the algorithm is
-/// not `id-ecPublicKey`, the curve is not P-256 or P-384, or the scalar is
-/// not a valid private key.
+/// not `id-ecPublicKey`, the curve is not P-256, P-384 or P-521, the embedded
+/// public key does not match, or the scalar is not a valid private key.
 pub fn decode_ec_pkcs8_der(der: &[u8]) -> Result<EcPrivateKey, Pkcs8Error> {
     let mut outer = Reader::new(der);
     let mut seq = outer.read_sequence()?;
@@ -346,13 +401,15 @@ pub fn decode_ec_pkcs8_der(der: &[u8]) -> Result<EcPrivateKey, Pkcs8Error> {
         }
     }
 
-    let (inner_curve, scalar) = parse_sec1(private_key)?;
+    let (inner_curve, scalar, embedded) = parse_sec1(private_key)?;
     if let Some(inner_curve) = inner_curve
         && inner_curve != outer_curve
     {
         return Err(Pkcs8Error::InvalidAlgorithmIdentifier);
     }
-    build_ec_key(outer_curve, scalar)
+    let key = build_ec_key(outer_curve, scalar)?;
+    check_ec_public_key(&key, embedded)?;
+    Ok(key)
 }
 
 /// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an Ed25519 key.
@@ -565,6 +622,334 @@ pub fn decode_mldsa_pkcs8_der(der: &[u8]) -> Result<MlDsaPrivateKey, Pkcs8Error>
     }
 }
 
+/// Object identifier for `id-MLDSA44-Ed25519-SHA512` (1.3.6.1.5.5.7.6.39).
+pub const OID_MLDSA44_ED25519_SHA512: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x27];
+
+/// Object identifier for `id-MLDSA65-Ed25519-SHA512` (1.3.6.1.5.5.7.6.48).
+pub const OID_MLDSA65_ED25519_SHA512: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x30];
+
+/// Length in bytes of the fixed-size PKCS#8 encoding of an
+/// `id-MLDSA44-Ed25519-SHA512` or `id-MLDSA65-Ed25519-SHA512` private key.
+pub const MLDSA_ED25519_PKCS8_LEN: usize = 83;
+
+fn read_composite_pkcs8<'a>(der: &'a [u8], expected_oid: &[u8]) -> Result<(&'a [u8], Option<&'a [u8]>), Pkcs8Error> {
+    let mut outer = Reader::new(der);
+    let mut seq = outer.read_sequence()?;
+    outer.finish()?;
+
+    let version = seq.read_integer()?;
+    if version != [0x00] && version != [0x01] {
+        return Err(Pkcs8Error::InvalidVersion);
+    }
+
+    let mut algorithm = seq.read_sequence()?;
+    let oid = algorithm.read_oid()?;
+    // Composite ML-DSA AlgorithmIdentifiers carry no parameters.
+    algorithm.finish()?;
+    if oid != expected_oid {
+        return Err(Pkcs8Error::UnsupportedAlgorithm);
+    }
+
+    let private_key = seq.read_octet_string()?;
+
+    let mut public_key = None;
+    while !seq.is_empty() {
+        match seq.peek_tag()? {
+            0xa0 => {
+                let _attributes = seq.read_explicit(0xa0)?;
+            }
+            0xa1 => {
+                let mut public = seq.read_explicit(0xa1)?;
+                public_key = Some(public.read_bit_string()?);
+                public.finish()?;
+            }
+            _ => return Err(Pkcs8Error::InvalidDer(DerError::UnexpectedTag)),
+        }
+    }
+
+    Ok((private_key, public_key))
+}
+
+fn is_composite_pkcs8_der(der: &[u8], expected_oid: &[u8]) -> bool {
+    let mut outer = match Reader::new(der).read_sequence() {
+        Ok(seq) => seq,
+        Err(_) => return false,
+    };
+    if outer.read_integer().is_err() {
+        return false;
+    }
+    let mut algorithm = match outer.read_sequence() {
+        Ok(seq) => seq,
+        Err(_) => return false,
+    };
+    matches!(algorithm.read_oid(), Ok(oid) if oid == expected_oid)
+}
+
+fn encode_composite_pkcs8(oid: &[u8], private_key: &[u8]) -> [u8; MLDSA_ED25519_PKCS8_LEN] {
+    debug_assert_eq!(oid.len(), 8);
+    debug_assert_eq!(private_key.len(), 64);
+
+    let mut der = [0u8; MLDSA_ED25519_PKCS8_LEN];
+    der[0] = 0x30;
+    der[1] = 0x51;
+    der[2] = 0x02;
+    der[3] = 0x01;
+    der[4] = 0x00;
+    der[5] = 0x30;
+    der[6] = 0x0a;
+    der[7] = 0x06;
+    der[8] = 0x08;
+    der[9..17].copy_from_slice(oid);
+    der[17] = 0x04;
+    der[18] = 0x40;
+    der[19..].copy_from_slice(private_key);
+    der
+}
+
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an
+/// ML-DSA-44-Ed25519-SHA512 private key.
+///
+/// RFC 10073 stores the raw 64-byte composite private key (32-byte ML-DSA seed
+/// followed by a 32-byte Ed25519 seed) directly in the `privateKey` OCTET
+/// STRING. If the optional `[1]` public key is present it is checked against
+/// the key derived from the private key.
+///
+/// Returns [`Pkcs8Error::UnsupportedAlgorithm`] when the algorithm identifier
+/// is not `id-MLDSA44-Ed25519-SHA512`, and other [`Pkcs8Error`] variants when
+/// the structure is malformed.
+pub fn decode_mldsa44_ed25519_sha512_pkcs8_der(
+    der: &[u8],
+) -> Result<crate::mldsa::MlDsa44Ed25519Sha512SecretKey, Pkcs8Error> {
+    let (private_key, public_key) = read_composite_pkcs8(der, OID_MLDSA44_ED25519_SHA512)?;
+    let private_key: &[u8; crate::mldsa::MlDsa44Ed25519Sha512SecretKey::SIZE] = private_key
+        .try_into()
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    let key = crate::mldsa::MlDsa44Ed25519Sha512SecretKey::new(private_key);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(key)
+}
+
+/// Returns `true` when `der` is a PKCS#8 structure whose algorithm identifier
+/// is `id-MLDSA44-Ed25519-SHA512`.
+///
+/// This does not validate the rest of the structure.
+pub fn is_mldsa44_ed25519_sha512_pkcs8_der(der: &[u8]) -> bool {
+    is_composite_pkcs8_der(der, OID_MLDSA44_ED25519_SHA512)
+}
+
+/// Encodes an ML-DSA-44-Ed25519-SHA512 secret key as PKCS#8 DER.
+pub fn encode_mldsa44_ed25519_sha512_pkcs8_der(
+    key: &crate::mldsa::MlDsa44Ed25519Sha512SecretKey,
+) -> [u8; MLDSA_ED25519_PKCS8_LEN] {
+    encode_composite_pkcs8(OID_MLDSA44_ED25519_SHA512, &key.to_bytes())
+}
+
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an
+/// ML-DSA-65-Ed25519-SHA512 private key.
+///
+/// RFC 10073 stores the raw 64-byte composite private key (32-byte ML-DSA seed
+/// followed by a 32-byte Ed25519 seed) directly in the `privateKey` OCTET
+/// STRING. If the optional `[1]` public key is present it is checked against
+/// the key derived from the private key.
+///
+/// Returns [`Pkcs8Error::UnsupportedAlgorithm`] when the algorithm identifier
+/// is not `id-MLDSA65-Ed25519-SHA512`, and other [`Pkcs8Error`] variants when
+/// the structure is malformed.
+pub fn decode_mldsa65_ed25519_sha512_pkcs8_der(
+    der: &[u8],
+) -> Result<crate::mldsa::MlDsa65Ed25519Sha512SecretKey, Pkcs8Error> {
+    let (private_key, public_key) = read_composite_pkcs8(der, OID_MLDSA65_ED25519_SHA512)?;
+    let private_key: &[u8; crate::mldsa::MlDsa65Ed25519Sha512SecretKey::SIZE] = private_key
+        .try_into()
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    let key = crate::mldsa::MlDsa65Ed25519Sha512SecretKey::new(private_key);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(key)
+}
+
+/// Returns `true` when `der` is a PKCS#8 structure whose algorithm identifier
+/// is `id-MLDSA65-Ed25519-SHA512`.
+///
+/// This does not validate the rest of the structure.
+pub fn is_mldsa65_ed25519_sha512_pkcs8_der(der: &[u8]) -> bool {
+    is_composite_pkcs8_der(der, OID_MLDSA65_ED25519_SHA512)
+}
+
+/// Encodes an ML-DSA-65-Ed25519-SHA512 secret key as PKCS#8 DER.
+pub fn encode_mldsa65_ed25519_sha512_pkcs8_der(
+    key: &crate::mldsa::MlDsa65Ed25519Sha512SecretKey,
+) -> [u8; MLDSA_ED25519_PKCS8_LEN] {
+    encode_composite_pkcs8(OID_MLDSA65_ED25519_SHA512, &key.to_bytes())
+}
+
+/// Object identifier for `id-MLDSA87-Ed448-SHAKE256` (1.3.6.1.5.5.7.6.51).
+pub const OID_MLDSA87_ED448_SHAKE256: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x33];
+
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an
+/// ML-DSA-87-Ed448-SHAKE256 private key.
+///
+/// RFC 10073 stores the raw 89-byte composite private key (32-byte ML-DSA seed
+/// followed by a 57-byte Ed448 seed) directly in the `privateKey` OCTET STRING.
+/// If the optional `[1]` public key is present it is checked against the key
+/// derived from the private key.
+///
+/// Returns [`Pkcs8Error::UnsupportedAlgorithm`] when the algorithm identifier
+/// is not `id-MLDSA87-Ed448-SHAKE256`, and other [`Pkcs8Error`] variants when
+/// the structure is malformed.
+pub fn decode_mldsa87_ed448_shake256_pkcs8_der(
+    der: &[u8],
+) -> Result<crate::mldsa::MlDsa87Ed448Shake256SecretKey, Pkcs8Error> {
+    let (private_key, public_key) = read_composite_pkcs8(der, OID_MLDSA87_ED448_SHAKE256)?;
+    let private_key: &[u8; crate::mldsa::MlDsa87Ed448Shake256SecretKey::SIZE] = private_key
+        .try_into()
+        .map_err(|_| Pkcs8Error::InvalidMlDsa87Ed448PrivateKey)?;
+    let key = crate::mldsa::MlDsa87Ed448Shake256SecretKey::new(private_key);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(key)
+}
+
+/// Returns `true` when `der` is a PKCS#8 structure whose algorithm identifier
+/// is `id-MLDSA87-Ed448-SHAKE256`.
+///
+/// This does not validate the rest of the structure.
+pub fn is_mldsa87_ed448_shake256_pkcs8_der(der: &[u8]) -> bool {
+    is_composite_pkcs8_der(der, OID_MLDSA87_ED448_SHAKE256)
+}
+
+/// Encodes an ML-DSA-87-Ed448-SHAKE256 secret key as PKCS#8 DER.
+pub fn encode_mldsa87_ed448_shake256_pkcs8_der(
+    key: &crate::mldsa::MlDsa87Ed448Shake256SecretKey,
+) -> [u8; MLDSA87_ED448_PKCS8_LEN] {
+    let mut der = [0u8; MLDSA87_ED448_PKCS8_LEN];
+    der[0] = 0x30;
+    der[1] = 0x6a;
+    der[2] = 0x02;
+    der[3] = 0x01;
+    der[4] = 0x00;
+    der[5] = 0x30;
+    der[6] = 0x0a;
+    der[7] = 0x06;
+    der[8] = 0x08;
+    der[9..17].copy_from_slice(OID_MLDSA87_ED448_SHAKE256);
+    der[17] = 0x04;
+    der[18] = 0x59;
+    der[19..].copy_from_slice(&key.to_bytes());
+    der
+}
+
+/// Length in bytes of the fixed-size PKCS#8 encoding of an
+/// ML-DSA-87-Ed448-SHAKE256 private key.
+pub const MLDSA87_ED448_PKCS8_LEN: usize = 108;
+
+/// Object identifier for `id-MLDSA87-ECDSA-P384-SHA512` (1.3.6.1.5.5.7.6.49).
+pub const OID_MLDSA87_ECDSA_P384_SHA512: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x31];
+
+/// Object identifier for `id-MLDSA87-ECDSA-P521-SHA512` (1.3.6.1.5.5.7.6.54).
+pub const OID_MLDSA87_ECDSA_P521_SHA512: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x36];
+
+/// Length in bytes of the fixed-size PKCS#8 encoding of an
+/// ML-DSA-87-ECDSA-P384-SHA512 private key.
+pub const MLDSA87_ECDSA_P384_PKCS8_LEN: usize = 115;
+
+/// Length in bytes of the fixed-size PKCS#8 encoding of an
+/// ML-DSA-87-ECDSA-P521-SHA512 private key.
+pub const MLDSA87_ECDSA_P521_PKCS8_LEN: usize = 134;
+
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an
+/// ML-DSA-87-ECDSA-P384-SHA512 private key.
+///
+/// RFC 10073 stores the raw 96-byte composite private key (32-byte ML-DSA seed
+/// followed by a 64-byte RFC 5915 `ECPrivateKey`) directly in the `privateKey`
+/// OCTET STRING. If the optional `[1]` public key is present it is checked
+/// against the key derived from the private key.
+pub fn decode_mldsa87_ecdsa_p384_sha512_pkcs8_der(
+    der: &[u8],
+) -> Result<crate::mldsa::MlDsa87EcdsaP384Sha512SecretKey, Pkcs8Error> {
+    let (private_key, public_key) = read_composite_pkcs8(der, OID_MLDSA87_ECDSA_P384_SHA512)?;
+    let private_key: &[u8; crate::mldsa::MlDsa87EcdsaP384Sha512SecretKey::SIZE] = private_key
+        .try_into()
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    let key = crate::mldsa::MlDsa87EcdsaP384Sha512SecretKey::new(private_key)
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(key)
+}
+
+/// Returns `true` when `der` is a PKCS#8 structure whose algorithm identifier
+/// is `id-MLDSA87-ECDSA-P384-SHA512`.
+pub fn is_mldsa87_ecdsa_p384_sha512_pkcs8_der(der: &[u8]) -> bool {
+    is_composite_pkcs8_der(der, OID_MLDSA87_ECDSA_P384_SHA512)
+}
+
+/// Encodes an ML-DSA-87-ECDSA-P384-SHA512 secret key as PKCS#8 DER.
+pub fn encode_mldsa87_ecdsa_p384_sha512_pkcs8_der(
+    key: &crate::mldsa::MlDsa87EcdsaP384Sha512SecretKey,
+) -> [u8; MLDSA87_ECDSA_P384_PKCS8_LEN] {
+    let mut der = [0u8; MLDSA87_ECDSA_P384_PKCS8_LEN];
+    der[0] = 0x30;
+    der[1] = 0x71;
+    der[2] = 0x02;
+    der[3] = 0x01;
+    der[4] = 0x00;
+    der[5] = 0x30;
+    der[6] = 0x0a;
+    der[7] = 0x06;
+    der[8] = 0x08;
+    der[9..17].copy_from_slice(OID_MLDSA87_ECDSA_P384_SHA512);
+    der[17] = 0x04;
+    der[18] = 0x60;
+    der[19..].copy_from_slice(&key.to_bytes());
+    der
+}
+
+/// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an
+/// ML-DSA-87-ECDSA-P521-SHA512 private key.
+///
+/// RFC 10073 stores the raw 114-byte composite private key (32-byte ML-DSA seed
+/// followed by an 82-byte RFC 5915 `ECPrivateKey`) directly in the `privateKey`
+/// OCTET STRING. If the optional `[1]` public key is present it is checked
+/// against the key derived from the private key.
+pub fn decode_mldsa87_ecdsa_p521_sha512_pkcs8_der(
+    der: &[u8],
+) -> Result<crate::mldsa::MlDsa87EcdsaP521Sha512SecretKey, Pkcs8Error> {
+    let (private_key, public_key) = read_composite_pkcs8(der, OID_MLDSA87_ECDSA_P521_SHA512)?;
+    let private_key: &[u8; crate::mldsa::MlDsa87EcdsaP521Sha512SecretKey::SIZE] = private_key
+        .try_into()
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    let key = crate::mldsa::MlDsa87EcdsaP521Sha512SecretKey::new(private_key)
+        .map_err(|_| Pkcs8Error::InvalidMlDsaCompositePrivateKey)?;
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(key)
+}
+
+/// Returns `true` when `der` is a PKCS#8 structure whose algorithm identifier
+/// is `id-MLDSA87-ECDSA-P521-SHA512`.
+pub fn is_mldsa87_ecdsa_p521_sha512_pkcs8_der(der: &[u8]) -> bool {
+    is_composite_pkcs8_der(der, OID_MLDSA87_ECDSA_P521_SHA512)
+}
+
+/// Encodes an ML-DSA-87-ECDSA-P521-SHA512 secret key as PKCS#8 DER.
+pub fn encode_mldsa87_ecdsa_p521_sha512_pkcs8_der(
+    key: &crate::mldsa::MlDsa87EcdsaP521Sha512SecretKey,
+) -> [u8; MLDSA87_ECDSA_P521_PKCS8_LEN] {
+    let mut der = [0u8; MLDSA87_ECDSA_P521_PKCS8_LEN];
+    der[0] = 0x30;
+    der[1] = 0x81;
+    der[2] = 0x83;
+    der[3] = 0x02;
+    der[4] = 0x01;
+    der[5] = 0x00;
+    der[6] = 0x30;
+    der[7] = 0x0a;
+    der[8] = 0x06;
+    der[9] = 0x08;
+    der[10..18].copy_from_slice(OID_MLDSA87_ECDSA_P521_SHA512);
+    der[18] = 0x04;
+    der[19] = 0x72;
+    der[20..].copy_from_slice(&key.to_bytes());
+    der
+}
+
 fn check_mldsa_public_key(public_key: Option<&[u8]>, derived: &[u8]) -> Result<(), Pkcs8Error> {
     match public_key {
         Some(public_key) if public_key != derived => Err(Pkcs8Error::InvalidPublicKeyMismatch),
@@ -665,6 +1050,47 @@ pub fn encode_p384_pkcs8_der(key: &p384::SecretKey) -> [u8; PKCS8_P384_DER_LEN] 
     der
 }
 
+const PKCS8_P521_DER_LEN: usize = 241;
+/// Offset of the 66-byte P-521 private scalar in the PKCS#8 template.
+const P521_SCALAR_OFFSET: usize = 35;
+/// Offset of the 133-byte uncompressed P-521 public key in the PKCS#8 template.
+const P521_PUBLIC_KEY_OFFSET: usize = 108;
+
+/// The fixed bytes preceding the private scalar in the P-521 PKCS#8 template.
+const P521_HEADER: [u8; P521_SCALAR_OFFSET] = [
+    // PrivateKeyInfo SEQUENCE (238 bytes content)
+    0x30, 0x81, 0xee, // version INTEGER 0
+    0x02, 0x01, 0x00, // AlgorithmIdentifier SEQUENCE (16 bytes content)
+    0x30, 0x10, // ecPublicKey OID (1.2.840.10045.2.1)
+    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // secp521r1 OID (1.3.132.0.35)
+    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23, // privateKey OCTET STRING (214 bytes content)
+    0x04, 0x81, 0xd6, // ECPrivateKey SEQUENCE (211 bytes content)
+    0x30, 0x81, 0xd3, // EC version INTEGER 1
+    0x02, 0x01, 0x01, // private key OCTET STRING (66 bytes)
+    0x04, 0x42,
+];
+
+/// The fixed bytes between the private scalar and public key in the P-521
+/// PKCS#8 template: the `[1] EXPLICIT` public key wrapper and `BIT STRING`
+/// header.
+const P521_PUBLIC_KEY_HEADER: [u8; 7] = [0xa1, 0x81, 0x89, 0x03, 0x81, 0x86, 0x00];
+
+/// Encodes a P-521 secret key as PKCS#8 DER in the fixed 241-byte
+/// `PrivateKeyInfo` form used by OpenSSL for `secp521r1`.
+///
+/// The embedded public key is derived from `key`, so the output always
+/// contains a consistent private/public key pair.
+pub fn encode_p521_pkcs8_der(key: &p521::SecretKey) -> [u8; PKCS8_P521_DER_LEN] {
+    let mut der = [0u8; PKCS8_P521_DER_LEN];
+    der[..P521_HEADER.len()].copy_from_slice(&P521_HEADER);
+    der[P521_SCALAR_OFFSET..P521_SCALAR_OFFSET + p521::SECRET_KEY_SIZE].copy_from_slice(&key.to_bytes());
+    let public_header_start = P521_PUBLIC_KEY_OFFSET - P521_PUBLIC_KEY_HEADER.len();
+    der[public_header_start..P521_PUBLIC_KEY_OFFSET].copy_from_slice(&P521_PUBLIC_KEY_HEADER);
+    der[P521_PUBLIC_KEY_OFFSET..P521_PUBLIC_KEY_OFFSET + p521::PUBLIC_KEY_UNCOMPRESSED_SIZE]
+        .copy_from_slice(&key.public_key().to_bytes());
+    der
+}
+
 /// Encodes an Ed25519 secret key as PKCS#8 DER in the fixed 48-byte
 /// `PrivateKeyInfo` form defined by RFC 8410.
 pub fn encode_ed25519_pkcs8_der(key: &ed25519::SecretKey) -> [u8; PKCS8_ED25519_DER_LEN] {
@@ -675,6 +1101,8 @@ pub fn encode_ed25519_pkcs8_der(key: &ed25519::SecretKey) -> [u8; PKCS8_ED25519_
 
 #[cfg(test)]
 mod tests {
+    use random::RngExt;
+
     use super::*;
 
     // Known test vector from acme crate:
@@ -797,7 +1225,7 @@ mod tests {
     #[test]
     fn encode_round_trip_random_keys() {
         for _ in 0..10 {
-            let priv_key: [u8; 32] = random::random();
+            let priv_key: [u8; 32] = random::thread_rng().random();
             let key = match SecretKey::from_bytes(&priv_key) {
                 Ok(k) => k,
                 Err(_) => continue,
@@ -838,6 +1266,7 @@ mod tests {
                 assert_eq!(key.public_key().to_bytes(), TEST_PUBLIC_KEY);
             }
             EcPrivateKey::P384(_) => panic!("expected P-256"),
+            EcPrivateKey::P521(_) => panic!("expected P-256"),
         }
     }
 
@@ -853,6 +1282,7 @@ mod tests {
                 );
             }
             EcPrivateKey::P256(_) => panic!("expected P-384"),
+            EcPrivateKey::P521(_) => panic!("expected P-384"),
         }
     }
 
@@ -868,6 +1298,7 @@ mod tests {
                 );
             }
             EcPrivateKey::P256(_) => panic!("expected P-384"),
+            EcPrivateKey::P521(_) => panic!("expected P-384"),
         }
     }
 
@@ -887,6 +1318,67 @@ mod tests {
         match decode_ec_pkcs8_der(&der).unwrap() {
             EcPrivateKey::P384(decoded) => assert_eq!(decoded.to_bytes(), scalar),
             EcPrivateKey::P256(_) => panic!("expected P-384"),
+            EcPrivateKey::P521(_) => panic!("expected P-384"),
+        }
+    }
+
+    // Generated with OpenSSL 3.5 (`genpkey -algorithm EC -pkeyopt
+    // ec_paramgen_curve:P-521`, then `pkcs8 -topk8 -nocrypt` and `ec
+    // -outform DER`).
+    const P521_PRIVATE_KEY_HEX: &str = "00888aea1b6e1012db9e44f9d4eb3df4e0843d0803c4c29c4ddb34149ce1adc6315708d975ab27e81e31dbd2296cc742d1be85f3ac02fbd7fbca2a230a73d4912bcb";
+    const P521_PUBLIC_KEY_HEX: &str = "0400f51d32d74db70fc56b4bbd0569a5b08de9387f95262d369b280743a2475a991a2fc9521932de17da0af973c91b434b49772523573b2b64650387b90b28ad1b122801c202d075477278388f2fa2c2a718dba014bc12a2e08788e1c1e00f45be12a17526cb5fd9a64648375bafa4c71f047a25f8356aa9123be5ca8525a45053e91e0002";
+    const P521_PKCS8_DER_HEX: &str = "3081ee020100301006072a8648ce3d020106052b810400230481d63081d3020101044200888aea1b6e1012db9e44f9d4eb3df4e0843d0803c4c29c4ddb34149ce1adc6315708d975ab27e81e31dbd2296cc742d1be85f3ac02fbd7fbca2a230a73d4912bcba18189038186000400f51d32d74db70fc56b4bbd0569a5b08de9387f95262d369b280743a2475a991a2fc9521932de17da0af973c91b434b49772523573b2b64650387b90b28ad1b122801c202d075477278388f2fa2c2a718dba014bc12a2e08788e1c1e00f45be12a17526cb5fd9a64648375bafa4c71f047a25f8356aa9123be5ca8525a45053e91e0002";
+    const P521_SEC1_DER_HEX: &str = "3081dc020101044200888aea1b6e1012db9e44f9d4eb3df4e0843d0803c4c29c4ddb34149ce1adc6315708d975ab27e81e31dbd2296cc742d1be85f3ac02fbd7fbca2a230a73d4912bcba00706052b81040023a18189038186000400f51d32d74db70fc56b4bbd0569a5b08de9387f95262d369b280743a2475a991a2fc9521932de17da0af973c91b434b49772523573b2b64650387b90b28ad1b122801c202d075477278388f2fa2c2a718dba014bc12a2e08788e1c1e00f45be12a17526cb5fd9a64648375bafa4c71f047a25f8356aa9123be5ca8525a45053e91e0002";
+
+    #[test]
+    fn decode_ec_pkcs8_p521_known_vector() {
+        let der = hex::decode(P521_PKCS8_DER_HEX).unwrap();
+        match decode_ec_pkcs8_der(&der).unwrap() {
+            EcPrivateKey::P521(key) => {
+                assert_eq!(key.to_bytes().as_slice(), hex::decode(P521_PRIVATE_KEY_HEX).unwrap());
+                assert_eq!(
+                    key.public_key().to_bytes().as_slice(),
+                    hex::decode(P521_PUBLIC_KEY_HEX).unwrap()
+                );
+            }
+            EcPrivateKey::P256(_) => panic!("expected P-521"),
+            EcPrivateKey::P384(_) => panic!("expected P-521"),
+        }
+    }
+
+    #[test]
+    fn decode_ec_sec1_p521_known_vector() {
+        let der = hex::decode(P521_SEC1_DER_HEX).unwrap();
+        match decode_ec_sec1_der(&der).unwrap() {
+            EcPrivateKey::P521(key) => {
+                assert_eq!(key.to_bytes().as_slice(), hex::decode(P521_PRIVATE_KEY_HEX).unwrap());
+                assert_eq!(
+                    key.public_key().to_bytes().as_slice(),
+                    hex::decode(P521_PUBLIC_KEY_HEX).unwrap()
+                );
+            }
+            EcPrivateKey::P256(_) => panic!("expected P-521"),
+            EcPrivateKey::P384(_) => panic!("expected P-521"),
+        }
+    }
+
+    #[test]
+    fn encode_p521_matches_known_der() {
+        let scalar: [u8; 66] = hex::decode(P521_PRIVATE_KEY_HEX).unwrap().try_into().unwrap();
+        let key = p521::SecretKey::from_bytes(&scalar).unwrap();
+        let der = encode_p521_pkcs8_der(&key);
+        assert_eq!(der.as_slice(), hex::decode(P521_PKCS8_DER_HEX).unwrap().as_slice());
+    }
+
+    #[test]
+    fn encode_p521_round_trip() {
+        let scalar: [u8; 66] = hex::decode(P521_PRIVATE_KEY_HEX).unwrap().try_into().unwrap();
+        let key = p521::SecretKey::from_bytes(&scalar).unwrap();
+        let der = encode_p521_pkcs8_der(&key);
+        match decode_ec_pkcs8_der(&der).unwrap() {
+            EcPrivateKey::P521(decoded) => assert_eq!(decoded.to_bytes(), scalar),
+            EcPrivateKey::P256(_) => panic!("expected P-521"),
+            EcPrivateKey::P384(_) => panic!("expected P-521"),
         }
     }
 

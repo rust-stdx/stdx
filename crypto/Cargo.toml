@@ -39,6 +39,7 @@ getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
 alloc_counter = { path = "../alloc_counter" }
+cbor = { path = "../cbor", features = ["derive"] }
 hex = { path = "../hex" }
 json = { path = "../json", features = ["derive"] }
 random = { path = "../random", features = ["std"] }

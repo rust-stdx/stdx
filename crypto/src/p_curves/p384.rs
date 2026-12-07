@@ -430,8 +430,10 @@ fn p384_fast_mul_mod(a: &CurveUint, b: &CurveUint) -> CurveUint {
         r4 = r4.wrapping_add(w.wrapping_mul(c[4]));
         r5 = r5.wrapping_add(w.wrapping_mul(c[5]));
 
-        // Fixed 4 iterations: carry propagation + conditional residual reduction.
-        for _ in 0..4 {
+        // Three iterations cover the initial carry chain, the fold of the
+        // residual with S6, and the carry produced by that fold. Two are not
+        // enough for some edge-case inputs (Wycheproof catches them).
+        for _ in 0..3 {
             let carry = r0 >> 64;
             r1 = r1.wrapping_add(carry);
             r0 &= MASK;
@@ -507,6 +509,59 @@ impl Curve for P384 {
     const GENERATOR_X: CurveUint = GENERATOR_X;
     const GENERATOR_Y: CurveUint = GENERATOR_Y;
 
+    fn comb_base() -> [CurveUint; 6] {
+        [
+            CurveUint::from_limbs([
+                0x39c1b328d8ee21c9,
+                0x2c3e0c91558717db,
+                0x4b58808b3f8686a9,
+                0x4360390918141b1a,
+                0xd6e98b0d37ca7abc,
+                0xf532389a060cbd1b,
+            ]),
+            CurveUint::from_limbs([
+                0x7a7e183923d86ecd,
+                0x31ea31b1085a4e9a,
+                0xbc40ce5abe643603,
+                0xbd22cfb2a2124163,
+                0x6f04caa2de3a82ba,
+                0xb9d2852cc3b38e69,
+            ]),
+            CurveUint::from_limbs([
+                0xa628b09aaa03bd53,
+                0xba065458a4f52d78,
+                0xdb2987894d10ddea,
+                0xb42a31af8a3e297d,
+                0x40f7f9e706421279,
+                0xc19e0b4c800119c4,
+            ]),
+            CurveUint::from_limbs([
+                0x822d0fc5e6c88c41,
+                0xaf68aa6de639d858,
+                0xc1c7cad135f6ebf2,
+                0x577a30eae3567af9,
+                0xe5a0191d1f5b77f6,
+                0x16f3fdbf0356b301,
+            ]),
+            CurveUint::from_limbs([
+                0xe4bfc2c04905ca71,
+                0xf33a450ad156f761,
+                0x3d8b29dbd08848c2,
+                0x097da395a2309686,
+                0x211905035f4972d7,
+                0xb2d1055817cbaa12,
+            ]),
+            CurveUint::from_limbs([
+                0xddcebb55753ee324,
+                0xe87ab07c6924666f,
+                0x9b475d744ecf1a68,
+                0xf82be8f52e6236c0,
+                0x237c0dba3cfd056b,
+                0x354cd872c3c6cbd2,
+            ]),
+        ]
+    }
+
     #[inline]
     fn field_mul(a: &Self::U, b: &Self::U) -> Self::U {
         p384_fast_mul_mod(a, b)
@@ -550,7 +605,15 @@ impl Curve for P384 {
     #[cfg(feature = "random")]
     #[inline]
     fn random_secret_key() -> Result<Self::FieldBytes, RandomError> {
-        crate::random::bytes()
+        // Retry instead of surfacing `InvalidKey` for the vanishingly rare
+        // value in `[n, 2^384)` (or zero). This keeps `generate` total and
+        // matches the P-521 path; it also tolerates a temporarily biased RNG.
+        loop {
+            let bytes: Self::FieldBytes = crate::random::bytes()?;
+            if p_curves::Scalar::<P384>::from_bytes(&bytes).is_some() {
+                return Ok(bytes);
+            }
+        }
     }
 }
 
@@ -563,6 +626,8 @@ pub fn is_valid_public_key(public_key: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(dead_code)]
+    use random::RngExt;
+
     use super::*;
     use crate::p_curves::p_curves;
 
@@ -1128,50 +1193,40 @@ mod tests {
 
     #[test]
     fn p384_fast_mul_mod_matches_generic() {
-        for _ in 0..1000 {
-            let a_bytes: [u8; 48] = random::random();
-            let b_bytes: [u8; 48] = random::random();
-            let a_opt = FieldElement::from_bytes(&a_bytes);
-            let b_opt = FieldElement::from_bytes(&b_bytes);
-            if a_opt.is_none() || b_opt.is_none() {
-                continue;
+        let one = U384::ONE;
+        let p_minus_1 = MODULUS_P.sub_raw(&one).0;
+        let p_minus_2 = p_minus_1.sub_raw(&one).0;
+        let edges = [
+            U384::ZERO,
+            one,
+            U384::from_u64(2),
+            U384::from_limbs([u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 1]),
+            U384::from_limbs([0, 0, 0, 0, 0, 0x0000_0000_ffff_ffff]),
+            p_minus_1,
+            p_minus_2,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(
+                    p384_fast_mul_mod(&a, &b),
+                    a.mul_mod(&b, &MODULUS_P),
+                    "edge mismatch for {a:?} * {b:?}"
+                );
             }
-            let a = a_opt.unwrap();
-            let b = b_opt.unwrap();
-            let expected = U384::from_limbs({
-                let mut p = [0u64; 12];
-                for i in 0..6 {
-                    let mut c = 0u64;
-                    for j in 0..6 {
-                        let (v, cc) = mac(p[i + j], a.0.limbs[i], b.0.limbs[j], c);
-                        p[i + j] = v;
-                        c = cc;
-                    }
-                    p[i + 6] = c;
-                }
-                let mut rem = [0u64; 6];
-                for bi in (0..768).rev() {
-                    let li = bi / 64;
-                    let pi = bi % 64;
-                    let bit = (p[li] >> pi) & 1;
-                    let mut shifted = [0u64; 6];
-                    let mut carry = bit;
-                    for j in 0..6 {
-                        let next = rem[j] >> 63;
-                        shifted[j] = (rem[j] << 1) | carry;
-                        carry = next;
-                    }
-                    let (red, br) = U384::from_limbs(shifted).sub_raw(&MODULUS_P);
-                    if carry == 1 || br == 0 {
-                        rem = red.limbs;
-                    } else {
-                        rem = shifted;
-                    }
-                }
-                rem
-            });
-            let fast = p384_fast_mul_mod(&a.0, &b.0);
-            assert_eq!(expected, fast, "mismatch in p384_fast_mul_mod");
+        }
+
+        let mut rng = random::thread_rng();
+        for _ in 0..20_000 {
+            let a_bytes: [u8; 48] = rng.random();
+            let b_bytes: [u8; 48] = rng.random();
+            let (Some(a), Some(b)) = (FieldElement::from_bytes(&a_bytes), FieldElement::from_bytes(&b_bytes)) else {
+                continue;
+            };
+            assert_eq!(
+                p384_fast_mul_mod(&a.0, &b.0),
+                a.0.mul_mod(&b.0, &MODULUS_P),
+                "mismatch in p384_fast_mul_mod"
+            );
         }
     }
 
@@ -1388,9 +1443,10 @@ mod tests {
 
     #[test]
     fn ecdsa_sign_then_verify_consistent_for_random_keys() {
+        let mut rng = random::thread_rng();
         for _ in 0..5 {
             let key = SecretKey::generate().unwrap();
-            let msg = random::random::<[u8; 32]>();
+            let msg = rng.random::<[u8; 32]>();
             let sig = key.sign(&msg).unwrap();
             assert!(key.public_key().verify(&msg, &sig).is_ok());
         }
@@ -1731,5 +1787,12 @@ mod tests {
     #[test]
     fn rfc6979_state_zeroize_clears_drbg() {
         p_curves::test_support::rfc6979_state_zeroize_clears_drbg::<P384>();
+    }
+
+    #[test]
+    fn comb_matches_windowed_base() {
+        p_curves::test_support::comb_matches_windowed::<P384>();
+        p_curves::test_support::identity_is_additive_neutral::<P384>();
+        p_curves::test_support::zero_has_no_inverse::<P384>();
     }
 }

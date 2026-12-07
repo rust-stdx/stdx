@@ -7,6 +7,14 @@ const BEGIN_MARKER: &[u8] = b"-----BEGIN ";
 const END_MARKER: &[u8] = b"-----END ";
 const MARKER_END: &[u8] = b"-----";
 const LINE_WIDTH: usize = 64;
+/// Maximum number of header lines accepted in one PEM block.
+///
+/// RFC 7468 headers are optional and real-world blocks carry a handful at most
+/// (often zero). The cap keeps a hostile block from turning a small input into
+/// a large `Vec<Header>` plus header buffer.
+const MAX_HEADERS: usize = 64;
+/// Maximum total bytes of header keys and values accepted in one PEM block.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Block<'a> {
@@ -267,8 +275,8 @@ fn parse_one_block<'a>(input: &'a [u8], pos: &mut usize) -> Result<Block<'a>, Pe
 
     let mut cursor = label_start + advance;
 
-    let mut header_buf = String::new();
-    let mut pairs: Vec<Header> = Vec::new();
+    let mut header_buf = String::with_capacity(128);
+    let mut pairs: Vec<Header> = Vec::with_capacity(4);
 
     loop {
         if cursor >= input.len() {
@@ -308,6 +316,10 @@ fn parse_one_block<'a>(input: &'a [u8], pos: &mut usize) -> Result<Block<'a>, Pe
             let value_str =
                 core::str::from_utf8(value).map_err(|_| PemError::InvalidEncoding("non-UTF-8 header value"))?;
 
+            if pairs.len() >= MAX_HEADERS || header_buf.len() + key.len() + value_str.len() > MAX_HEADER_BYTES {
+                return Err(PemError::InvalidEncoding("too many PEM headers"));
+            }
+
             cursor += line_advance(remaining);
 
             let key_start = header_buf.len();
@@ -339,12 +351,15 @@ fn parse_one_block<'a>(input: &'a [u8], pos: &mut usize) -> Result<Block<'a>, Pe
                     }
                     let cont_trimmed = cont_line.trim_ascii_start();
                     if !cont_trimmed.is_empty() {
+                        if full_value.len() + cont_trimmed.len() + header_buf.len() > MAX_HEADER_BYTES {
+                            return Err(PemError::InvalidEncoding("too many PEM headers"));
+                        }
                         if !full_value.is_empty() {
                             full_value.push(' ');
                         }
-                        if let Ok(s) = core::str::from_utf8(cont_trimmed) {
-                            full_value.push_str(s);
-                        }
+                        let continuation = core::str::from_utf8(cont_trimmed)
+                            .map_err(|_| PemError::InvalidEncoding("non-UTF-8 header value"))?;
+                        full_value.push_str(continuation);
                     }
                     cursor += line_advance(rest);
                 }
@@ -2044,5 +2059,53 @@ print(pem, end='')
         let decoded: Vec<Result<Block<'_>, PemError<'_>>> = decode(pem).collect();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].as_ref().unwrap().contents, b"data");
+    }
+
+    #[test]
+    fn accepts_max_headers_and_rejects_one_more() {
+        let make = |n: usize| {
+            let mut pem = String::from("-----BEGIN DATA-----\n");
+            for i in 0..n {
+                pem.push_str(&format!("H{i}: V\n"));
+            }
+            pem.push('\n');
+            pem.push_str("-----END DATA-----\n");
+            pem
+        };
+
+        let pem = make(MAX_HEADERS);
+        let block = decode(pem.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(block.headers.len(), MAX_HEADERS);
+
+        let pem = make(MAX_HEADERS + 1);
+        assert!(matches!(
+            decode(pem.as_bytes()).next().unwrap(),
+            Err(PemError::InvalidEncoding("too many PEM headers"))
+        ));
+    }
+
+    #[test]
+    fn rejects_header_bytes_over_the_cap() {
+        let mut pem = String::from("-----BEGIN DATA-----\n");
+        let big = "A".repeat(MAX_HEADER_BYTES + 1);
+        pem.push_str("K: ");
+        pem.push_str(&big);
+        pem.push_str("\n\n-----END DATA-----\n");
+        assert!(matches!(
+            decode(pem.as_bytes()).next().unwrap(),
+            Err(PemError::InvalidEncoding("too many PEM headers"))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_utf8_header_continuation() {
+        let mut pem = Vec::new();
+        pem.extend_from_slice(b"-----BEGIN DATA-----\nK: V\n  ");
+        pem.push(0xff);
+        pem.extend_from_slice(b"\n\n-----END DATA-----\n");
+        assert!(matches!(
+            decode(&pem).next().unwrap(),
+            Err(PemError::InvalidEncoding("non-UTF-8 header value"))
+        ));
     }
 }

@@ -1,3 +1,9 @@
+//! Operating-system entropy for key generation.
+//!
+//! This module intentionally uses `getrandom` directly instead of
+//! `random::SystemRng`: the `random` crate depends on `crypto` for ChaCha12, so
+//! `crypto` cannot depend on `random` without creating a package cycle.
+
 use crate::RandomError;
 
 /// Returns an array filled with cryptographically-random data.

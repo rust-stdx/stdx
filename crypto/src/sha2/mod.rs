@@ -19,5 +19,7 @@ mod sha512_amd64;
 mod sha512_arm64;
 
 pub use sha256::Sha256;
+pub(crate) use sha256::{SHA256_IV, compress_block as compress_sha256_block, detect_sha256_ext};
 pub use sha384::Sha384;
 pub use sha512::Sha512;
+pub(crate) use sha512::{SHA512_IV, compress_block as compress_sha512_block, detect_sha512_ext};

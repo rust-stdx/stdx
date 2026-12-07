@@ -1,13 +1,13 @@
 //! Additional adversarial edge-case tests for the post-quantum unit:
-//! ML-KEM-768/1024, X-Wing, MLKEM1024-X25519, ML-DSA-44/65/87 and the
-//! composite ML-DSA/Ed25519 constructions.
+//! ML-KEM-768/1024, X-Wing, MLKEM1024-P384/X448, ML-DSA-44/65/87 and the
+//! composite ML-DSA/Ed25519/Ed448 constructions.
 //!
 //! The crate already has exhaustive known-answer, Wycheproof and bit-flip
 //! tests. This file deliberately targets the remaining API boundaries:
 //!
 //! * all-zero / all-0xFF keys and ciphertexts, wrong-key decapsulation, and
 //!   corruption of every region of an ML-KEM decapsulation key;
-//! * composite KEM explicit rejection of low-order X25519 ciphertexts;
+//! * composite KEM explicit rejection of invalid P-384/X448 ciphertexts;
 //! * ML-DSA all-zero/all-0xFF seeds, signatures and external message
 //!   representatives, plus context/message length edges;
 //! * component-mismatch combinations for the composite signature schemes.
@@ -19,15 +19,15 @@ use crypto::{
         ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_PUBLIC_KEY_SIZE, ML_DSA_65_SIGNATURE_SIZE,
         ML_DSA_87_PUBLIC_KEY_SIZE, MlDsa44PublicKey, MlDsa44SecretKey, MlDsa65Ed25519Error,
         MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65PublicKey, MlDsa65SecretKey,
-        MlDsa87Ed25519Error, MlDsa87Ed25519PublicKey, MlDsa87Ed25519SecretKey, MlDsa87PublicKey, MlDsa87SecretKey,
-        MlDsaError,
+        MlDsa87Ed448Error, MlDsa87Ed448Shake256MessageRepresentative, MlDsa87Ed448Shake256PublicKey,
+        MlDsa87Ed448Shake256SecretKey, MlDsa87Ed448Shake256Signature, MlDsa87PublicKey, MlDsa87SecretKey, MlDsaError,
     },
     mlkem::{
-        CIPHERTEXT_SIZE_768, CIPHERTEXT_SIZE_1024, MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE,
-        MLKEM_1024_X25519_SECRET_KEY_SIZE, MlKem1024X25519Error, MlKem1024X25519PublicKey, MlKem1024X25519SecretKey,
-        MlKemError, PUBLIC_KEY_SIZE_768, PUBLIC_KEY_SIZE_1024, PublicKey768, PublicKey1024, SECRET_KEY_SIZE_768,
-        SECRET_KEY_SIZE_1024, SecretKey768, SecretKey1024, XWING_CIPHERTEXT_SIZE, XWING_SECRET_KEY_SIZE,
-        generate_xwing_keypair_derand,
+        CIPHERTEXT_SIZE_768, CIPHERTEXT_SIZE_1024, MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE, MLKEM_1024_P384_SEED_SIZE,
+        MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE, MLKEM_1024_X448_SEED_SIZE, MlKem1024P384Error, MlKem1024P384SecretKey,
+        MlKem1024X448Error, MlKem1024X448PublicKey, MlKem1024X448SecretKey, MlKemError, PUBLIC_KEY_SIZE_768,
+        PUBLIC_KEY_SIZE_1024, PublicKey768, PublicKey1024, SECRET_KEY_SIZE_768, SECRET_KEY_SIZE_1024, SecretKey768,
+        SecretKey1024, XWING_CIPHERTEXT_SIZE, XWING_SECRET_KEY_SIZE, generate_xwing_keypair_derand,
     },
     sha3::Shake256,
 };
@@ -203,40 +203,55 @@ fn mlkem_wrong_key_decapsulation() {
     assert_ne!(alice.decapsulate(&bad).unwrap(), ss);
 }
 
-/// MLKEM1024-X25519 must explicitly reject a low-order X25519 ciphertext
-/// component and a low-order encapsulation key, but accept non-canonical
-/// encodings that reduce to a valid point.
+/// MLKEM1024-P384 must reject an invalid P-384 ciphertext component while
+/// still performing ML-KEM implicit rejection on the PQ half.
 #[test]
-fn mlkem_1024_x25519_rejection_paths() {
-    let (sk, pk) = MlKem1024X25519SecretKey::generate_derand(&[51u8; MLKEM_1024_X25519_SECRET_KEY_SIZE]);
+fn mlkem_1024_p384_rejection_paths() {
+    let (sk, pk) = MlKem1024P384SecretKey::generate_derand(&[51u8; MLKEM_1024_P384_SEED_SIZE]).unwrap();
     let (ss, ct) = pk
-        .encapsulate_derand(&[52u8; MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE])
+        .encapsulate_derand(&[52u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE])
         .unwrap();
     assert_eq!(sk.decapsulate(&ct).unwrap(), ss);
 
-    let low_order = [
-        [0u8; 32],
-        {
-            let mut u = [0u8; 32];
-            u[0] = 1;
-            u
-        },
-        [
-            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-        ],
-    ];
+    // A compressed P-384 point is not a valid ciphertext component.
+    let mut bad_ct = ct;
+    bad_ct[CIPHERTEXT_SIZE_1024] = 0x02;
+    assert_eq!(sk.decapsulate(&bad_ct), Err(MlKem1024P384Error::InvalidCiphertext));
+
+    // The all-zero ML-KEM ciphertext half implicitly rejects.
+    let mut zero_pq = ct;
+    zero_pq[..CIPHERTEXT_SIZE_1024].fill(0);
+    let got = sk.decapsulate(&zero_pq).unwrap();
+    assert_ne!(got, ss);
+}
+
+/// MLKEM1024-X448 must explicitly reject low-order X448 ciphertext components
+/// and low-order encapsulation keys, but accept non-canonical encodings that
+/// reduce to a valid point.
+#[test]
+fn mlkem_1024_x448_rejection_paths() {
+    let (sk, pk) = MlKem1024X448SecretKey::generate_derand(&[53u8; MLKEM_1024_X448_SEED_SIZE]);
+    let (ss, ct) = pk
+        .encapsulate_derand(&[54u8; MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE])
+        .unwrap();
+    assert_eq!(sk.decapsulate(&ct).unwrap(), ss);
+
+    let low_order = [[0u8; 56], {
+        let mut u = [0u8; 56];
+        u[0] = 1;
+        u
+    }];
 
     for point in low_order {
         let mut bad_ct = ct;
         bad_ct[CIPHERTEXT_SIZE_1024..].copy_from_slice(&point);
-        assert_eq!(sk.decapsulate(&bad_ct), Err(MlKem1024X25519Error::InvalidCiphertext));
+        assert_eq!(sk.decapsulate(&bad_ct), Err(MlKem1024X448Error::InvalidCiphertext));
 
         let mut bad_pk = pk.to_bytes();
         bad_pk[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&point);
         assert_eq!(
-            MlKem1024X25519PublicKey::from_bytes(&bad_pk),
-            Err(MlKem1024X25519Error::InvalidPublicKey)
+            MlKem1024X448PublicKey::from_bytes(&bad_pk),
+            Err(MlKem1024X448Error::InvalidPublicKey)
         );
     }
 
@@ -432,38 +447,38 @@ fn composite_65_component_mixing_fails() {
     );
 }
 
-/// The custom ML-DSA-87 composite scheme rejects identity Ed25519 keys and
-/// mismatched component signatures, and its pre-hash path is context-bound.
+/// The ML-DSA-87 + Ed448 composite scheme rejects invalid Ed448 public keys
+/// and mismatched component signatures, and its pre-hash path is context-bound.
 #[test]
 fn composite_87_edges() {
-    let key = MlDsa87Ed25519SecretKey::new(&[0x81u8; 64]);
+    let key = MlDsa87Ed448Shake256SecretKey::new(&[0x81u8; MlDsa87Ed448Shake256SecretKey::SIZE]);
     let pk = key.public_key();
-    let valid = MlDsa87Ed25519PublicKey::from_bytes(&pk.to_bytes());
+    let valid = MlDsa87Ed448Shake256PublicKey::from_bytes(&pk.to_bytes());
     let sig = key.sign_derand(b"87 edges", b"c", &RND).unwrap();
     assert!(valid.verify(b"87 edges", &sig, b"c").is_ok());
     let (ml, _ed) = sig.to_parts();
 
-    // Mixing the Ed25519 half of another key must fail.
-    let other = MlDsa87Ed25519SecretKey::new(&[0x82u8; 64]);
+    // Mixing the Ed448 half of another key must fail.
+    let other = MlDsa87Ed448Shake256SecretKey::new(&[0x82u8; MlDsa87Ed448Shake256SecretKey::SIZE]);
     let other_sig = other.sign_derand(b"87 edges", b"c", &RND).unwrap();
     let (_, other_ed) = other_sig.to_parts();
-    let mixed = crypto::mldsa::MlDsa87Ed25519Signature::from_parts(ml, other_ed);
+    let mixed = MlDsa87Ed448Shake256Signature::from_parts(ml, other_ed);
     assert_eq!(
         valid.verify(b"87 edges", &mixed, b"c"),
-        Err(MlDsa87Ed25519Error::InvalidSignature)
+        Err(MlDsa87Ed448Error::InvalidSignature)
     );
 
-    // Identity/non-canonical Ed25519 public keys are rejected.
-    for bad in [[0u8; 32], [0xFFu8; 32]] {
+    // Identity/non-canonical Ed448 public keys are rejected.
+    for bad in [[0u8; 57], [0xffu8; 57]] {
         let mut bytes = pk.to_bytes();
         bytes[ML_DSA_87_PUBLIC_KEY_SIZE..].copy_from_slice(&bad);
-        let parsed = MlDsa87Ed25519PublicKey::from_bytes(&bytes);
+        let parsed = MlDsa87Ed448Shake256PublicKey::from_bytes(&bytes);
         assert!(parsed.verify(b"87 edges", &sig, b"c").is_err());
     }
 
     // The message representative is length-bounded at 255 bytes of context.
     assert_eq!(
-        crypto::mldsa::MlDsa87Ed25519MessageRepresentative::from_message(b"x", &[0u8; 256]),
-        Err(MlDsa87Ed25519Error::ContextTooLong)
+        MlDsa87Ed448Shake256MessageRepresentative::from_message(b"x", &[0u8; 256]),
+        Err(MlDsa87Ed448Error::ContextTooLong)
     );
 }

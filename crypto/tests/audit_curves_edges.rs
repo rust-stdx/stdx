@@ -495,3 +495,117 @@ fn rsa_verification_edges() {
             .is_err()
     );
 }
+
+/// The P-384/P-521 ECDH shared-secret x-coordinate can legitimately be zero.
+/// wolfSSL issue #12183 (and Wycheproof `EdgeCaseSharedSecret`) showed some
+/// implementations reject that valid exchange; we must return the all-zero
+/// secret instead.
+#[test]
+fn p384_p521_ecdh_zero_x_shared_secret() {
+    // The wolfSSL vector carries a DER-style leading 0x00; the raw P-384
+    // scalar is the 48 bytes after it.
+    let p384_priv = hex::decode_array::<48>(
+        b"a2b6442a37f8a3759d2cb91df5eca75b14f5a6766da8035cc1943b15a8e4ebb6025f373be334080f22ab821a3535a6a7",
+    )
+    .unwrap();
+    let p384_pub = hex::decode(
+        "04490e96d17f4c6ceccd45def408cea33e9704a5f1b01a3de2eaaa3409fd160d78d395d6b3b003d71fd1f590fad95bf1c9d8665efc2070d059aa847125c2f707435955535c7c5df6d6c079ec806dce6b6849d337140db7ca50616f9456de1323c4",
+    )
+    .unwrap();
+    let sk = p384::SecretKey::from_bytes(&p384_priv).unwrap();
+    let pk = p384::PublicKey::from_bytes(&p384_pub).unwrap();
+    assert_eq!(sk.ecdh(&pk).unwrap(), [0u8; 48]);
+
+    let p521_priv = hex::decode_array::<66>(
+        b"00a2b6442a37f8a3759d2cb91df5eca75af6b89e27baf2f6cbf971dee5058ffa9d8dac805c7bc72f3718489d6a9cb2787af8c93a17ddeb1a19211ab23604d47b7646",
+    )
+    .unwrap();
+    let p521_pub = hex::decode(
+        "04014c643329691ba27459a40dfe7c4ce17b3ea14d0cd7aa47b01f1315404db51436fbbfe6de0842e0f7e1265f6ff3aca28750677d3370b2fb2a6ef497356f4b95811201051b14178639a09a41465c72d3743436ee1c191ff7388a40140b34d5317de5911ea03cdbb0329fdeb446695a3b92d437271a9f3c318b02dec4d473908158140e97",
+    )
+    .unwrap();
+    let sk = p521::SecretKey::from_bytes(&p521_priv).unwrap();
+    let pk = p521::PublicKey::from_bytes(&p521_pub).unwrap();
+    assert_eq!(sk.ecdh(&pk).unwrap(), [0u8; 66]);
+}
+
+/// Negates a P-521 field element encoded big-endian (`p - y`, with `p = 2^521 - 1`).
+fn p521_negate(y: &[u8]) -> [u8; 66] {
+    let mut p = [0xffu8; 66];
+    p[0] = 0x01;
+    let mut out = [0u8; 66];
+    let mut borrow = 0i16;
+    for i in (0..66).rev() {
+        let d = p[i] as i16 - y[i] as i16 - borrow;
+        if d < 0 {
+            out[i] = (d + 256) as u8;
+            borrow = 1;
+        } else {
+            out[i] = d as u8;
+            borrow = 0;
+        }
+    }
+    out
+}
+
+/// P-521 scalars around the small-value range that exposed the Linux-kernel
+/// carry bug (`k < 2^522 - 2n`, i.e. about `2^259.5`), plus `n-1`/`n-2` which
+/// must negate the generator and `2G`.
+#[test]
+fn p521_scalar_boundaries() {
+    let mut one = [0u8; 66];
+    one[65] = 1;
+    let mut two = [0u8; 66];
+    two[65] = 2;
+
+    let g = p521::SecretKey::from_bytes(&one).unwrap().public_key().to_bytes();
+    let g2 = p521::SecretKey::from_bytes(&two).unwrap().public_key().to_bytes();
+
+    let mut n = p521_order();
+    let mut n1 = n;
+    n1[65] -= 1;
+    let mut n2 = n;
+    n2[65] -= 2;
+    n[65] -= 3;
+
+    let neg_g = p521::SecretKey::from_bytes(&n1).unwrap().public_key().to_bytes();
+    let neg_g2 = p521::SecretKey::from_bytes(&n2).unwrap().public_key().to_bytes();
+
+    assert_eq!(&neg_g[1..67], &g[1..67], "(n-1)G must share G's x-coordinate");
+    assert_eq!(&neg_g[67..], &p521_negate(&g[67..]), "(n-1)G must negate G's y-coordinate");
+    assert_eq!(&neg_g2[1..67], &g2[1..67], "(n-2)G must share 2G's x-coordinate");
+    assert_eq!(&neg_g2[67..], &p521_negate(&g2[67..]), "(n-2)G must negate 2G's y-coordinate");
+
+    // Small scalars around the Linux-kernel P-521 bug threshold, and the top
+    // of the scalar range, must still produce valid signatures.
+    for (name, key) in [
+        ("2^259", {
+            let mut k = [0u8; 66];
+            k[33] = 1 << 3;
+            k
+        }),
+        ("2^259+1", {
+            let mut k = [0u8; 66];
+            k[33] = 1 << 3;
+            k[65] = 1;
+            k
+        }),
+        ("2^260", {
+            let mut k = [0u8; 66];
+            k[33] = 1 << 4;
+            k
+        }),
+        ("2^520", {
+            let mut k = [0u8; 66];
+            k[0] = 1;
+            k
+        }),
+        ("n-3", n),
+    ] {
+        let key = p521::SecretKey::from_bytes(&key).unwrap();
+        let sig = key.sign(b"scalar boundary").unwrap();
+        key.public_key()
+            .verify(b"scalar boundary", &sig)
+            .unwrap_or_else(|e| panic!("P-521 {name}: {e}"));
+    }
+}

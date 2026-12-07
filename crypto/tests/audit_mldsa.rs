@@ -1,6 +1,6 @@
 //! Tests for ML-DSA: encoding canonicality, hint-decoder rejection,
-//! length parsing, message/context edge cases, and the composite ML-DSA-65 /
-//! Ed25519 construction.
+//! length parsing, message/context edge cases, and the composite ML-DSA
+//! constructions.
 //!
 //! These complement `crypto/src/mldsa/tests.rs` (ACVP + NIST KAT + Wycheproof)
 //! and `crypto/tests/pqc_hardening.rs` (random malformed signatures): this file
@@ -8,20 +8,31 @@
 //! the vector suites do not enumerate.
 
 use crypto::{
-    Xof,
+    Hasher, Xof,
+    curve448::ed448,
     curve25519::ed25519,
     mldsa::{
         ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_PUBLIC_KEY_SIZE, ML_DSA_65_SIGNATURE_SIZE,
         ML_DSA_87_PUBLIC_KEY_SIZE, ML_DSA_87_SIGNATURE_SIZE, MlDsa44PublicKey, MlDsa44SecretKey, MlDsa65Ed25519Error,
         MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65PublicKey, MlDsa65SecretKey,
-        MlDsa87Ed25519Error, MlDsa87Ed25519MessageRepresentative, MlDsa87Ed25519SecretKey, MlDsa87Ed25519Signature,
-        MlDsa87PublicKey, MlDsa87SecretKey, MlDsaError,
+        MlDsa87Ed448Error, MlDsa87Ed448Shake256MessageRepresentative, MlDsa87Ed448Shake256SecretKey,
+        MlDsa87Ed448Shake256Signature, MlDsa87PublicKey, MlDsa87SecretKey, MlDsaError,
     },
+    sha2::Sha512,
     sha3::Shake256,
 };
 
 const SEED: [u8; 32] = [0x3Cu8; 32];
 const RND: [u8; 32] = [0x5Au8; 32];
+
+// P-521's group order is just below 2^521, so a 66-byte scalar must start with
+// 0x00 or 0x01. These are two distinct valid values.
+const P521_SCALAR_A: [u8; 66] = [1u8; 66];
+const P521_SCALAR_B: [u8; 66] = {
+    let mut scalar = [1u8; 66];
+    scalar[0] = 0;
+    scalar
+};
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Message and context sweeps
@@ -666,20 +677,20 @@ fn composite_65_length_parsing() {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Composite ML-DSA-87 + Ed25519 + ParallelHash256
+// Composite ML-DSA-87 + Ed448 + SHAKE256
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-const COMPOSITE87_SEED: [u8; MlDsa87Ed25519SecretKey::SIZE] = [0x33u8; 64];
+const COMPOSITE87_SEED: [u8; MlDsa87Ed448Shake256SecretKey::SIZE] = [0x33u8; 89];
 
 fn prehash(message: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
-    crypto::sha3::ParallelHash256::hash(message, 4096, MlDsa87Ed25519MessageRepresentative::LABEL, &mut out).unwrap();
+    Shake256::hash(message, &mut out);
     out
 }
 
 #[test]
 fn composite_87_prehashed_and_streaming_paths_agree() {
-    let key = MlDsa87Ed25519SecretKey::new(&COMPOSITE87_SEED);
+    let key = MlDsa87Ed448Shake256SecretKey::new(&COMPOSITE87_SEED);
     let pk = key.public_key();
     let msg = deterministic_message(9000, 0xC3);
     let ctx = b"streamed";
@@ -688,13 +699,12 @@ fn composite_87_prehashed_and_streaming_paths_agree() {
     pk.verify(&msg, &one_shot, ctx).unwrap();
 
     // The pre-hash helper must match the one-shot pre-hash.
-    let mut hasher = MlDsa87Ed25519MessageRepresentative::hasher();
+    let mut hasher = MlDsa87Ed448Shake256MessageRepresentative::hasher();
     for chunk in msg.chunks(1000) {
         hasher.update(chunk);
     }
-    let mut streamed = [0u8; 64];
-    hasher.finalize_into(&mut streamed);
-    assert_eq!(streamed, prehash(&msg));
+    let streamed = prehash(&msg);
+    assert_eq!(hasher.sum().as_ref(), &streamed);
 
     let from_prehash = key.sign_prehashed_derand(&streamed, ctx, &RND).unwrap();
     assert_eq!(from_prehash.to_bytes(), one_shot.to_bytes());
@@ -702,46 +712,46 @@ fn composite_87_prehashed_and_streaming_paths_agree() {
     assert!(pk.verify_prehashed(&[0u8; 64], &from_prehash, ctx).is_err());
 
     // The message representative is ctx-bound and has the documented length:
-    // prefix (32) || label (39) || len(ctx) (1) || ctx (0) || PH (64).
-    let empty = MlDsa87Ed25519MessageRepresentative::from_message(b"", b"").unwrap();
-    assert_eq!(empty.as_bytes().len(), 32 + 39 + 1 + 64);
-    let full = MlDsa87Ed25519MessageRepresentative::from_message(b"", &[0u8; 255]).unwrap();
-    assert_eq!(full.as_bytes().len(), MlDsa87Ed25519MessageRepresentative::MAX_SIZE);
+    // prefix (32) || label (30) || len(ctx) (1) || ctx (0) || PH (64).
+    let empty = MlDsa87Ed448Shake256MessageRepresentative::from_message(b"", b"").unwrap();
+    assert_eq!(empty.as_bytes().len(), 32 + 30 + 1 + 64);
+    let full = MlDsa87Ed448Shake256MessageRepresentative::from_message(b"", &[0u8; 255]).unwrap();
+    assert_eq!(full.as_bytes().len(), MlDsa87Ed448Shake256MessageRepresentative::MAX_SIZE);
 
     assert_eq!(
-        MlDsa87Ed25519MessageRepresentative::from_message(b"", &[0u8; 256]).unwrap_err(),
-        MlDsa87Ed25519Error::ContextTooLong
+        MlDsa87Ed448Shake256MessageRepresentative::from_message(b"", &[0u8; 256]).unwrap_err(),
+        MlDsa87Ed448Error::ContextTooLong
     );
     assert_eq!(
-        MlDsa87Ed25519MessageRepresentative::from_prehash(&[0u8; 64], &[0u8; 256]).unwrap_err(),
-        MlDsa87Ed25519Error::ContextTooLong
+        MlDsa87Ed448Shake256MessageRepresentative::from_prehash(&[0u8; 64], &[0u8; 256]).unwrap_err(),
+        MlDsa87Ed448Error::ContextTooLong
     );
     assert_eq!(
         key.sign_derand(b"msg", &[0u8; 256], &RND),
-        Err(MlDsa87Ed25519Error::ContextTooLong)
+        Err(MlDsa87Ed448Error::ContextTooLong)
     );
 }
 
 #[test]
 fn composite_87_signature_and_component_tampering() {
-    let key = MlDsa87Ed25519SecretKey::new(&COMPOSITE87_SEED);
+    let key = MlDsa87Ed448Shake256SecretKey::new(&COMPOSITE87_SEED);
     let pk = key.public_key();
     let msg = b"composite87 tampering";
     let sig = key.sign_derand(msg, b"", &RND).unwrap();
 
     let (ml, ed) = sig.to_parts();
-    assert_eq!(MlDsa87Ed25519Signature::from_parts(ml, ed), sig);
+    assert_eq!(MlDsa87Ed448Shake256Signature::from_parts(ml, ed), sig);
 
-    // Ed25519 half.
+    // Ed448 half.
     let mut bytes = sig.to_bytes();
     let ed_start = ML_DSA_87_SIGNATURE_SIZE;
-    for offset in ed_start..ed_start + ed25519::SIGNATURE_SIZE {
+    for offset in ed_start..ed_start + ed448::SIGNATURE_SIZE {
         let mut mutated = sig.to_bytes();
         mutated[offset] ^= 0x01;
         assert_eq!(
-            pk.verify(msg, &MlDsa87Ed25519Signature::from_bytes(&mutated), b""),
-            Err(MlDsa87Ed25519Error::InvalidSignature),
-            "composite87: tampered Ed25519 byte {offset} accepted"
+            pk.verify(msg, &MlDsa87Ed448Shake256Signature::from_bytes(&mutated), b""),
+            Err(MlDsa87Ed448Error::InvalidSignature),
+            "composite87: tampered Ed448 byte {offset} accepted"
         );
     }
 
@@ -749,7 +759,7 @@ fn composite_87_signature_and_component_tampering() {
     for offset in (0..ML_DSA_87_SIGNATURE_SIZE).step_by(53) {
         bytes[offset] ^= 0x40;
         assert!(
-            pk.verify(msg, &MlDsa87Ed25519Signature::from_bytes(&bytes), b"")
+            pk.verify(msg, &MlDsa87Ed448Shake256Signature::from_bytes(&bytes), b"")
                 .is_err(),
             "composite87: tampered ML-DSA byte {offset} accepted"
         );
@@ -763,11 +773,11 @@ fn composite_87_signature_and_component_tampering() {
         v
     };
     for len in 0..=padded.len() {
-        let parsed = MlDsa87Ed25519Signature::try_from(&padded[..len]);
-        if len == MlDsa87Ed25519Signature::SIZE {
+        let parsed = MlDsa87Ed448Shake256Signature::try_from(&padded[..len]);
+        if len == MlDsa87Ed448Shake256Signature::SIZE {
             parsed.unwrap();
         } else {
-            assert_eq!(parsed.unwrap_err(), MlDsa87Ed25519Error::InvalidSignature);
+            assert_eq!(parsed.unwrap_err(), MlDsa87Ed448Error::InvalidSignature);
         }
     }
 }
@@ -814,3 +824,141 @@ fn message_and_context_slices_at_offsets() {
         }
     }
 }
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-87 + ECDSA
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+macro_rules! ecdsa_composite_tests {
+    (
+        $module:ident,
+        $pk:ty,
+        $sk:ty,
+        $sig:ty,
+        $err:ty,
+        $scalar_a:expr,
+        $scalar_b:expr,
+        $pk_size:expr,
+        $sk_size:expr,
+        $sig_max:expr
+    ) => {
+        mod $module {
+            use super::*;
+
+            fn key_a() -> $sk {
+                <$sk>::from_seeds(&SEED, &$scalar_a).unwrap()
+            }
+
+            fn key_b() -> $sk {
+                <$sk>::from_seeds(&[0x22u8; 32], &$scalar_b).unwrap()
+            }
+
+            #[test]
+            fn context_edges_and_prehashed_paths() {
+                let key = key_a();
+                let pk = key.public_key();
+                let msg = b"composite audit message";
+
+                for ctx_len in [0usize, 1, 255] {
+                    let ctx = vec![0x5Au8; ctx_len];
+                    let sig = key.sign_derand(msg, &ctx, &RND).unwrap();
+                    pk.verify(msg, &sig, &ctx).unwrap();
+                }
+
+                let too_long = vec![0u8; 256];
+                assert_eq!(key.sign_derand(msg, &too_long, &RND).unwrap_err(), <$err>::ContextTooLong);
+                assert_eq!(
+                    pk.verify(msg, &key.sign_derand(msg, b"", &RND).unwrap(), &too_long)
+                        .unwrap_err(),
+                    <$err>::ContextTooLong
+                );
+
+                let mut prehash = [0u8; 64];
+                prehash.copy_from_slice(Sha512::hash(msg).as_ref());
+                let sig = key.sign_prehashed_derand(&prehash, b"ctx", &RND).unwrap();
+                pk.verify_prehashed(&prehash, &sig, b"ctx").unwrap();
+                pk.verify(msg, &sig, b"ctx").unwrap();
+            }
+
+            #[test]
+            fn component_tampering_is_rejected() {
+                let key = key_a();
+                let pk = key.public_key();
+                let msg = b"component tampering";
+                let sig = key.sign_derand(msg, b"", &RND).unwrap();
+                let (mldsa, ecdsa) = sig.to_parts();
+
+                let mut mldsa_bad = *mldsa;
+                mldsa_bad[0] ^= 1;
+                let tampered = <$sig>::from_parts(&mldsa_bad, ecdsa).unwrap();
+                assert!(pk.verify(msg, &tampered, b"").is_err());
+
+                let mut ecdsa_bad = ecdsa.to_vec();
+                let index = ecdsa_bad.len() / 2;
+                ecdsa_bad[index] ^= 1;
+                if let Ok(tampered) = <$sig>::from_parts(mldsa, &ecdsa_bad) {
+                    assert!(pk.verify(msg, &tampered, b"").is_err());
+                }
+            }
+
+            #[test]
+            fn mixed_component_keys_are_rejected() {
+                let a = key_a();
+                let b = key_b();
+                let msg = b"mixed components";
+                let sig_a = a.sign_derand(msg, b"", &RND).unwrap();
+                let sig_b = b.sign_derand(msg, b"", &RND).unwrap();
+                let (mldsa_a, _) = sig_a.to_parts();
+                let (_, ecdsa_b) = sig_b.to_parts();
+
+                let mixed = <$sig>::from_parts(mldsa_a, ecdsa_b).unwrap();
+                assert!(a.public_key().verify(msg, &mixed, b"").is_err());
+            }
+
+            #[test]
+            fn length_parsing_and_compressed_points() {
+                assert_eq!(<$sk>::try_from(&[0u8; $sk_size - 1][..]).err(), Some(<$err>::InvalidPrivateKey));
+                assert_eq!(<$pk>::try_from(&[0u8; $pk_size - 1][..]).err(), Some(<$err>::InvalidPublicKey));
+                assert_eq!(<$sig>::from_bytes(&[0u8; $sig_max + 1]).err(), Some(<$err>::InvalidSignature));
+                assert_eq!(
+                    <$sig>::from_bytes(&[0u8; ML_DSA_87_SIGNATURE_SIZE]).err(),
+                    Some(<$err>::InvalidSignature)
+                );
+
+                let key = key_a();
+                let msg = b"compressed point";
+                let sig = key.sign_derand(msg, b"", &RND).unwrap();
+                let mut public_key_bytes = key.public_key().to_bytes();
+                public_key_bytes[ML_DSA_87_PUBLIC_KEY_SIZE] = 0x02;
+                let pk = <$pk>::from_bytes(&public_key_bytes);
+                assert_eq!(pk.verify(msg, &sig, b""), Err(<$err>::InvalidPublicKey));
+            }
+        }
+    };
+}
+
+ecdsa_composite_tests!(
+    composite_mldsa87_ecdsa_p384_sha512,
+    crypto::mldsa::MlDsa87EcdsaP384Sha512PublicKey,
+    crypto::mldsa::MlDsa87EcdsaP384Sha512SecretKey,
+    crypto::mldsa::MlDsa87EcdsaP384Sha512Signature,
+    crypto::mldsa::MlDsa87EcdsaError,
+    [1u8; 48],
+    [2u8; 48],
+    2689,
+    96,
+    4731
+);
+
+ecdsa_composite_tests!(
+    composite_mldsa87_ecdsa_p521_sha512,
+    crypto::mldsa::MlDsa87EcdsaP521Sha512PublicKey,
+    crypto::mldsa::MlDsa87EcdsaP521Sha512SecretKey,
+    crypto::mldsa::MlDsa87EcdsaP521Sha512Signature,
+    crypto::mldsa::MlDsa87EcdsaError,
+    P521_SCALAR_A,
+    P521_SCALAR_B,
+    2725,
+    114,
+    4766
+);

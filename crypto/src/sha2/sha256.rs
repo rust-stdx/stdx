@@ -11,6 +11,11 @@ pub(crate) const SHA256_K: [u32; 64] = [
     0xc67178f2,
 ];
 
+/// SHA-256 initial hash value (FIPS 180-4, Section 5.3.3).
+pub(crate) const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
 /// SHA-256 hash function (RFC 6234 / FIPS 180-4).
 ///
 /// Implements the [`Hasher`] trait.
@@ -59,9 +64,7 @@ impl Hasher for Sha256 {
     #[inline]
     fn new() -> Self {
         return Sha256 {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-            ],
+            state: SHA256_IV,
             buffer: [0u8; 64],
             buffer_len: 0,
             total_len: 0,
@@ -158,6 +161,12 @@ fn compress_blocks(state: &mut [u32; 8], data: &[u8], has_sha_ext: bool) {
     }
 }
 
+/// Compresses one complete block into `state`.
+#[inline]
+pub(crate) fn compress_block(state: &mut [u32; 8], block: &[u8; 64], has_sha_ext: bool) {
+    compress_blocks(state, block, has_sha_ext);
+}
+
 pub(crate) fn compress_block_software(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     let mut i = 0usize;
@@ -219,7 +228,7 @@ pub(crate) fn compress_block_software(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 /// Determine whether the CPU supports hardware SHA-256 acceleration.
-fn detect_sha256_ext() -> bool {
+pub(crate) fn detect_sha256_ext() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         #[cfg(feature = "std")]

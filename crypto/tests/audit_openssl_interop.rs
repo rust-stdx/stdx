@@ -61,6 +61,40 @@ fn openssl_chacha20(key: &[u8; 32], nonce: &[u8; 12], counter: u32, input: &[u8]
     run_with_stdin("openssl", &args, input)
 }
 
+#[cfg(unix)]
+#[test]
+fn p384_csr_is_accepted_by_openssl() {
+    let key = crypto::p384::SecretKey::generate().unwrap();
+    let names = [
+        crypto::encoding::csr::SubjectAltName::Dns("example.com"),
+        crypto::encoding::csr::SubjectAltName::Dns("*.example.com"),
+        crypto::encoding::csr::SubjectAltName::Ip("127.0.0.1".parse().unwrap()),
+        crypto::encoding::csr::SubjectAltName::Ip("::1".parse().unwrap()),
+    ];
+    let der = crypto::encoding::csr::encode_p384_csr_with_sans(&key, &names).unwrap();
+    let args = [
+        "req",
+        "-inform",
+        "DER",
+        "-in",
+        "/dev/stdin",
+        "-noout",
+        "-verify",
+        "-text",
+    ]
+    .map(String::from)
+    .to_vec();
+    let Some(out) = run_with_stdin("openssl", &args, &der) else {
+        eprintln!("skipping: openssl unavailable");
+        return;
+    };
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("DNS:example.com"), "{text}");
+    assert!(text.contains("DNS:*.example.com"), "{text}");
+    assert!(text.contains("IP Address:127.0.0.1"), "{text}");
+    assert!(text.contains("IP Address:0:0:0:0:0:0:0:1"), "{text}");
+}
+
 #[test]
 fn poly1305_matches_openssl() {
     let mut rng = ChaChaRng::seed_from_u64(0x0f_15_1a_2b_3c_4d_5e_6f);
@@ -147,5 +181,190 @@ fn chacha20_keystream_matches_openssl() {
         c.set_counter(1);
         c.xor_keystream(&mut got).unwrap();
         assert_eq!(got, want, "openssl chacha20 counter 1 mismatch len={len}");
+    }
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn p384_and_p521_ecdsa_ecdh_interop_with_openssl() {
+    use std::{
+        fs,
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn run(args: &[&str]) -> Option<std::process::Output> {
+        let out = Command::new("openssl").args(args).output().ok()?;
+        out.status.success().then_some(out)
+    }
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("stdx-crypto-{}-{}-{}", tag, std::process::id(), n));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    if run(&["version"]).is_none() {
+        eprintln!("skipping: openssl unavailable");
+        return;
+    }
+
+    // ── P-384: our signature verifies in OpenSSL, OpenSSL's verifies in ours,
+    //    and both derive the same ECDH secret. ──
+    {
+        let dir = unique_dir("p384");
+        let msg = b"P-384 interop";
+        let sk = crypto::p384::SecretKey::from_bytes(&[0x42u8; 48]).unwrap();
+        let peer = crypto::p384::SecretKey::from_bytes(&[0x24u8; 48]).unwrap();
+        let key = dir.join("key.der");
+        let peer_key = dir.join("peer.der");
+        let msg_path = dir.join("msg.bin");
+        let sig_path = dir.join("sig.der");
+        let sig2_path = dir.join("sig2.der");
+        let pub_pem = dir.join("pub.pem");
+        let peer_pem = dir.join("peer.pem");
+        let ossl_secret = dir.join("secret.bin");
+
+        fs::write(&key, crypto::encoding::pkcs8::encode_p384_pkcs8_der(&sk)).unwrap();
+        fs::write(&peer_key, crypto::encoding::pkcs8::encode_p384_pkcs8_der(&peer)).unwrap();
+        fs::write(&msg_path, msg).unwrap();
+        let sig = sk.sign(msg).unwrap();
+        fs::write(&sig_path, crypto::encoding::ecdsa::encode_signature_der(&sig[..48], &sig[48..])).unwrap();
+
+        let key_s = key.to_str().unwrap();
+        let msg_s = msg_path.to_str().unwrap();
+        let sig_s = sig_path.to_str().unwrap();
+        let sig2_s = sig2_path.to_str().unwrap();
+        let pub_s = pub_pem.to_str().unwrap();
+        let peer_s = peer_key.to_str().unwrap();
+        let peer_pem_s = peer_pem.to_str().unwrap();
+        let secret_s = ossl_secret.to_str().unwrap();
+
+        assert!(run(&["pkey", "-inform", "DER", "-in", key_s, "-pubout", "-out", pub_s]).is_some());
+        assert!(
+            run(&["dgst", "-sha384", "-verify", pub_s, "-signature", sig_s, msg_s]).is_some(),
+            "openssl rejected our P-384 signature"
+        );
+        assert!(
+            run(&[
+                "dgst", "-sha384", "-sign", key_s, "-keyform", "DER", "-out", sig2_s, msg_s
+            ])
+            .is_some()
+        );
+        let openssl_sig = fs::read(&sig2_path).unwrap();
+        let raw = crypto::encoding::ecdsa::decode_p384_signature_der(&openssl_sig).unwrap();
+        assert!(
+            sk.public_key().verify(msg, &raw).is_ok(),
+            "we rejected OpenSSL's P-384 signature"
+        );
+
+        assert!(run(&["pkey", "-inform", "DER", "-in", peer_s, "-pubout", "-out", peer_pem_s]).is_some());
+        assert!(
+            run(&[
+                "pkeyutl",
+                "-derive",
+                "-inkey",
+                key_s,
+                "-keyform",
+                "DER",
+                "-peerkey",
+                peer_pem_s,
+                "-peerform",
+                "PEM",
+                "-out",
+                secret_s
+            ])
+            .is_some()
+        );
+        assert_eq!(
+            sk.ecdh(&peer.public_key()).unwrap().as_slice(),
+            fs::read(&ossl_secret).unwrap().as_slice(),
+            "P-384 ECDH secret differs from OpenSSL"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── P-521: same checks, including the 66-byte scalar and 521-bit
+    //    `bits2int`/nonce handling. ──
+    {
+        let dir = unique_dir("p521");
+        let msg = b"P-521 interop";
+        let mut scalar = [0u8; 66];
+        scalar[1..].fill(0x42);
+        let mut peer_scalar = [0u8; 66];
+        peer_scalar[1..].fill(0x24);
+        let sk = crypto::p521::SecretKey::from_bytes(&scalar).unwrap();
+        let peer = crypto::p521::SecretKey::from_bytes(&peer_scalar).unwrap();
+        let key = dir.join("key.der");
+        let peer_key = dir.join("peer.der");
+        let msg_path = dir.join("msg.bin");
+        let sig_path = dir.join("sig.der");
+        let sig2_path = dir.join("sig2.der");
+        let pub_pem = dir.join("pub.pem");
+        let peer_pem = dir.join("peer.pem");
+        let ossl_secret = dir.join("secret.bin");
+
+        fs::write(&key, crypto::encoding::pkcs8::encode_p521_pkcs8_der(&sk)).unwrap();
+        fs::write(&peer_key, crypto::encoding::pkcs8::encode_p521_pkcs8_der(&peer)).unwrap();
+        fs::write(&msg_path, msg).unwrap();
+        let sig = sk.sign(msg).unwrap();
+        fs::write(&sig_path, crypto::encoding::ecdsa::encode_signature_der(&sig[..66], &sig[66..])).unwrap();
+
+        let key_s = key.to_str().unwrap();
+        let msg_s = msg_path.to_str().unwrap();
+        let sig_s = sig_path.to_str().unwrap();
+        let sig2_s = sig2_path.to_str().unwrap();
+        let pub_s = pub_pem.to_str().unwrap();
+        let peer_s = peer_key.to_str().unwrap();
+        let peer_pem_s = peer_pem.to_str().unwrap();
+        let secret_s = ossl_secret.to_str().unwrap();
+
+        assert!(run(&["pkey", "-inform", "DER", "-in", key_s, "-pubout", "-out", pub_s]).is_some());
+        assert!(
+            run(&["dgst", "-sha512", "-verify", pub_s, "-signature", sig_s, msg_s]).is_some(),
+            "openssl rejected our P-521 signature"
+        );
+        assert!(
+            run(&[
+                "dgst", "-sha512", "-sign", key_s, "-keyform", "DER", "-out", sig2_s, msg_s
+            ])
+            .is_some()
+        );
+        let openssl_sig = fs::read(&sig2_path).unwrap();
+        let raw = crypto::encoding::ecdsa::decode_p521_signature_der(&openssl_sig).unwrap();
+        assert!(
+            sk.public_key().verify(msg, &raw).is_ok(),
+            "we rejected OpenSSL's P-521 signature"
+        );
+
+        assert!(run(&["pkey", "-inform", "DER", "-in", peer_s, "-pubout", "-out", peer_pem_s]).is_some());
+        assert!(
+            run(&[
+                "pkeyutl",
+                "-derive",
+                "-inkey",
+                key_s,
+                "-keyform",
+                "DER",
+                "-peerkey",
+                peer_pem_s,
+                "-peerform",
+                "PEM",
+                "-out",
+                secret_s
+            ])
+            .is_some()
+        );
+        assert_eq!(
+            sk.ecdh(&peer.public_key()).unwrap().as_slice(),
+            fs::read(&ossl_secret).unwrap().as_slice(),
+            "P-521 ECDH secret differs from OpenSSL"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

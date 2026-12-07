@@ -83,6 +83,18 @@ pub(crate) const SHA512_K: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
+/// SHA-512 initial hash value (FIPS 180-4, Section 5.3.5).
+pub(crate) const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+
 /// SHA-512 hash function (RFC 6234 / FIPS 180-4).
 ///
 /// Implements the [`Hasher`] trait.
@@ -131,16 +143,7 @@ impl Hasher for Sha512 {
     #[inline]
     fn new() -> Self {
         return Sha512 {
-            state: [
-                0x6a09e667f3bcc908,
-                0xbb67ae8584caa73b,
-                0x3c6ef372fe94f82b,
-                0xa54ff53a5f1d36f1,
-                0x510e527fade682d1,
-                0x9b05688c2b3e6c1f,
-                0x1f83d9abfb41bd6b,
-                0x5be0cd19137e2179,
-            ],
+            state: SHA512_IV,
             buffer: [0u8; 128],
             buffer_len: 0,
             total_len: 0,
@@ -237,6 +240,12 @@ pub(crate) fn compress_blocks(state: &mut [u64; 8], data: &[u8], has_sha_ext: bo
         // let block = unsafe { &*data.as_ptr().add(i * 128).cast::<[u8; 128]>() };
         compress_block_software(state, block);
     }
+}
+
+/// Compresses one complete block into `state`.
+#[inline]
+pub(crate) fn compress_block(state: &mut [u64; 8], block: &[u8; 128], has_sha_ext: bool) {
+    compress_blocks(state, block, has_sha_ext);
 }
 
 #[inline]

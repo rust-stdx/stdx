@@ -8,8 +8,11 @@
 //! | ML-DSA-44 | [`MlDsa44SecretKey`] | [`MlDsa44PublicKey`] | 1312 B | 2420 B |
 //! | ML-DSA-65 | [`MlDsa65SecretKey`] | [`MlDsa65PublicKey`] | 1952 B | 3309 B |
 //! | ML-DSA-87 | [`MlDsa87SecretKey`] | [`MlDsa87PublicKey`] | 2592 B | 4627 B |
+//! | ML-DSA-44-Ed25519-SHA512 | [`MlDsa44Ed25519Sha512SecretKey`] | [`MlDsa44Ed25519Sha512PublicKey`] | 1344 B | 2484 B |
 //! | ML-DSA-65-Ed25519-SHA512 | [`MlDsa65Ed25519Sha512SecretKey`] | [`MlDsa65Ed25519Sha512PublicKey`] | 1984 B | 3373 B |
-//! | ML-DSA-87-Ed25519-ParallelHash256 | [`MlDsa87Ed25519SecretKey`] | [`MlDsa87Ed25519PublicKey`] | 2624 B | 4691 B |
+//! | ML-DSA-87-Ed448-SHAKE256 | [`MlDsa87Ed448Shake256SecretKey`] | [`MlDsa87Ed448Shake256PublicKey`] | 2649 B | 4741 B |
+//! | ML-DSA-87-ECDSA-P384-SHA512 | [`MlDsa87EcdsaP384Sha512SecretKey`] | [`MlDsa87EcdsaP384Sha512PublicKey`] | 2689 B | 4731 B max |
+//! | ML-DSA-87-ECDSA-P521-SHA512 | [`MlDsa87EcdsaP521Sha512SecretKey`] | [`MlDsa87EcdsaP521Sha512PublicKey`] | 2725 B | 4766 B max |
 //!
 //! # Signing
 //!
@@ -49,49 +52,70 @@
 //!
 //! # Composite signatures
 //!
-//! [`MlDsa65Ed25519Sha512SecretKey`] and [`MlDsa65Ed25519Sha512PublicKey`]
-//! implement the ML-DSA-65 + Ed25519 composite signature scheme
-//! (`id-MLDSA65-Ed25519-SHA512`) from draft-ietf-lamps-pq-composite-sigs.
-//! Composite public keys, private keys and signatures are 1984, 64 and 3373
-//! bytes respectively.
+//! The following composite signature schemes from RFC 10073 are implemented.
+//! This is a subset of the RFC: the RSA, ECDSA P-256 and brainpool
+//! combinations are not provided.
 //!
-//! [`MlDsa87Ed25519SecretKey`] and [`MlDsa87Ed25519PublicKey`] implement a
-//! local ML-DSA-87 + Ed25519 extension that uses ParallelHash256 (4096-byte
-//! blocks, 64-byte output) and the label
-//! `COMPSIG-MLDSA87-Ed25519-PARALLELHASH256`. Draft-19 does not define this
-//! pairing or pre-hash, and no OID has been assigned, so it is interoperable
-//! only between peers that agree on those exact parameters. Composite public
-//! keys, private keys and signatures are 2624, 64 and 4691 bytes respectively.
-//! The ML-DSA-87 scheme exposes `sign_prehashed`/`verify_prehashed` and a
-//! [`hasher`](MlDsa87Ed25519MessageRepresentative::hasher) helper for
-//! streaming large messages.
+//! | Algorithm | OID | Pre-hash | Traditional component |
+//! | --- | --- | --- | --- |
+//! | `id-MLDSA44-Ed25519-SHA512` | 1.3.6.1.5.5.7.6.39 | SHA-512 | Ed25519 |
+//! | `id-MLDSA65-Ed25519-SHA512` | 1.3.6.1.5.5.7.6.48 | SHA-512 | Ed25519 |
+//! | `id-MLDSA87-Ed448-SHAKE256` | 1.3.6.1.5.5.7.6.51 | SHAKE256(M, 64) | Ed448 |
+//! | `id-MLDSA87-ECDSA-P384-SHA512` | 1.3.6.1.5.5.7.6.49 | SHA-512 | ECDSA P-384 / SHA-384 |
+//! | `id-MLDSA87-ECDSA-P521-SHA512` | 1.3.6.1.5.5.7.6.54 | SHA-512 | ECDSA P-521 / SHA-512 |
+//!
+//! Both components sign the same domain-separated message representative
+//! `M' = Prefix ‖ Label ‖ len(ctx) ‖ ctx ‖ PH(M)`. The ML-DSA component uses
+//! the algorithm label as its FIPS 204 context string; the Ed25519/Ed448
+//! component signs `M'` in pure mode, and the ECDSA component signs `M'` with
+//! SHA-384 (P-384) or SHA-512 (P-521).
+//!
+//! The ML-DSA-87 schemes expose `sign_prehashed`/`verify_prehashed` and a
+//! `hasher` helper for streaming large messages:
+//!
+//! * [`MlDsa87Ed448Shake256MessageRepresentative`] uses `SHAKE256(M, 64)`.
+//! * [`MlDsa87EcdsaP384Sha512MessageRepresentative`] and
+//!   [`MlDsa87EcdsaP521Sha512MessageRepresentative`] use SHA-512.
 //!
 //! Either component signature can be produced by an external module:
-//! [`MlDsa87Ed25519MessageRepresentative`] builds the domain-separated `M'`
-//! that both components sign, [`MlDsa87Ed25519Signature::from_parts`] combines
-//! externally produced components, and
-//! [`MlDsa87Ed25519SecretKey::sign_mldsa_component`] /
-//! [`MlDsa87Ed25519SecretKey::sign_ed25519_component`] sign `M'` with the
-//! component that stays local. The ML-DSA-87 module must sign `M'` with
-//! [`MlDsa87Ed25519MessageRepresentative::LABEL`] as its FIPS 204 context
-//! string.
+//! [`MlDsa87Ed448Shake256MessageRepresentative`] builds the domain-separated
+//! `M'` that both components sign,
+//! [`MlDsa87Ed448Shake256Signature::from_parts`] combines externally produced
+//! components, and
+//! [`MlDsa87Ed448Shake256SecretKey::sign_mldsa_component`] /
+//! [`MlDsa87Ed448Shake256SecretKey::sign_ed448_component`] sign `M'` with the
+//! component that stays local. The ECDSA schemes provide the same helpers on
+//! their own types.
 //!
 //! Sizes and scheme parameters are associated constants on the dedicated
-//! types, for example [`MlDsa87Ed25519PublicKey::SIZE`],
-//! [`MlDsa87Ed25519Signature::SIZE`], and
-//! [`MlDsa87Ed25519MessageRepresentative`]'s `CONTEXT_MAX_LEN`, `LABEL` and
-//! `MAX_SIZE`.
+//! types, for example [`MlDsa87Ed448Shake256PublicKey::SIZE`],
+//! [`MlDsa87Ed448Shake256Signature::SIZE`], and
+//! [`MlDsa87Ed448Shake256MessageRepresentative`]'s `CONTEXT_MAX_LEN`, `LABEL`
+//! and `MAX_SIZE`. ECDSA signatures are DER encoded, so their types expose
+//! `MAX_SIZE` and an actual `len` instead of a fixed `SIZE`.
+//!
+//! The ECDSA-based composites are **not** SUF-CMA secure. Do not use them where
+//! strong unforgeability is required.
 
+mod composite_common;
 mod mldsa;
 mod mldsa44;
 mod mldsa65;
 mod mldsa87;
 mod mldsa_composite;
+mod mldsa_composite_ecdsa;
 
 pub use mldsa::MlDsaError;
 pub use mldsa_composite::{
-    MlDsa65Ed25519Error, MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa87Ed25519Error,
-    MlDsa87Ed25519MessageRepresentative, MlDsa87Ed25519PublicKey, MlDsa87Ed25519SecretKey, MlDsa87Ed25519Signature,
+    MlDsa44Ed25519Error, MlDsa44Ed25519Sha512PublicKey, MlDsa44Ed25519Sha512SecretKey, MlDsa65Ed25519Error,
+    MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa87Ed448Error,
+    MlDsa87Ed448Shake256MessageRepresentative, MlDsa87Ed448Shake256PublicKey, MlDsa87Ed448Shake256SecretKey,
+    MlDsa87Ed448Shake256Signature,
+};
+pub use mldsa_composite_ecdsa::{
+    MlDsa87EcdsaError, MlDsa87EcdsaP384Sha512MessageRepresentative, MlDsa87EcdsaP384Sha512PublicKey,
+    MlDsa87EcdsaP384Sha512SecretKey, MlDsa87EcdsaP384Sha512Signature, MlDsa87EcdsaP521Sha512MessageRepresentative,
+    MlDsa87EcdsaP521Sha512PublicKey, MlDsa87EcdsaP521Sha512SecretKey, MlDsa87EcdsaP521Sha512Signature,
 };
 pub use mldsa44::{
     ML_DSA_44_CONTEXT_MAX_LEN, ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SECRET_KEY_SIZE, ML_DSA_44_SEED_SIZE,

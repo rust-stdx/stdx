@@ -11,161 +11,31 @@
 //! ```
 //!
 //! The curve implementations in this crate operate on the fixed-width
-//! `r || s` form instead (`[u8; 64]` for P-256, `[u8; 96]` for P-384). These
-//! helpers convert between the two.
+//! `r || s` form instead (`[u8; 64]` for P-256, `[u8; 96]` for P-384, and
+//! `[u8; 132]` for P-521). These helpers convert between the two.
+//!
+//! The allocation-free primitives live in [`super::ecdsa_der`]; this module
+//! keeps the historical `Vec`-returning convenience API and re-exports the
+//! fixed-width decoders.
 
 use alloc::vec::Vec;
 
-use super::der::{DerError, Reader};
-
-const TAG_SEQUENCE: u8 = 0x30;
-const TAG_INTEGER: u8 = 0x02;
-
-/// Errors returned while converting ECDSA signatures to or from DER.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EcdsaError {
-    /// The DER input was malformed.
-    Der(DerError),
-    /// The output buffer length was zero or not a multiple of two.
-    InvalidOutputLength,
-    /// An `INTEGER` encoded a negative value.
-    Negative,
-    /// An `INTEGER` did not fit in the fixed-width output.
-    IntegerTooLarge,
-}
-
-impl core::fmt::Display for EcdsaError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            EcdsaError::Der(err) => write!(f, "{err}"),
-            EcdsaError::InvalidOutputLength => write!(f, "output length must be a non-zero multiple of two"),
-            EcdsaError::Negative => write!(f, "ECDSA integer is negative"),
-            EcdsaError::IntegerTooLarge => write!(f, "ECDSA integer does not fit in the output"),
-        }
-    }
-}
-
-impl From<DerError> for EcdsaError {
-    fn from(err: DerError) -> Self {
-        EcdsaError::Der(err)
-    }
-}
-
-impl core::error::Error for EcdsaError {}
-
-fn push_length(out: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        out.push(len as u8);
-        return;
-    }
-    let bytes = len.to_be_bytes();
-    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len() - 1);
-    let significant = &bytes[first..];
-    out.push(0x80 | significant.len() as u8);
-    out.extend_from_slice(significant);
-}
-
-fn encode_integer(value: &[u8], out: &mut Vec<u8>) {
-    // Strip leading zero bytes, keeping at least one byte for the value zero.
-    let mut start = 0;
-    while start + 1 < value.len() && value[start] == 0 {
-        start += 1;
-    }
-    // An empty input encodes the integer zero, not an empty INTEGER.
-    let value: &[u8] = if value.is_empty() { &[0u8] } else { &value[start..] };
-
-    // DER integers are signed, so a leading 0x00 is required when the most
-    // significant bit is set.
-    let pad = value[0] & 0x80 != 0;
-
-    out.push(TAG_INTEGER);
-    push_length(out, value.len() + pad as usize);
-    if pad {
-        out.push(0x00);
-    }
-    out.extend_from_slice(value);
-}
+use super::ecdsa_der::encode_signature_der_into;
+pub use super::ecdsa_der::{
+    EcdsaError, decode_ec_private_key_der, decode_p256_signature_der, decode_p384_signature_der,
+    decode_p521_signature_der, decode_signature_der, encode_ec_private_key_der,
+};
 
 /// Encodes the ECDSA values `r` and `s` (each big-endian, optionally with
 /// leading zero bytes) as an `ECDSA-Sig-Value` DER structure.
 pub fn encode_signature_der(r: &[u8], s: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(r.len() + s.len() + 8);
-    encode_integer(r, &mut body);
-    encode_integer(s, &mut body);
-
-    let mut out = Vec::with_capacity(body.len() + 4);
-    out.push(TAG_SEQUENCE);
-    push_length(&mut out, body.len());
-    out.extend_from_slice(&body);
+    // Each INTEGER adds at most a tag, a length, a sign-pad byte and the value
+    // bytes; the SEQUENCE adds a tag and a length. Sixteen spare bytes are
+    // enough for every length encoding this helper can produce.
+    let mut out = alloc::vec![0u8; r.len() + s.len() + 16];
+    let len = encode_signature_der_into(r, s, &mut out).expect("the intermediate buffer is large enough");
+    out.truncate(len);
     out
-}
-
-fn write_fixed(value: &[u8], out: &mut [u8]) -> Result<(), EcdsaError> {
-    // DER integers are signed: a leading 0x00 is padding added to keep a
-    // positive value's high bit clear. Strip it before checking the sign.
-    let (negative, value) = match value {
-        [0x00, rest @ ..] => (false, rest),
-        [first, ..] => (first & 0x80 != 0, value),
-        [] => (false, value),
-    };
-    if negative {
-        return Err(EcdsaError::Negative);
-    }
-    if value.is_empty() {
-        // Encodes zero; leave the output as all zeros.
-        return Ok(());
-    }
-    if value.len() > out.len() {
-        return Err(EcdsaError::IntegerTooLarge);
-    }
-    let start = out.len() - value.len();
-    out[start..].copy_from_slice(value);
-    Ok(())
-}
-
-/// Decodes an `ECDSA-Sig-Value` DER structure into `raw_out`.
-///
-/// `raw_out` receives `r || s`, each zero-padded to half of its length. It
-/// must be non-empty and even.
-///
-/// Returns [`EcdsaError`] when the DER is malformed, when an integer is
-/// negative or too large for its half of the output, or when the lengths are
-/// inconsistent.
-pub fn decode_signature_der(der: &[u8], raw_out: &mut [u8]) -> Result<(), EcdsaError> {
-    if raw_out.is_empty() || !raw_out.len().is_multiple_of(2) {
-        return Err(EcdsaError::InvalidOutputLength);
-    }
-
-    let mut outer = Reader::new(der);
-    let mut seq = outer.read_sequence()?;
-    outer.finish()?;
-
-    let r = seq.read_integer()?;
-    let s = seq.read_integer()?;
-    seq.finish()?;
-
-    let (r_out, s_out) = raw_out.split_at_mut(raw_out.len() / 2);
-    r_out.fill(0);
-    s_out.fill(0);
-    write_fixed(r, r_out)?;
-    write_fixed(s, s_out)?;
-    Ok(())
-}
-
-/// Decodes an `ECDSA-Sig-Value` DER structure into a fixed-width P-256
-/// `r || s` signature.
-pub fn decode_p256_signature_der(der: &[u8]) -> Result<[u8; 64], EcdsaError> {
-    let mut raw = [0u8; 64];
-    decode_signature_der(der, &mut raw)?;
-    Ok(raw)
-}
-
-/// Decodes an `ECDSA-Sig-Value` DER structure into a fixed-width P-384
-/// `r || s` signature.
-pub fn decode_p384_signature_der(der: &[u8]) -> Result<[u8; 96], EcdsaError> {
-    let mut raw = [0u8; 96];
-    decode_signature_der(der, &mut raw)?;
-    Ok(raw)
 }
 
 #[cfg(test)]
@@ -239,12 +109,26 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_p521() {
+        let mut raw = [0u8; 132];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i * 11) as u8;
+        }
+        raw[0] = 0x80;
+        raw[66] = 0xff;
+
+        let der = encode_signature_der(&raw[..66], &raw[66..]);
+        let decoded = decode_p521_signature_der(&der).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
     fn decode_rejects_trailing_data() {
         let mut der = encode_signature_der(&[0x01], &[0x01]);
         der.push(0xff);
         assert!(matches!(
             decode_signature_der(&der, &mut [0u8; 64]),
-            Err(EcdsaError::Der(DerError::TrailingData))
+            Err(EcdsaError::Der(super::super::der::DerError::TrailingData))
         ));
     }
 

@@ -251,3 +251,98 @@ fn mutated_valid_ecdsa_der_never_panics() {
         let _ = encoding::ecdsa::decode_p384_signature_der(&mutated);
     }
 }
+
+#[test]
+fn ecdsa_p521_der_fuzz_never_panics() {
+    let mut raw = [0u8; 132];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+    }
+    let valid = encoding::ecdsa::encode_signature_der(&raw[..66], &raw[66..]);
+    assert!(encoding::ecdsa::decode_p521_signature_der(&valid).is_ok());
+
+    let mut rng = ChaChaRng::seed_from_u64(0x5210_5210_5210_5210);
+    let mut mutated = valid.clone();
+    for _ in 0..5_000 {
+        mutated.clear();
+        mutated.extend_from_slice(&valid);
+        match rng.random_range(0..4) {
+            0 => {
+                let index = rng.random_range(0..mutated.len());
+                mutated[index] ^= 1 << rng.random_range(0u32..8);
+            }
+            1 => {
+                let index = rng.random_range(0..mutated.len());
+                mutated.truncate(index);
+            }
+            2 => {
+                let index = rng.random_range(0..mutated.len());
+                let byte = mutated[index];
+                mutated.insert(index, byte);
+            }
+            _ => {
+                let index = rng.random_range(0..mutated.len().saturating_sub(1).max(1));
+                if index + 1 < mutated.len() {
+                    mutated.swap(index, index + 1);
+                }
+            }
+        }
+        let _ = encoding::ecdsa::decode_p521_signature_der(&mutated);
+    }
+
+    // Explicit DER length edges: long form for 127 (non-minimal), 128 (valid
+    // length form), and the 0x85 five-byte form (unsupported).
+    for length in [
+        &[0x81, 0x7f][..],
+        &[0x81, 0x80][..],
+        &[0x82, 0x00, 0x80][..],
+        &[0x84, 0xff, 0xff, 0xff, 0xff][..],
+        &[0x85, 0, 0, 0, 0, 0][..],
+    ] {
+        let mut input = vec![0x04];
+        input.extend_from_slice(length);
+        input.extend_from_slice(&[0u8; 32]);
+        let mut reader = Reader::new(&input);
+        let _ = reader.read_octet_string();
+    }
+}
+
+#[test]
+fn pem_header_flood_is_rejected() {
+    let mut pem = String::from("-----BEGIN DATA-----\n");
+    for _ in 0..10_000 {
+        pem.push_str("A: B\n");
+    }
+    pem.push_str("\n-----END DATA-----\n");
+    assert!(matches!(
+        encoding::pem::decode(pem.as_bytes()).next().unwrap(),
+        Err(encoding::pem::PemError::InvalidEncoding("too many PEM headers"))
+    ));
+}
+
+#[test]
+fn pkcs8_p521_truncation_and_embedded_public_key_mismatch() {
+    let mut scalar = [0u8; 66];
+    scalar[1..].fill(0x42);
+    let key = crypto::p521::SecretKey::from_bytes(&scalar).unwrap();
+    let der = encoding::pkcs8::encode_p521_pkcs8_der(&key);
+
+    assert!(encoding::pkcs8::decode_ec_pkcs8_der(&der).is_ok());
+
+    // Every truncation must fail cleanly, never panic.
+    for len in 0..der.len() {
+        assert!(
+            encoding::pkcs8::decode_ec_pkcs8_der(&der[..len]).is_err(),
+            "truncated PKCS#8 at {len} bytes unexpectedly parsed"
+        );
+    }
+
+    // Flipping the last byte of the embedded public key must be detected.
+    let mut mismatched = der;
+    let last = mismatched.len() - 1;
+    mismatched[last] ^= 0x01;
+    assert!(matches!(
+        encoding::pkcs8::decode_ec_pkcs8_der(&mismatched),
+        Err(encoding::pkcs8::Pkcs8Error::InvalidPublicKeyMismatch)
+    ));
+}

@@ -15,6 +15,7 @@ use crypto::{
     ascon::{AsconAead128, AsconCxof128, AsconCxofError},
     blake2::{Blake2Error, Blake2b},
     chacha::{ChaCha, ChaCha20Poly1305},
+    curve448::{ed448, x448},
     encoding::{der, ecdsa, pem, pkcs8},
     pbkdf2::{self, Pbkdf2Error},
     rsa,
@@ -157,6 +158,11 @@ fn parsers_never_panic_on_random_input() {
             let _ = pkcs8::decode_mldsa_pkcs8_der(&input);
             let _ = pkcs8::is_rsa_pkcs8_der(&input);
             let _ = rsa::PublicKey::from_pkcs1_der(&input);
+
+            let _ = ed448::PublicKey::try_from(input.as_slice());
+            let _ = ed448::SecretKey::try_from(input.as_slice());
+            let _ = x448::PublicKey::try_from(input.as_slice());
+            let _ = x448::SecretKey::try_from(input.as_slice());
 
             for out_len in [0usize, 1, 2, 63, 64, 65, 96, 97] {
                 let mut raw = vec![0u8; out_len];

@@ -10,6 +10,14 @@
 //! coefficient, the generator, the digest, and the modular reduction
 //! strategy. Those are supplied by a [`Curve`] implementation.
 //!
+//! Scalar multiplication has three paths. Signing and key generation use a
+//! fixed-base comb over the generator, which is roughly four times cheaper than
+//! a per-bit ladder. ECDH uses a constant-time fixed window over the (public)
+//! peer point with a secret scalar. Verification uses a public-scalar wNAF
+//! ladder, where branching on the digit is safe because both scalars are
+//! derived from the signature. The generator comb table is public curve data;
+//! every per-scalar table lookup is constant time.
+//!
 //! Fixed-size byte buffers are associated *types* (`Curve::FieldBytes`, …)
 //! rather than array lengths derived from associated constants: the latter is
 //! a generic const expression and is not stable.
@@ -77,6 +85,14 @@ pub(crate) trait UintOps: Copy + PartialEq + Eq + core::fmt::Debug {
     fn ct_select(a: &Self, b: &Self, choice: bool) -> Self;
     /// Subtracts with borrow, returning the result and the borrow flag.
     fn sub_raw(&self, rhs: &Self) -> (Self, u64);
+    /// Adds with carry, returning the result and the carry flag.
+    fn add_raw(&self, rhs: &Self) -> (Self, u64);
+    /// Builds a value from a `u64`.
+    fn from_u64(value: u64) -> Self;
+    /// Returns the low `bits` bits (`bits <= 64`) as a `u64`.
+    fn low_u64(&self, bits: usize) -> u64;
+    /// Shifts the value right by one bit.
+    fn shr1(&mut self);
     /// Addition modulo `modulus`.
     fn add_mod(&self, rhs: &Self, modulus: &Self) -> Self;
     /// Subtraction modulo `modulus`.
@@ -149,6 +165,38 @@ impl<const BITS: usize, const LIMBS: usize> UintOps for big_number::Uint<BITS, L
     }
 
     #[inline]
+    fn add_raw(&self, rhs: &Self) -> (Self, u64) {
+        big_number::Uint::add_raw(self, rhs)
+    }
+
+    #[inline]
+    fn from_u64(value: u64) -> Self {
+        big_number::Uint::from_u64(value)
+    }
+
+    #[inline]
+    fn low_u64(&self, bits: usize) -> u64 {
+        debug_assert!(bits <= 64);
+        if bits == 64 {
+            self.limbs[0]
+        } else {
+            self.limbs[0] & ((1u64 << bits) - 1)
+        }
+    }
+
+    #[inline]
+    fn shr1(&mut self) {
+        let mut carry = 0u64;
+        let mut i = LIMBS;
+        while i > 0 {
+            i -= 1;
+            let next = self.limbs[i] & 1;
+            self.limbs[i] = (self.limbs[i] >> 1) | (carry << 63);
+            carry = next;
+        }
+    }
+
+    #[inline]
     fn add_mod(&self, rhs: &Self, modulus: &Self) -> Self {
         big_number::Uint::add_mod(self, rhs, modulus)
     }
@@ -194,11 +242,11 @@ pub(crate) trait Curve: Copy + Clone + core::fmt::Debug + PartialEq + Eq {
     /// A signature buffer (`SIGNATURE_BYTES`).
     type SignatureBytes: Bytes;
 
-    /// Size of the field modulus in bits (224/256/384).
+    /// Size of the field modulus in bits (224/256/384/521).
     const FIELD_BITS: usize;
     /// Size of a field element, scalar, coordinate and secret key in bytes.
     const FIELD_BYTES: usize;
-    /// Output size of the curve's digest in bytes (32 or 48).
+    /// Output size of the curve's digest in bytes (32, 48 or 64).
     const DIGEST_BYTES: usize;
     /// Size of a compressed SEC1 public key in bytes.
     const COMPRESSED_BYTES: usize;
@@ -222,8 +270,24 @@ pub(crate) trait Curve: Copy + Clone + core::fmt::Debug + PartialEq + Eq {
     /// The generator's affine `y` coordinate.
     const GENERATOR_Y: Self::U;
 
+    /// Affine coordinates of `2^(i * d) * G` for `i = 1, 2, 3`, where
+    /// `d = ceil(FIELD_BITS / 4)`, laid out as `[x1, y1, x2, y2, x3, y3]`.
+    ///
+    /// These are the row bases of the fixed-base comb used by
+    /// [`scalar_mul_generator`]. They are public curve constants (derived from
+    /// the generator), not secrets.
+    fn comb_base() -> [Self::U; 6];
+
     /// Multiplies two field elements modulo `p`.
     fn field_mul(a: &Self::U, b: &Self::U) -> Self::U;
+    /// Squares a field element modulo `p`.
+    ///
+    /// The default forwards to [`Self::field_mul`]; curves with a cheaper
+    /// dedicated squaring routine override it.
+    #[inline]
+    fn field_square(a: &Self::U) -> Self::U {
+        Self::field_mul(a, a)
+    }
     /// Multiplies two scalars modulo `n`.
     fn scalar_mul(a: &Self::U, b: &Self::U) -> Self::U;
     /// Returns a square root of `a` modulo `p`, or `None` if `a` is a
@@ -295,21 +359,52 @@ pub(crate) trait Curve: Copy + Clone + core::fmt::Debug + PartialEq + Eq {
     fn random_secret_key() -> Result<Self::FieldBytes, RandomError>;
 }
 
+/// Window width used by the public-exponent modular exponentiation.
+const POW_WINDOW: usize = 4;
+/// Number of entries in the exponentiation table (`2^POW_WINDOW`).
+const POW_TABLE_SIZE: usize = 1 << POW_WINDOW;
+
+/// Extracts the `POW_WINDOW`-bit window of `exponent` at `window`.
+#[inline]
+fn pow_window(exponent: &impl UintOps, window: usize) -> usize {
+    let mut digit = 0usize;
+    let mut j = 0;
+    while j < POW_WINDOW {
+        if exponent.bit(window * POW_WINDOW + j) {
+            digit |= 1 << j;
+        }
+        j += 1;
+    }
+    digit
+}
+
 /// Raises a field element to `exponent` using the curve's modular
 /// multiplication.
 ///
 /// The exponent is assumed to be **public** (callers pass curve constants such
-/// as `p - 2`), so the per-bit multiply is branched on rather than selected:
-/// this halves the number of multiplications versus a constant-time ladder.
+/// as `p - 2`). The 4-bit fixed window reduces the number of multiplications
+/// by roughly a third versus a per-bit square-and-multiply; the table index
+/// depends only on the public exponent, so no secret base value is leaked.
 pub(crate) fn field_pow<C: Curve>(base: C::U, exponent: &C::U) -> C::U {
+    let mut table = [C::U::ONE; POW_TABLE_SIZE];
+    table[1] = base;
+    let mut i = 2;
+    while i < POW_TABLE_SIZE {
+        table[i] = C::field_mul(&table[i - 1], &base);
+        i += 1;
+    }
+
+    let windows = C::FIELD_BITS.div_ceil(POW_WINDOW);
     let mut result = C::U::ONE;
-    let mut i = C::FIELD_BITS;
-    while i > 0 {
-        i -= 1;
-        result = C::field_mul(&result, &result);
-        if exponent.bit(i) {
-            result = C::field_mul(&result, &base);
+    let mut window = windows;
+    while window > 0 {
+        window -= 1;
+        let mut s = 0;
+        while s < POW_WINDOW {
+            result = C::field_square(&result);
+            s += 1;
         }
+        result = C::field_mul(&result, &table[pow_window(exponent, window)]);
     }
     result
 }
@@ -405,7 +500,7 @@ impl<C: Curve> FieldElement<C> {
 
     #[inline]
     pub(crate) fn square(self) -> Self {
-        self.mul(self)
+        Self(C::field_square(&self.0))
     }
 
     #[inline]
@@ -429,9 +524,16 @@ impl<C: Curve> FieldElement<C> {
         Self(field_pow::<C>(self.0, exponent))
     }
 
+    /// Returns the multiplicative inverse, or `None` for zero.
+    ///
+    /// Zero has no inverse; because the exponentiation maps zero to zero, the
+    /// zero check is explicit. Callers that only ever pass non-zero values
+    /// (such as a projective `z` known not to be the identity, or a validated
+    /// nonce) can still use `?`/`ok_or`.
     #[inline]
     pub(crate) fn invert(self) -> Option<Self> {
-        Some(self.pow(&C::P_MINUS_TWO))
+        let inverse = self.pow(&C::P_MINUS_TWO);
+        if self.is_zero() { None } else { Some(inverse) }
     }
 
     #[inline]
@@ -545,23 +647,41 @@ impl<C: Curve> Scalar<C> {
         Self(C::scalar_mul(&self.0, &rhs.0))
     }
 
+    /// Returns the multiplicative inverse, or `None` for zero.
+    ///
+    /// Zero has no inverse; the exponentiation maps zero to zero, so the zero
+    /// check is explicit.
     #[inline]
     pub(crate) fn invert(self) -> Option<Self> {
-        Some(Self(self.scalar_pow(&C::N_MINUS_TWO)))
+        let inverse = self.scalar_pow(&C::N_MINUS_TWO);
+        if self.is_zero() { None } else { Some(Self(inverse)) }
     }
 
     /// Raises a scalar to `exponent`. The exponent must be public (only curve
-    /// constants such as `n - 2` are used); the per-bit multiply is branched.
+    /// constants such as `n - 2` are used); the window index depends only on
+    /// the public exponent, so the secret base is not leaked through the table
+    /// access pattern.
     #[inline]
     pub(crate) fn scalar_pow(self, exponent: &C::U) -> C::U {
+        let mut table = [C::U::ONE; POW_TABLE_SIZE];
+        table[1] = self.0;
+        let mut i = 2;
+        while i < POW_TABLE_SIZE {
+            table[i] = C::scalar_mul(&table[i - 1], &self.0);
+            i += 1;
+        }
+
+        let windows = C::FIELD_BITS.div_ceil(POW_WINDOW);
         let mut result = C::U::ONE;
-        let mut i = C::FIELD_BITS;
-        while i > 0 {
-            i -= 1;
-            result = C::scalar_mul(&result, &result);
-            if exponent.bit(i) {
-                result = C::scalar_mul(&result, &self.0);
+        let mut window = windows;
+        while window > 0 {
+            window -= 1;
+            let mut s = 0;
+            while s < POW_WINDOW {
+                result = C::scalar_mul(&result, &result);
+                s += 1;
             }
+            result = C::scalar_mul(&result, &table[pow_window(exponent, window)]);
         }
         result
     }
@@ -689,7 +809,6 @@ impl<C: Curve> ProjectivePoint<C> {
         z: FieldElement::ZERO,
     };
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn from_affine(point: &AffinePoint<C>) -> Self {
         if point.infinity {
@@ -706,6 +825,16 @@ impl<C: Curve> ProjectivePoint<C> {
     #[inline]
     pub(crate) fn is_identity(&self) -> bool {
         self.z.is_zero()
+    }
+
+    /// Returns `-self` in projective coordinates.
+    #[inline]
+    pub(crate) fn negate(&self) -> Self {
+        Self {
+            x: self.x,
+            y: self.y.negate(),
+            z: self.z,
+        }
     }
 
     #[inline]
@@ -728,9 +857,9 @@ impl<C: Curve> ProjectivePoint<C> {
 
     /// Complete projective addition.
     ///
-    /// Currently exercised by tests and the point-consistency helpers;
-    /// verification uses the faster [`mul_double`] interleaved ladder.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Complete in the sense that it also handles the identity and doubling
+    /// cases; the windowed scalar multiplication uses it for the selected
+    /// table entries.
     pub(crate) fn add(&self, rhs: &Self) -> Self {
         let xx = self.x.mul(rhs.x);
         let yy = self.y.mul(rhs.y);
@@ -816,28 +945,189 @@ impl<C: Curve> ProjectivePoint<C> {
     }
 }
 
-pub(crate) fn scalar_mul_generator<C: Curve>(scalar: &Scalar<C>) -> ProjectivePoint<C> {
-    scalar_mul_affine(&AffinePoint::<C>::GENERATOR, scalar)
+/// Window width used by the constant-time scalar multiplication.
+const SCALAR_WINDOW: usize = 4;
+/// Number of entries in the window table (`2^SCALAR_WINDOW`).
+const SCALAR_WINDOW_SIZE: usize = 1 << SCALAR_WINDOW;
+
+/// Returns `table[index]` without branching on `index`.
+///
+/// Every entry is read and combined with [`ProjectivePoint::select`], so the
+/// memory-access pattern and the number of operations do not depend on the
+/// secret digit.
+#[inline]
+fn ct_select_point<C: Curve>(table: &[ProjectivePoint<C>; SCALAR_WINDOW_SIZE], index: usize) -> ProjectivePoint<C> {
+    let mut out = ProjectivePoint::<C>::IDENTITY;
+    let mut i = 0;
+    while i < SCALAR_WINDOW_SIZE {
+        // `diff == 0` only for the selected entry; the shift turns that into a
+        // 0/1 mask without a branch.
+        let diff = (i ^ index) as u16;
+        let eq = ((diff.wrapping_sub(1) >> 15) & 1) != 0;
+        out = ProjectivePoint::select(&table[i], &out, eq);
+        i += 1;
+    }
+    out
 }
 
-pub(crate) fn scalar_mul_affine<C: Curve>(base: &AffinePoint<C>, scalar: &Scalar<C>) -> ProjectivePoint<C> {
+/// Width of the fixed-base comb used for generator multiplication.
+const COMB_WINDOW: usize = 4;
+/// Number of entries in a comb table (`2^COMB_WINDOW`).
+const COMB_TABLE_SIZE: usize = 1 << COMB_WINDOW;
+
+/// Multiplies the fixed generator by `scalar` using a fixed-base comb.
+///
+/// The comb consumes four bit-columns per doubling, so it needs
+/// `ceil(FIELD_BITS / 4)` doublings and the same number of additions instead of
+/// `FIELD_BITS` of each. The generator-dependent table is public; the lookup is
+/// constant time in the scalar digit, so this remains safe for secret scalars
+/// (signing and key generation).
+pub(crate) fn scalar_mul_generator<C: Curve>(scalar: &Scalar<C>) -> ProjectivePoint<C> {
+    let base = C::comb_base();
+    let rows = [
+        AffinePoint::<C>::GENERATOR,
+        AffinePoint {
+            x: FieldElement(base[0]),
+            y: FieldElement(base[1]),
+            infinity: false,
+        },
+        AffinePoint {
+            x: FieldElement(base[2]),
+            y: FieldElement(base[3]),
+            infinity: false,
+        },
+        AffinePoint {
+            x: FieldElement(base[4]),
+            y: FieldElement(base[5]),
+            infinity: false,
+        },
+    ];
+
+    // `table[c] = sum_i c_i * rows[i]`; entries 1, 2, 4, 8 are the row bases.
+    let mut table = [ProjectivePoint::<C>::IDENTITY; COMB_TABLE_SIZE];
+    let mut i = 0;
+    while i < COMB_WINDOW {
+        table[1 << i] = ProjectivePoint::from_affine(&rows[i]);
+        i += 1;
+    }
+    let mut c = 3;
+    while c < COMB_TABLE_SIZE {
+        if c & (c - 1) != 0 {
+            let low = c.isolate_lowest_one();
+            table[c] = table[c ^ low].add(&table[low]);
+        }
+        c += 1;
+    }
+
+    let d = C::FIELD_BITS.div_ceil(COMB_WINDOW);
     let mut acc = ProjectivePoint::<C>::IDENTITY;
-    let mut bit = C::FIELD_BITS;
-    while bit > 0 {
-        bit -= 1;
+    let mut j = d;
+    while j > 0 {
+        j -= 1;
         acc = acc.double();
-        let candidate = acc.add_mixed(base);
-        acc = ProjectivePoint::select(&candidate, &acc, scalar.bit(bit));
+        let mut digit = 0usize;
+        let mut i = 0;
+        while i < COMB_WINDOW {
+            let bit = j + i * d;
+            if bit < C::FIELD_BITS {
+                digit |= (scalar.bit(bit) as usize) << i;
+            }
+            i += 1;
+        }
+        acc = acc.add(&ct_select_point(&table, digit));
     }
     acc
 }
 
-/// Computes `u1 * g + u2 * q` with a single interleaved (Shamir) ladder.
+/// Multiplies an arbitrary affine point by `scalar` in constant time.
+///
+/// Uses a fixed 4-bit window with a constant-time table lookup. The scalar may
+/// be secret (signing and ECDH), so neither the number of operations nor the
+/// memory-access pattern depends on it.
+pub(crate) fn scalar_mul_affine<C: Curve>(base: &AffinePoint<C>, scalar: &Scalar<C>) -> ProjectivePoint<C> {
+    // Fixed-window comb over the scalar. The table holds `0 * base` through
+    // `(2^SCALAR_WINDOW - 1) * base` in projective coordinates, so no field
+    // inversion is needed to build it. Both the loop count and the table
+    // lookup are independent of the scalar, which keeps this constant time for
+    // secret scalars (signing and ECDH).
+    let mut table = [ProjectivePoint::<C>::IDENTITY; SCALAR_WINDOW_SIZE];
+    table[1] = ProjectivePoint::from_affine(base);
+    let mut i = 2;
+    while i < SCALAR_WINDOW_SIZE {
+        table[i] = table[i - 1].add_mixed(base);
+        i += 1;
+    }
+
+    let windows = C::FIELD_BITS.div_ceil(SCALAR_WINDOW);
+    let mut acc = ProjectivePoint::<C>::IDENTITY;
+    let mut window = windows;
+    while window > 0 {
+        window -= 1;
+        let mut j = 0;
+        while j < SCALAR_WINDOW {
+            acc = acc.double();
+            j += 1;
+        }
+        let mut digit = 0usize;
+        let mut j = 0;
+        while j < SCALAR_WINDOW {
+            let bit = window * SCALAR_WINDOW + j;
+            if bit < C::FIELD_BITS {
+                digit |= (scalar.bit(bit) as usize) << j;
+            }
+            j += 1;
+        }
+        acc = acc.add(&ct_select_point(&table, digit));
+    }
+    acc
+}
+
+/// Window width of the width-`w` non-adjacent form used for verification.
+const WNAF_WINDOW: usize = 5;
+/// Number of odd multiples stored per precomputed table (`1, 3, ..., 15`).
+const WNAF_ODD_MULTIPLES: usize = 1 << (WNAF_WINDOW - 2);
+/// Upper bound on the number of wNAF digits (`MAX_FIELD_BYTES * 8 + 1`).
+const WNAF_MAX_DIGITS: usize = MAX_FIELD_BYTES * 8 + 1;
+
+/// Returns the width-`w` non-adjacent form of `scalar` and its digit count.
+///
+/// Digits are odd in `[-2^(w-1)+1, 2^(w-1)-1]`, separated by at least `w-1`
+/// zeros. This representation halves the number of additions in a
+/// double-and-add ladder. It must only be used with public scalars: the
+/// branching on digit values leaks the scalar.
+fn wnaf_digits<C: Curve>(scalar: &Scalar<C>) -> ([i8; WNAF_MAX_DIGITS], usize) {
+    let mut digits = [0i8; WNAF_MAX_DIGITS];
+    let mut k = scalar.0;
+    let mut i = 0;
+    while !k.is_zero() && i < digits.len() {
+        let digit = if k.is_odd() {
+            let mut d = k.low_u64(WNAF_WINDOW) as i64;
+            if d >= (1 << (WNAF_WINDOW - 1)) {
+                d -= 1 << WNAF_WINDOW;
+            }
+            if d > 0 {
+                let (next, _) = k.sub_raw(&C::U::from_u64(d as u64));
+                k = next;
+            } else {
+                let (next, _) = k.add_raw(&C::U::from_u64((-d) as u64));
+                k = next;
+            }
+            d as i8
+        } else {
+            0
+        };
+        digits[i] = digit;
+        k.shr1();
+        i += 1;
+    }
+    (digits, i)
+}
+
+/// Computes `u1 * g + u2 * q` with an interleaved wNAF ladder.
 ///
 /// Intended for signature **verification**, where `u1`, `u2`, `g` and `q` are
-/// all public: the ladder branches on the scalar bits instead of computing both
-/// candidate additions every iteration, roughly halving the work compared with
-/// two independent constant-time scalar multiplications. Because every input is
+/// all public: the ladder branches on the (public) digits and skips the zero
+/// runs that a plain double-and-add would still add. Because every input is
 /// public this reveals nothing; the constant-time [`scalar_mul_affine`] must
 /// still be used when the scalar is secret (for example signing).
 pub(crate) fn mul_double<C: Curve>(
@@ -846,16 +1136,41 @@ pub(crate) fn mul_double<C: Curve>(
     u2: &Scalar<C>,
     q: &AffinePoint<C>,
 ) -> ProjectivePoint<C> {
+    let (d1, l1) = wnaf_digits(u1);
+    let (d2, l2) = wnaf_digits(u2);
+
+    // Odd multiples 1g, 3g, ..., 15g and 1q, 3q, ..., 15q.
+    let mut tg = [ProjectivePoint::<C>::IDENTITY; WNAF_ODD_MULTIPLES];
+    let mut tq = [ProjectivePoint::<C>::IDENTITY; WNAF_ODD_MULTIPLES];
+    tg[0] = ProjectivePoint::from_affine(g);
+    tq[0] = ProjectivePoint::from_affine(q);
+    let g2 = tg[0].double();
+    let q2 = tq[0].double();
+    let mut i = 1;
+    while i < WNAF_ODD_MULTIPLES {
+        tg[i] = tg[i - 1].add(&g2);
+        tq[i] = tq[i - 1].add(&q2);
+        i += 1;
+    }
+
     let mut acc = ProjectivePoint::<C>::IDENTITY;
-    let mut bit = C::FIELD_BITS;
-    while bit > 0 {
-        bit -= 1;
+    let mut i = if l1 > l2 { l1 } else { l2 };
+    while i > 0 {
+        i -= 1;
         acc = acc.double();
-        if u1.bit(bit) {
-            acc = acc.add_mixed(g);
+
+        let a = d1[i];
+        if a > 0 {
+            acc = acc.add(&tg[(a as usize - 1) / 2]);
+        } else if a < 0 {
+            acc = acc.add(&tg[(-(a as isize) as usize - 1) / 2].negate());
         }
-        if u2.bit(bit) {
-            acc = acc.add_mixed(q);
+
+        let b = d2[i];
+        if b > 0 {
+            acc = acc.add(&tq[(b as usize - 1) / 2]);
+        } else if b < 0 {
+            acc = acc.add(&tq[(-(b as isize) as usize - 1) / 2].negate());
         }
     }
     acc
@@ -1240,6 +1555,13 @@ impl<C: Curve> SecretKey<C> {
         Self::from_bytes(&key)
     }
 
+    /// Builds a key from its big-endian scalar.
+    ///
+    /// The public key is derived and cached eagerly with one fixed-base scalar
+    /// multiplication, so importing a key costs roughly as much as signing.
+    ///
+    /// Returns [`EllipticCurveError::InvalidKey`] when the scalar is zero or
+    /// greater than or equal to the group order.
     pub fn from_bytes(key: &C::FieldBytes) -> Result<SecretKey<C>, EllipticCurveError> {
         let scalar = Scalar::from_bytes(key).ok_or(EllipticCurveError::InvalidKey)?;
         let public_point = scalar_mul_generator(&scalar)
@@ -1378,6 +1700,38 @@ pub(crate) mod test_support {
 
     pub(crate) fn generator_point_is_on_curve<C: Curve>() {
         assert!(AffinePoint::<C>::GENERATOR.is_on_curve());
+    }
+
+    /// The complete projective addition must treat the identity as neutral; the
+    /// comb and windowed scalar multiplications rely on that.
+    pub(crate) fn identity_is_additive_neutral<C: Curve>() {
+        let g = ProjectivePoint::<C>::from_affine(&AffinePoint::<C>::GENERATOR);
+        let gm = g.to_affine().unwrap();
+        assert_eq!(ProjectivePoint::<C>::IDENTITY.add(&g).to_affine().unwrap(), gm);
+        assert_eq!(g.add(&ProjectivePoint::<C>::IDENTITY).to_affine().unwrap(), gm);
+    }
+
+    /// Zero has no multiplicative inverse; the `Option` contract must say so.
+    pub(crate) fn zero_has_no_inverse<C: Curve>() {
+        assert!(FieldElement::<C>::ZERO.invert().is_none());
+        assert!(Scalar::<C>::ZERO.invert().is_none());
+        assert!(FieldElement::<C>::ONE.invert().is_some());
+        assert!(Scalar::<C>::ONE.invert().is_some());
+    }
+
+    /// The fixed-base comb must agree with the generic windowed ladder.
+    #[cfg(feature = "random")]
+    pub(crate) fn comb_matches_windowed<C: Curve>() {
+        for _ in 0..20 {
+            let bytes = C::random_secret_key().unwrap();
+            let scalar = Scalar::<C>::from_bytes(&bytes).unwrap();
+            assert_eq!(
+                scalar_mul_generator(&scalar).to_affine().unwrap(),
+                scalar_mul_affine(&AffinePoint::<C>::GENERATOR, &scalar)
+                    .to_affine()
+                    .unwrap(),
+            );
+        }
     }
 
     pub(crate) fn from_x_y_rejects_off_curve<C: Curve>() {

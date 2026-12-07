@@ -644,6 +644,8 @@ fn ed25519_verify(
 
 #[cfg(test)]
 mod tests {
+    use random::RngExt;
+
     use super::*;
     use crate::curve25519::x25519;
 
@@ -1151,12 +1153,13 @@ mod tests {
 
     #[test]
     fn fixed_window_matches_scalar_mul() {
+        let mut rng = random::thread_rng();
         for _ in 0..100 {
             let s = Scalar(U256::from_limbs([
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
             ]));
             let s = Scalar(s.0.add_mod(&U256::ZERO, &MODULUS_L));
             let old_result = scalar_mul(&BASEPOINT, &s);
@@ -1167,18 +1170,19 @@ mod tests {
 
     #[test]
     fn mul_mod_barrett_agrees_with_mul_mod() {
+        let mut rng = random::thread_rng();
         for _ in 0..100 {
             let a = U256::from_limbs([
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
             ]);
             let b = U256::from_limbs([
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
-                random::random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
+                rng.random::<u64>(),
             ]);
             let slow = a.mul_mod(&b, &MODULUS_L);
             let fast = a.mul_mod_barrett(&b, &MODULUS_L, &BAR_MU);

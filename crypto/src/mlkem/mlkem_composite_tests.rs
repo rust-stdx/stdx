@@ -1,40 +1,21 @@
-//! Known-answer and behavioral tests for `MLKEM1024-X25519`.
+//! Known-answer and behavioral tests for `MLKEM1024-P384` and `MLKEM1024-X448`.
 //!
-//! The vectors in `testdata/mlkem/mlkem1024_x25519_vectors.json` use the
-//! ML-KEM-1024 component values from the first three vectors of Appendix B.3
-//! of draft-irtf-cfrg-concrete-hybrid-kems-04. The X25519 outputs and the
-//! universal-combiner digest were computed independently from that draft and
-//! from Python's SHAKE256/SHA3-256 implementations.
+//! The P-384 vectors in `testdata/mlkem/composite_mlkem1024_p384.json` are the
+//! ten vectors from Appendix B.3 of draft-irtf-cfrg-concrete-hybrid-kems-04.
+//!
+//! `MLKEM1024-X448` is an stdx extension and has no external vectors. Its
+//! tests recompute every component and the CG combiner from the ML-KEM-1024
+//! and X448 primitives, and check the deterministic round trip.
 
 use json::Decode;
 
 use super::*;
-
-const LOW_ORDER_POINTS: [[u8; x25519::KEY_SIZE]; 5] = [
-    // u = 0
-    [0u8; 32],
-    // u = 1
-    {
-        let mut u = [0u8; 32];
-        u[0] = 1;
-        u
-    },
-    // u = p - 1
-    [
-        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-    ],
-    // order-8 point
-    [
-        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09,
-        0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
-    ],
-    // order-8 point
-    [
-        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44,
-        0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57,
-    ],
-];
+use crate::{
+    Hasher,
+    curve448::x448,
+    p384,
+    sha3::{Sha3_256, Shake256},
+};
 
 fn hex_array<const N: usize>(value: &str) -> [u8; N] {
     hex::decode(value)
@@ -45,20 +26,28 @@ fn hex_array<const N: usize>(value: &str) -> [u8; N] {
 
 #[test]
 fn constants_match_the_specification() {
-    assert_eq!(MLKEM_1024_X25519_SEED_SIZE, 32);
-    assert_eq!(MLKEM_1024_X25519_SECRET_KEY_SIZE, 32);
-    assert_eq!(MLKEM_1024_X25519_PUBLIC_KEY_SIZE, 1600);
-    assert_eq!(MLKEM_1024_X25519_CIPHERTEXT_SIZE, 1600);
-    assert_eq!(MLKEM_1024_X25519_SHARED_SECRET_SIZE, 32);
-    assert_eq!(MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE, 64);
-    assert_eq!(MLKEM_1024_X25519_LABEL, b"MLKEM1024-X25519");
-    assert_eq!(MLKEM_1024_X25519_LABEL.len(), 16);
+    assert_eq!(MLKEM_1024_P384_SEED_SIZE, 32);
+    assert_eq!(MLKEM_1024_P384_SECRET_KEY_SIZE, 32);
+    assert_eq!(MLKEM_1024_P384_PUBLIC_KEY_SIZE, 1665);
+    assert_eq!(MLKEM_1024_P384_CIPHERTEXT_SIZE, 1665);
+    assert_eq!(MLKEM_1024_P384_SHARED_SECRET_SIZE, 32);
+    assert_eq!(MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE, 80);
+    assert_eq!(MLKEM_1024_P384_LABEL, b"MLKEM1024-P384");
+
+    assert_eq!(MLKEM_1024_X448_SEED_SIZE, 32);
+    assert_eq!(MLKEM_1024_X448_SECRET_KEY_SIZE, 32);
+    assert_eq!(MLKEM_1024_X448_PUBLIC_KEY_SIZE, 1624);
+    assert_eq!(MLKEM_1024_X448_CIPHERTEXT_SIZE, 1624);
+    assert_eq!(MLKEM_1024_X448_SHARED_SECRET_SIZE, 32);
+    assert_eq!(MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE, 88);
+    assert_eq!(MLKEM_1024_X448_LABEL, b"MLKEM1024-X448");
 }
 
 #[derive(Decode)]
-struct Vector {
+struct P384Vector {
     seed: String,
     randomness: String,
+    decapsulation_key: String,
     decapsulation_key_pq: String,
     decapsulation_key_t: String,
     encapsulation_key: String,
@@ -67,44 +56,48 @@ struct Vector {
 }
 
 #[test]
-fn draft_derived_known_answer_vectors() {
-    let vectors: Vec<Vector> = json::from_str(include_str!("../../testdata/mlkem/mlkem1024_x25519_vectors.json"))
+fn draft_b3_known_answer_vectors() {
+    let vectors: Vec<P384Vector> = json::from_str(include_str!("../../testdata/mlkem/composite_mlkem1024_p384.json"))
         .expect("test vectors are valid JSON");
-    assert_eq!(vectors.len(), 3, "the vector file must contain three vectors");
+    assert_eq!(vectors.len(), 10, "Appendix B.3 must contain ten vectors");
 
     for (index, vector) in vectors.iter().enumerate() {
-        let seed: [u8; MLKEM_1024_X25519_SEED_SIZE] = hex_array(&vector.seed);
-        let randomness: [u8; MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE] = hex_array(&vector.randomness);
+        let seed: [u8; MLKEM_1024_P384_SEED_SIZE] = hex_array(&vector.seed);
+        let randomness: [u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE] = hex_array(&vector.randomness);
+        let expected_dk: [u8; MLKEM_1024_P384_SECRET_KEY_SIZE] = hex_array(&vector.decapsulation_key);
         let expected_dk_pq: [u8; 64] = hex_array(&vector.decapsulation_key_pq);
-        let expected_dk_t: [u8; x25519::KEY_SIZE] = hex_array(&vector.decapsulation_key_t);
-        let expected_ek: [u8; MLKEM_1024_X25519_PUBLIC_KEY_SIZE] = hex_array(&vector.encapsulation_key);
-        let expected_ct: [u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE] = hex_array(&vector.ciphertext);
-        let expected_ss: [u8; MLKEM_1024_X25519_SHARED_SECRET_SIZE] = hex_array(&vector.shared_secret);
+        let expected_dk_t: [u8; p384::SECRET_KEY_SIZE] = hex_array(&vector.decapsulation_key_t);
+        let expected_ek: [u8; MLKEM_1024_P384_PUBLIC_KEY_SIZE] = hex_array(&vector.encapsulation_key);
+        let expected_ct: [u8; MLKEM_1024_P384_CIPHERTEXT_SIZE] = hex_array(&vector.ciphertext);
+        let expected_ss: [u8; MLKEM_1024_P384_SHARED_SECRET_SIZE] = hex_array(&vector.shared_secret);
+
+        assert_eq!(expected_dk, seed, "vector {index}: decapsulation key must equal the seed");
 
         // The PRG splits SHAKE256(seed) into the ML-KEM-1024 seed and the
-        // X25519 scalar seed, PQ first.
-        let mut expanded = [0u8; EXPANDED_SEED_SIZE_FOR_TESTS];
+        // P-384 scalar seed, PQ first.
+        let mut expanded = [0u8; 64 + p384::SECRET_KEY_SIZE];
         Shake256::hash(&seed, &mut expanded);
         assert_eq!(&expanded[..64], &expected_dk_pq, "vector {index}: PQ seed mismatch");
         assert_eq!(&expanded[64..], &expected_dk_t, "vector {index}: T seed mismatch");
 
-        let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&seed);
+        let (secret_key, public_key) = MlKem1024P384SecretKey::generate_derand(&seed)
+            .unwrap_or_else(|err| panic!("vector {index}: key generation failed: {err}"));
         assert_eq!(secret_key.to_bytes(), seed, "vector {index}: seed mismatch");
-        assert_eq!(
-            secret_key.x25519_secret_key.to_bytes(),
-            expected_dk_t,
-            "vector {index}: X25519 secret key mismatch"
-        );
+        assert_eq!(public_key.to_bytes(), expected_ek, "vector {index}: ek mismatch");
 
-        // The ML-KEM-1024 half must expand from the same seed.
-        let (_, pq_public_key) = SecretKey1024::generate_derand(&expected_dk_pq);
+        // Check each component independently.
+        let (_, mlkem_public_key) = SecretKey1024::generate_derand(&expected_dk_pq);
         assert_eq!(
-            &pq_public_key.to_bytes()[..],
+            &mlkem_public_key.to_bytes()[..],
             &expected_ek[..PUBLIC_KEY_SIZE_1024],
             "vector {index}: ML-KEM-1024 public key mismatch"
         );
-
-        assert_eq!(public_key.to_bytes(), expected_ek, "vector {index}: ek mismatch");
+        let p384_secret_key = p384::SecretKey::from_bytes(&expected_dk_t).unwrap();
+        assert_eq!(
+            &p384_secret_key.public_key().to_bytes()[..],
+            &expected_ek[PUBLIC_KEY_SIZE_1024..],
+            "vector {index}: P-384 public key mismatch"
+        );
 
         let (ss, ct) = public_key
             .encapsulate_derand(&randomness)
@@ -119,239 +112,185 @@ fn draft_derived_known_answer_vectors() {
     }
 }
 
-/// Size of the SHAKE256 PRG output; kept local to make the test independent of
-/// the private production constant.
-const EXPANDED_SEED_SIZE_FOR_TESTS: usize = 96;
+#[test]
+fn x448_construction_matches_components() {
+    let seed = [0x42u8; MLKEM_1024_X448_SEED_SIZE];
+    let randomness = [0x99u8; MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE];
+
+    let (secret_key, public_key) = MlKem1024X448SecretKey::generate_derand(&seed);
+    assert_eq!(secret_key.to_bytes(), seed);
+
+    let mut expanded = [0u8; 64 + x448::KEY_SIZE];
+    Shake256::hash(&seed, &mut expanded);
+    let seed_pq: &[u8; 64] = expanded[..64].try_into().unwrap();
+    let seed_t: &[u8; x448::KEY_SIZE] = expanded[64..].try_into().unwrap();
+
+    let (_, expected_mlkem_public_key) = SecretKey1024::generate_derand(seed_pq);
+    let expected_x448_public_key = x448::SecretKey::from_bytes(seed_t).public_key().to_bytes();
+
+    let encoded_public_key = public_key.to_bytes();
+    assert_eq!(
+        &encoded_public_key[..PUBLIC_KEY_SIZE_1024],
+        &expected_mlkem_public_key.to_bytes()[..]
+    );
+    assert_eq!(&encoded_public_key[PUBLIC_KEY_SIZE_1024..], &expected_x448_public_key[..]);
+
+    let (shared_secret, ciphertext) = public_key.encapsulate_derand(&randomness).unwrap();
+
+    let mlkem_public_key =
+        PublicKey1024::from_bytes(encoded_public_key[..PUBLIC_KEY_SIZE_1024].try_into().unwrap()).unwrap();
+    let (ss_pq, ct_pq) = mlkem_public_key.encapsulate_derand(randomness[..32].try_into().unwrap());
+    let ephemeral = x448::SecretKey::from_bytes(randomness[32..].try_into().unwrap());
+    let ct_t = ephemeral.public_key().to_bytes();
+    let ss_t = ephemeral
+        .ecdh(&x448::PublicKey::from_bytes(expected_x448_public_key[..].try_into().unwrap()))
+        .unwrap();
+
+    let mut hasher = Sha3_256::new();
+    hasher.update(&ss_pq);
+    hasher.update(&ss_t);
+    hasher.update(&ct_t);
+    hasher.update(&expected_x448_public_key);
+    hasher.update(MLKEM_1024_X448_LABEL);
+    let expected_shared_secret: [u8; 32] = hasher.sum().as_ref().try_into().unwrap();
+
+    assert_eq!(&ciphertext[..CIPHERTEXT_SIZE_1024], &ct_pq[..]);
+    assert_eq!(&ciphertext[CIPHERTEXT_SIZE_1024..], &ct_t[..]);
+    assert_eq!(shared_secret, expected_shared_secret);
+    assert_eq!(secret_key.decapsulate(&ciphertext).unwrap(), shared_secret);
+}
 
 #[test]
 fn round_trip() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate().unwrap();
+    let (secret_key, public_key) = MlKem1024P384SecretKey::generate().unwrap();
     let (shared_secret, ciphertext) = public_key.encapsulate().unwrap();
-    let decapsulated = secret_key.decapsulate(&ciphertext).unwrap();
-    assert_eq!(shared_secret, decapsulated);
+    assert_eq!(secret_key.decapsulate(&ciphertext).unwrap(), shared_secret);
+
+    let (secret_key, public_key) = MlKem1024X448SecretKey::generate().unwrap();
+    let (shared_secret, ciphertext) = public_key.encapsulate().unwrap();
+    assert_eq!(secret_key.decapsulate(&ciphertext).unwrap(), shared_secret);
 }
 
 #[test]
-fn round_trip_many() {
-    for _ in 0..20 {
-        let (secret_key, public_key) = MlKem1024X25519SecretKey::generate().unwrap();
-        let (shared_secret, ciphertext) = public_key.encapsulate().unwrap();
-        assert_eq!(secret_key.decapsulate(&ciphertext).unwrap(), shared_secret);
-    }
+fn deterministic_key_generation_and_encapsulation() {
+    let p384_seed = [7u8; MLKEM_1024_P384_SEED_SIZE];
+    let (p384_secret_1, p384_public_1) = MlKem1024P384SecretKey::generate_derand(&p384_seed).unwrap();
+    let (p384_secret_2, p384_public_2) = MlKem1024P384SecretKey::generate_derand(&p384_seed).unwrap();
+    assert!(p384_secret_1 == p384_secret_2);
+    assert_eq!(p384_public_1, p384_public_2);
+
+    let p384_randomness = [8u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE];
+    let (p384_ss_1, p384_ct_1) = p384_public_1.encapsulate_derand(&p384_randomness).unwrap();
+    let (p384_ss_2, p384_ct_2) = p384_public_1.encapsulate_derand(&p384_randomness).unwrap();
+    assert_eq!(p384_ss_1, p384_ss_2);
+    assert_eq!(p384_ct_1, p384_ct_2);
+
+    let x448_seed = [9u8; MLKEM_1024_X448_SEED_SIZE];
+    let (x448_secret_1, x448_public_1) = MlKem1024X448SecretKey::generate_derand(&x448_seed);
+    let (x448_secret_2, x448_public_2) = MlKem1024X448SecretKey::generate_derand(&x448_seed);
+    assert!(x448_secret_1 == x448_secret_2);
+    assert_eq!(x448_public_1, x448_public_2);
+
+    let x448_randomness = [10u8; MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE];
+    let (x448_ss_1, x448_ct_1) = x448_public_1.encapsulate_derand(&x448_randomness).unwrap();
+    let (x448_ss_2, x448_ct_2) = x448_public_1.encapsulate_derand(&x448_randomness).unwrap();
+    assert_eq!(x448_ss_1, x448_ss_2);
+    assert_eq!(x448_ct_1, x448_ct_2);
 }
 
 #[test]
-fn derandomized_keygen_is_deterministic() {
-    let seed = [7u8; MLKEM_1024_X25519_SEED_SIZE];
-    let (secret_key_1, public_key_1) = MlKem1024X25519SecretKey::generate_derand(&seed);
-    let (secret_key_2, public_key_2) = MlKem1024X25519SecretKey::generate_derand(&seed);
+fn p384_rejects_invalid_randomness_and_public_keys() {
+    let (_, public_key) = MlKem1024P384SecretKey::generate_derand(&[1u8; 32]).unwrap();
 
-    assert_eq!(secret_key_1.to_bytes(), seed);
-    assert!(secret_key_1 == secret_key_2);
-    assert_eq!(public_key_1, public_key_2);
-    assert_eq!(public_key_1.to_bytes(), public_key_2.to_bytes());
-}
-
-#[test]
-fn derandomized_encapsulation_is_deterministic() {
-    let (_, public_key) = MlKem1024X25519SecretKey::generate_derand(&[1u8; 32]);
-    let randomness = [2u8; MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE];
-
-    let first = public_key.encapsulate_derand(&randomness).unwrap();
-    let second = public_key.encapsulate_derand(&randomness).unwrap();
-    assert_eq!(first, second);
-}
-
-#[test]
-fn public_key_encoding_round_trips() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[3u8; 32]);
-    let encoded = public_key.to_bytes();
-
-    assert_eq!(MlKem1024X25519PublicKey::from_bytes(&encoded).unwrap(), public_key);
-    assert_eq!(secret_key.public_key(), public_key);
-}
-
-#[test]
-fn tampered_mlkem_ciphertext_changes_the_shared_secret() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[4u8; 32]);
-    let (shared_secret, mut ciphertext) = public_key.encapsulate_derand(&[5u8; 64]).unwrap();
-
-    ciphertext[0] ^= 0x80;
-    let tampered = secret_key.decapsulate(&ciphertext).unwrap();
-    assert_ne!(shared_secret, tampered);
-}
-
-#[test]
-fn tampered_x25519_ciphertext_changes_the_shared_secret() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[4u8; 32]);
-    let (shared_secret, mut ciphertext) = public_key.encapsulate_derand(&[5u8; 64]).unwrap();
-
-    // Replace ct_T with a different, non-low-order point.
-    let replacement = x25519::SecretKey::from_bytes(&[11u8; 32]).public_key().to_bytes();
-    ciphertext[CIPHERTEXT_SIZE_1024..].copy_from_slice(&replacement);
-
-    let tampered = secret_key.decapsulate(&ciphertext).unwrap();
-    assert_ne!(shared_secret, tampered);
-}
-
-#[test]
-fn a_different_secret_key_does_not_decapsulate_to_the_same_secret() {
-    let (alice_secret, alice_public) = MlKem1024X25519SecretKey::generate_derand(&[6u8; 32]);
-    let (bob_secret, _) = MlKem1024X25519SecretKey::generate_derand(&[7u8; 32]);
-    let (alice_shared, ciphertext) = alice_public.encapsulate_derand(&[8u8; 64]).unwrap();
-
-    assert_ne!(bob_secret.decapsulate(&ciphertext).unwrap(), alice_shared);
-    assert_eq!(alice_secret.decapsulate(&ciphertext).unwrap(), alice_shared);
-}
-
-#[test]
-fn low_order_x25519_ciphertext_is_rejected() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[9u8; 32]);
-    let (_, ciphertext) = public_key.encapsulate_derand(&[10u8; 64]).unwrap();
-
-    for point in LOW_ORDER_POINTS {
-        let mut tampered = ciphertext;
-        tampered[CIPHERTEXT_SIZE_1024..].copy_from_slice(&point);
-        assert_eq!(
-            secret_key.decapsulate(&tampered),
-            Err(MlKem1024X25519Error::InvalidCiphertext),
-            "low-order ct_T={} must be rejected",
-            hex::encode(point)
-        );
-    }
-}
-
-#[test]
-fn non_canonical_low_order_x25519_ciphertext_is_rejected() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[9u8; 32]);
-    let (_, ciphertext) = public_key.encapsulate_derand(&[10u8; 64]).unwrap();
-
-    // u = p and u = p + 1 reduce to the low-order points 0 and 1.
-    for point in [
-        hex_array::<32>("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-        hex_array::<32>("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-    ] {
-        let mut tampered = ciphertext;
-        tampered[CIPHERTEXT_SIZE_1024..].copy_from_slice(&point);
-        assert_eq!(secret_key.decapsulate(&tampered), Err(MlKem1024X25519Error::InvalidCiphertext));
-    }
-}
-
-#[test]
-fn non_canonical_x25519_ciphertext_encoding_is_bound_into_the_combiner() {
-    let (secret_key, public_key) = MlKem1024X25519SecretKey::generate_derand(&[17u8; 32]);
-    let (_, mut canonical_ct) = public_key.encapsulate_derand(&[18u8; 64]).unwrap();
-
-    // u = 2 and its non-canonical encoding u = p + 2 decode to the same
-    // point, so both decapsulate successfully. The combiner binds the exact
-    // ciphertext bytes, so the shared secrets must differ.
-    let mut reduced = [0u8; 32];
-    reduced[0] = 2;
-    canonical_ct[CIPHERTEXT_SIZE_1024..].copy_from_slice(&reduced);
-
-    let mut non_canonical_ct = canonical_ct;
-    non_canonical_ct[CIPHERTEXT_SIZE_1024..].copy_from_slice(&hex_array::<32>(
-        "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-    ));
-
-    let reduced_ss = secret_key.decapsulate(&canonical_ct).unwrap();
-    let non_canonical_ss = secret_key.decapsulate(&non_canonical_ct).unwrap();
-    assert_ne!(reduced_ss, non_canonical_ss);
-}
-
-#[test]
-fn low_order_x25519_public_key_is_rejected() {
-    let (_, public_key) = MlKem1024X25519SecretKey::generate_derand(&[12u8; 32]);
-    let valid = public_key.to_bytes();
-
-    for point in LOW_ORDER_POINTS {
-        let mut bytes = valid;
-        bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&point);
-        assert_eq!(
-            MlKem1024X25519PublicKey::from_bytes(&bytes),
-            Err(MlKem1024X25519Error::InvalidPublicKey),
-            "low-order ek_T={} must be rejected",
-            hex::encode(point)
-        );
-    }
-}
-
-#[test]
-fn non_canonical_low_order_x25519_public_key_is_rejected() {
-    let (_, public_key) = MlKem1024X25519SecretKey::generate_derand(&[12u8; 32]);
-    let valid = public_key.to_bytes();
-
-    for point in [
-        hex_array::<32>("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-        hex_array::<32>("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-    ] {
-        let mut bytes = valid;
-        bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&point);
-        assert_eq!(
-            MlKem1024X25519PublicKey::from_bytes(&bytes),
-            Err(MlKem1024X25519Error::InvalidPublicKey)
-        );
-    }
-}
-
-#[test]
-fn non_canonical_x25519_public_key_is_normalized() {
-    let (_, public_key) = MlKem1024X25519SecretKey::generate_derand(&[13u8; 32]);
-    let mut bytes = public_key.to_bytes();
-
-    // u = p + 2 reduces to u = 2.
-    bytes[PUBLIC_KEY_SIZE_1024..].copy_from_slice(&hex_array::<32>(
-        "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-    ));
-
-    let parsed = MlKem1024X25519PublicKey::from_bytes(&bytes).unwrap();
-    let normalized = parsed.to_bytes();
-    let mut expected = [0u8; 32];
-    expected[0] = 2;
-    assert_eq!(&normalized[PUBLIC_KEY_SIZE_1024..], &expected);
-}
-
-#[test]
-fn malformed_mlkem_public_key_is_rejected() {
-    let (_, public_key) = MlKem1024X25519SecretKey::generate_derand(&[14u8; 32]);
-    let mut bytes = public_key.to_bytes();
-
-    // The ML-KEM-1024 modulus is 3329; encode a non-canonical first
-    // coefficient (0x0fff).
-    bytes[0] = 0xff;
-    bytes[1] = (bytes[1] & 0xf0) | 0x0f;
+    // A zero P-384 scalar is invalid.
+    let mut randomness = [0u8; MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE];
+    randomness[32..].fill(0);
     assert_eq!(
-        MlKem1024X25519PublicKey::from_bytes(&bytes),
-        Err(MlKem1024X25519Error::InvalidPublicKey)
+        public_key.encapsulate_derand(&randomness).unwrap_err(),
+        MlKem1024P384Error::InvalidRandomness
+    );
+
+    // A compressed P-384 point is not the required uncompressed encoding.
+    let mut public_key_bytes = public_key.to_bytes();
+    public_key_bytes[PUBLIC_KEY_SIZE_1024] = 0x02;
+    assert_eq!(
+        MlKem1024P384PublicKey::from_bytes(&public_key_bytes).unwrap_err(),
+        MlKem1024P384Error::InvalidPublicKey
+    );
+
+    // Corrupt P-384 coordinates are rejected.
+    let mut public_key_bytes = public_key.to_bytes();
+    public_key_bytes[PUBLIC_KEY_SIZE_1024 + 1..].fill(0xff);
+    assert_eq!(
+        MlKem1024P384PublicKey::from_bytes(&public_key_bytes).unwrap_err(),
+        MlKem1024P384Error::InvalidPublicKey
     );
 }
 
 #[test]
-fn from_slices_checks_lengths() {
+fn x448_rejects_low_order_points() {
+    let (_, public_key) = MlKem1024X448SecretKey::generate_derand(&[2u8; 32]);
+
+    // The all-zero u-coordinate is a low-order point.
+    let mut public_key_bytes = public_key.to_bytes();
+    public_key_bytes[PUBLIC_KEY_SIZE_1024..].fill(0);
     assert_eq!(
-        MlKem1024X25519SecretKey::try_from([0u8; 31].as_slice()).err(),
-        Some(MlKem1024X25519Error::InvalidSecretKey)
+        MlKem1024X448PublicKey::from_bytes(&public_key_bytes).unwrap_err(),
+        MlKem1024X448Error::InvalidPublicKey
     );
+
+    // A low-order ciphertext component is rejected during decapsulation.
+    let seed = [3u8; MLKEM_1024_X448_SEED_SIZE];
+    let (secret_key, public_key) = MlKem1024X448SecretKey::generate_derand(&seed);
+    let (_, mut ciphertext) = public_key.encapsulate_derand(&[4u8; 88]).unwrap();
+    ciphertext[CIPHERTEXT_SIZE_1024..].fill(0);
     assert_eq!(
-        MlKem1024X25519PublicKey::try_from([0u8; 1599].as_slice()).err(),
-        Some(MlKem1024X25519Error::InvalidPublicKey)
+        secret_key.decapsulate(&ciphertext).unwrap_err(),
+        MlKem1024X448Error::InvalidCiphertext
     );
 }
 
 #[test]
-fn all_zero_and_all_ones_ciphertexts_do_not_panic() {
-    let (secret_key, _) = MlKem1024X25519SecretKey::generate_derand(&[15u8; 32]);
-    let _ = secret_key.decapsulate(&[0u8; MLKEM_1024_X25519_CIPHERTEXT_SIZE]);
-    let _ = secret_key.decapsulate(&[0xffu8; MLKEM_1024_X25519_CIPHERTEXT_SIZE]);
+fn wrong_lengths_are_rejected() {
+    assert_eq!(
+        MlKem1024P384SecretKey::try_from([0u8; 31].as_slice()).err(),
+        Some(MlKem1024P384Error::InvalidSecretKey)
+    );
+    assert_eq!(
+        MlKem1024P384PublicKey::try_from([0u8; 1664].as_slice()).err(),
+        Some(MlKem1024P384Error::InvalidPublicKey)
+    );
+    assert_eq!(
+        MlKem1024X448SecretKey::try_from([0u8; 31].as_slice()).err(),
+        Some(MlKem1024X448Error::InvalidSecretKey)
+    );
+    assert_eq!(
+        MlKem1024X448PublicKey::try_from([0u8; 1623].as_slice()).err(),
+        Some(MlKem1024X448Error::InvalidPublicKey)
+    );
 }
 
-#[cfg(feature = "zeroize")]
 #[test]
-fn secret_key_zeroize_clears_the_seed() {
-    use zeroize::Zeroize;
+fn tampered_ciphertexts_produce_different_secrets_or_errors() {
+    let (p384_secret_key, p384_public_key) = MlKem1024P384SecretKey::generate().unwrap();
+    let (p384_ss, p384_ct) = p384_public_key.encapsulate().unwrap();
+    for position in [0usize, 100, CIPHERTEXT_SIZE_1024, MLKEM_1024_P384_CIPHERTEXT_SIZE - 1] {
+        let mut tampered = p384_ct;
+        tampered[position] ^= 1;
+        match p384_secret_key.decapsulate(&tampered) {
+            Ok(ss) => assert_ne!(ss, p384_ss),
+            Err(err) => assert_eq!(err, MlKem1024P384Error::InvalidCiphertext),
+        }
+    }
 
-    let (mut secret_key, _) = MlKem1024X25519SecretKey::generate_derand(&[16u8; 32]);
-    assert_ne!(secret_key.to_bytes(), [0u8; 32]);
-    secret_key.zeroize();
-    assert_eq!(secret_key.to_bytes(), [0u8; 32]);
+    let (x448_secret_key, x448_public_key) = MlKem1024X448SecretKey::generate().unwrap();
+    let (x448_ss, x448_ct) = x448_public_key.encapsulate().unwrap();
+    for position in [0usize, 100, CIPHERTEXT_SIZE_1024, MLKEM_1024_X448_CIPHERTEXT_SIZE - 1] {
+        let mut tampered = x448_ct;
+        tampered[position] ^= 1;
+        match x448_secret_key.decapsulate(&tampered) {
+            Ok(ss) => assert_ne!(ss, x448_ss),
+            Err(err) => assert_eq!(err, MlKem1024X448Error::InvalidCiphertext),
+        }
+    }
 }
