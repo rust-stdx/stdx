@@ -9,16 +9,17 @@
 //!
 //! A ciphersuite is a triple `(KEM, KDF, AEAD)` selected at compile time via
 //! type parameters. The crate ships the registered algorithms, the
-//! MLKEM768-X25519 hybrid post-quantum KEM (KEM id `0x647a`) from
-//! `draft-ietf-hpke-pq-05`, the stdx-private MLKEM1024-X25519 hybrid KEM
-//! (KEM id `0xFF01`, see [`kem::MLKEM1024X25519`]), and the SHAKE256
+//! MLKEM768-X25519 hybrid post-quantum KEM (KEM id `0x647a`) and the
+//! MLKEM1024-P384 hybrid KEM (KEM id `0x0051`) from
+//! `draft-ietf-hpke-pq-05`, the stdx-private MLKEM1024-X448 hybrid KEM
+//! (KEM id `0xFF02`, see [`kem::MLKEM1024X448`]), and the SHAKE256
 //! single-stage KDF (KDF id `0x0011`) from `draft-ietf-hpke-pq-05`:
 //!
-//! - KEMs: [`kem::MLKEM768X25519`], [`kem::MLKEM1024X25519`],
-//!   [`kem::X25519HkdfSha256`], [`kem::P256HkdfSha256`],
-//!   [`kem::P521HkdfSha512`]
-//! - KDFs: [`kdf::HkdfSha256`], [`kdf::HkdfSha512`], [`kdf::Shake256`],
-//!   [`kdf::Blake3`] (unofficial KDF id `0xFF01`, see the type docs)
+//! - KEMs: [`kem::MLKEM768X25519`], [`kem::MLKEM1024P384`],
+//!   [`kem::MLKEM1024X448`], [`kem::P521HkdfSha512`]
+//! - KDFs: [`kdf::HkdfSha256`] (RFC 9180 default; prefer
+//!   [`kdf::Shake256`]), [`kdf::HkdfSha384`], [`kdf::HkdfSha512`],
+//!   [`kdf::Shake256`]
 //! - AEADs: [`aead::Aes256Gcm`], [`aead::ChaCha20Poly1305`],
 //!   [`aead::Aegis256`], [`aead::Aegis256X2`], [`aead::Aegis256X4`],
 //!   [`aead::ExportOnly`]
@@ -76,23 +77,23 @@
 //! use hpke::{
 //!     self, Mode,
 //!     aead::Aes256Gcm,
-//!     kdf::HkdfSha256,
+//!     kdf::HkdfSha384,
 //!     kem::Kem,
-//!     kem::X25519HkdfSha256,
+//!     kem::MLKEM1024P384,
 //! };
 //!
-//! let (bob_sk, bob_pk) = X25519HkdfSha256::generate_keypair().unwrap();
+//! let (bob_sk, bob_pk) = MLKEM1024P384::generate_keypair().unwrap();
 //! let pre_shared_key = [0x42u8; 32];
 //! let pre_shared_key_id = b"weekly-chat";
 //!
 //! let info = b"Alice and Bob's weekly chat";
-//! let (encapped_key, mut sender) = hpke::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+//! let (encapped_key, mut sender) = hpke::new_sender::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
 //!     &Mode::PreSharedKey { pre_shared_key: &pre_shared_key, pre_shared_key_id },
 //!     &bob_pk, info,
 //! ).unwrap();
 //! let ciphertext = sender.seal(b"fronthand or backhand?", b"a gentleman's game").unwrap();
 //!
-//! let mut recipient = hpke::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+//! let mut recipient = hpke::new_recipient::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
 //!     &Mode::PreSharedKey { pre_shared_key: &pre_shared_key, pre_shared_key_id },
 //!     &bob_sk, &encapped_key, info,
 //! ).unwrap();
@@ -117,25 +118,25 @@
 //! use hpke::{
 //!     self, Mode,
 //!     aead::Aes256Gcm,
-//!     kdf::HkdfSha256,
-//!     kem::{Kem, X25519HkdfSha256},
+//!     kdf::HkdfSha384,
+//!     kem::{Kem, MLKEM1024P384},
 //! };
 //!
 //! // Alice's long-term ML-DSA-65 signing key pair; Bob holds the HPKE key pair.
 //! let alice_signing = MlDsa65SecretKey::generate().unwrap();
 //! let alice_signing_public = alice_signing.public_key();
-//! let (bob_sk, bob_pk) = X25519HkdfSha256::generate_keypair().unwrap();
+//! let (bob_sk, bob_pk) = MLKEM1024P384::generate_keypair().unwrap();
 //!
 //! let info = b"Alice and Bob's weekly chat";
-//! let (encapped_key, mut sender) = hpke::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+//! let (encapped_key, mut sender) = hpke::new_sender::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
 //!     &Mode::Base, &bob_pk, info,
 //! ).unwrap();
 //! let ciphertext = sender.seal(b"fronthand or backhand?", b"a gentleman's game").unwrap();
 //!
 //! // Alice signs the message `encapped_key || ciphertext` under a
 //! // domain-separation context.
-//! let mut encapped_key_bytes = [0u8; X25519HkdfSha256::ENCAPPED_KEY_SIZE];
-//! X25519HkdfSha256::encapped_key_to_bytes(&mut encapped_key_bytes, &encapped_key).unwrap();
+//! let mut encapped_key_bytes = [0u8; MLKEM1024P384::ENCAPPED_KEY_SIZE];
+//! MLKEM1024P384::encapped_key_to_bytes(&mut encapped_key_bytes, &encapped_key).unwrap();
 //! let mut transcript = encapped_key_bytes.to_vec();
 //! transcript.extend_from_slice(&ciphertext);
 //! let signature = alice_signing.sign(&transcript, b"HPKE sender auth").unwrap();
@@ -147,7 +148,7 @@
 //!         .is_ok()
 //! );
 //!
-//! let mut recipient = hpke::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+//! let mut recipient = hpke::new_recipient::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
 //!     &Mode::Base, &bob_sk, &encapped_key, info,
 //! ).unwrap();
 //! let plaintext = recipient.open(&ciphertext, b"a gentleman's game").unwrap();

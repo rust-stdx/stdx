@@ -4,7 +4,7 @@
 use crypto::{
     Hash, MAX_HASH_OUTPUT_SIZE,
     hmac::Hmac,
-    sha2::{Sha256, Sha512},
+    sha2::{Sha256, Sha384, Sha512},
 };
 
 use super::HpkeError;
@@ -183,12 +183,29 @@ pub trait Kdf {
 }
 
 /// HKDF-SHA256 (KDF id `0x0001`).
+///
+/// This is the RFC 9180 default KDF and is kept for interoperability. New
+/// post-quantum deployments SHOULD prefer [`HkdfSha512`] (or another KDF whose
+/// security level matches the KEM), because SHA-256 provides less margin than
+/// the category-5 KEMs in this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HkdfSha256;
 
 impl Kdf for HkdfSha256 {
     const HPKE_KDF_ID: u16 = 0x0001;
     type Hash = Sha256;
+}
+
+/// HKDF-SHA384 (KDF id `0x0002`).
+///
+/// This is the KDF used by the official `MLKEM1024-P384` HPKE test vectors in
+/// `draft-ietf-hpke-pq-05` Appendix A.6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HkdfSha384;
+
+impl Kdf for HkdfSha384 {
+    const HPKE_KDF_ID: u16 = 0x0002;
+    type Hash = Sha384;
 }
 
 /// HKDF-SHA512 (KDF id `0x0003`).
@@ -257,73 +274,6 @@ impl Kdf for Shake256 {
             xof.absorb(part);
         }
         xof.squeeze(out);
-        return Ok(());
-    }
-}
-
-/// BLAKE3 single-stage KDF (unofficial KDF id `0xFF01`).
-///
-/// BLAKE3 is an extendable-output function, so it is used exactly like
-/// [`Shake256`]: the key schedule is built from a single [`Kdf::labeled_derive`]
-/// call whose `Derive` primitive is the BLAKE3 XOF. The output size is 32
-/// bytes.
-///
-/// # Interoperability
-///
-/// BLAKE3 is **not** registered in the IANA "HPKE KDF Identifiers" registry and
-/// is not specified by any HPKE standard. The identifier `0xFF01` is an
-/// stdx-private, unofficial value chosen to stay clear of the low IDs IANA is
-/// likely to assign to future official KDFs; ciphersuites using this KDF only
-/// interoperate with implementations that adopt the same convention.
-///
-/// # Example
-///
-/// ```
-/// use hpke::kdf::{Blake3, Kdf};
-///
-/// let suite_id = b"HPKE\x64\x7a\xff\x01\x00\x03";
-/// let mut output_keying_material = [0u8; 32];
-/// Blake3::labeled_derive(&mut output_keying_material, &[b"ikm"], suite_id, b"label", &[b"info"]).unwrap();
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Blake3;
-
-impl Kdf for Blake3 {
-    const HPKE_KDF_ID: u16 = 0xFF01;
-    const SINGLE_STAGE: bool = true;
-    type Hash = crypto::blake3::Blake3;
-
-    fn labeled_derive(
-        out: &mut [u8],
-        input_keying_material: &[&[u8]],
-        suite_id: &[u8],
-        label: &[u8],
-        context: &[&[u8]],
-    ) -> Result<(), HpkeError> {
-        if out.len() > u16::MAX as usize {
-            return Err(HpkeError::KdfOutputTooLong);
-        }
-        if label.len() > u16::MAX as usize {
-            return Err(HpkeError::ValidationError);
-        }
-
-        let label_len = (label.len() as u16).to_be_bytes();
-        let out_len = (out.len() as u16).to_be_bytes();
-
-        use crypto::{Hasher, Xof};
-        let mut hasher = crypto::blake3::Blake3::new();
-        for part in input_keying_material {
-            hasher.update(part);
-        }
-        hasher.update(VERSION_LABEL);
-        hasher.update(suite_id);
-        hasher.update(&label_len);
-        hasher.update(label);
-        hasher.update(&out_len);
-        for part in context {
-            hasher.update(part);
-        }
-        hasher.finalize_xof().squeeze(out);
         return Ok(());
     }
 }

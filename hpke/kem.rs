@@ -1,12 +1,12 @@
 //! Key encapsulation mechanisms (KEMs) for HPKE (`draft-ietf-hpke-hpke-05` Section 4 and Section 7.1).
 
-use crypto::{Hash, curve25519::x25519, p256, p521};
+use crypto::{Hash, p521};
 #[cfg(feature = "random")]
 use random::TryRng;
 
 use super::{
     HpkeError,
-    kdf::{HkdfSha256, HkdfSha512, Kdf, Shake256 as Shake256Kdf},
+    kdf::{HkdfSha512, Kdf, Shake256 as Shake256Kdf},
     wipe,
 };
 
@@ -32,11 +32,11 @@ fn fill_random(buf: &mut [u8]) -> Result<(), crypto::RandomError> {
 ///
 /// ```
 /// # #[cfg(all(feature = "alloc", feature = "random"))] {
-/// use hpke::kem::{Kem, X25519HkdfSha256};
+/// use hpke::kem::{Kem, MLKEM1024P384};
 ///
-/// let (secret_key, public_key) = X25519HkdfSha256::generate_keypair().unwrap();
-/// let (shared_secret, encapped_key) = X25519HkdfSha256::encap(&public_key).unwrap();
-/// let decapsulated = X25519HkdfSha256::decap(&encapped_key, &secret_key).unwrap();
+/// let (secret_key, public_key) = MLKEM1024P384::generate_keypair().unwrap();
+/// let (shared_secret, encapped_key) = MLKEM1024P384::encap(&public_key).unwrap();
+/// let decapsulated = MLKEM1024P384::decap(&encapped_key, &secret_key).unwrap();
 /// assert_eq!(shared_secret.as_ref(), decapsulated.as_ref());
 /// # }
 /// ```
@@ -73,7 +73,7 @@ pub trait Kem: Sized {
     /// Defaults to [`Kem::SECRET_KEY_SIZE`], the size of an ephemeral secret
     /// key / the `DeriveKeyPair` input for the Diffie-Hellman KEMs. KEMs whose
     /// deterministic encapsulation takes a different amount of randomness (e.g.
-    /// [`MLKEM768X25519`] and [`MLKEM1024X25519`]) override this.
+    /// [`MLKEM768X25519`], [`MLKEM1024P384`] and [`MLKEM1024X448`]) override this.
     const RANDOMNESS_SIZE: usize = Self::SECRET_KEY_SIZE;
 
     /// The public (encapsulation) key type.
@@ -224,9 +224,9 @@ pub trait Kem: Sized {
     /// The default implementation derives an ephemeral key pair from
     /// `randomness` and forwards to [`Kem::encap_with_ephemeral`], which is
     /// correct for the Diffie-Hellman KEMs. KEMs with a different
-    /// deterministic-encapsulation interface (e.g. [`MLKEM768X25519`] and
-    /// [`MLKEM1024X25519`], whose randomness is the 64-byte encapsulation
-    /// randomness rather than a secret key) override this.
+    /// deterministic-encapsulation interface (e.g. [`MLKEM768X25519`],
+    /// [`MLKEM1024P384`] and [`MLKEM1024X448`], whose randomness is the hybrid
+    /// KEM encapsulation randomness rather than a secret key) override this.
     ///
     /// # Errors
     ///
@@ -407,27 +407,14 @@ impl Kem for MLKEM768X25519 {
     }
 }
 
-/// MLKEM1024-X25519 hybrid post-quantum KEM (ML-KEM-1024 with X25519).
+/// MLKEM1024-P384 hybrid post-quantum KEM (ML-KEM-1024 with P-384).
 ///
-/// This wraps the stdx composite KEM in `crypto::mlkem`, which composes
-/// ML-KEM-1024 with Curve25519 using the UG universal combiner from
-/// `draft-irtf-cfrg-hybrid-kems-12`. It is neither X-Wing nor the
-/// MLKEM1024-P384 KEM specified by `draft-ietf-hpke-pq-05`.
+/// This wraps [`crypto::mlkem::MlKem1024P384SecretKey`], which implements the
+/// standardized CG construction from
+/// `draft-irtf-cfrg-concrete-hybrid-kems-04` Section 4.3.
 ///
-/// MLKEM1024-X25519 is usable with the Base and pre-shared key modes of HPKE.
-/// `draft-ietf-hpke-hpke-05` removed the authenticated modes, so no KEM is
-/// required to provide `AuthEncap`/`AuthDecap`; for sender authentication, sign
-/// the `(encapped_key, ciphertext)` tuple instead.
-///
-/// # Interoperability
-///
-/// MLKEM1024-X25519 is **not** registered in the IANA "HPKE KEM Identifiers"
-/// registry and is not specified by `draft-ietf-hpke-pq-05` (which defines
-/// MLKEM768-X25519 and MLKEM1024-P384 instead). The KEM identifier `0xFF01` is
-/// an stdx-private, unofficial value chosen to stay clear of the low IDs IANA
-/// is likely to assign to future official KEMs. Ciphertexts produced with this
-/// KEM only interoperate with implementations that adopt the same identifier
-/// and construction.
+/// The KEM identifier is `0x0051`, as registered by `draft-ietf-hpke-pq-05`
+/// Section 8.2.
 ///
 /// # Key encoding
 ///
@@ -440,49 +427,51 @@ impl Kem for MLKEM768X25519 {
 ///
 /// ```
 /// # #[cfg(all(feature = "alloc", feature = "random"))] {
-/// use hpke::kem::{Kem, MLKEM1024X25519};
+/// use hpke::kem::{Kem, MLKEM1024P384};
 ///
-/// let (secret_key, public_key) = MLKEM1024X25519::generate_keypair().unwrap();
-/// let (shared_secret, encapped_key) = MLKEM1024X25519::encap(&public_key).unwrap();
-/// let decapsulated = MLKEM1024X25519::decap(&encapped_key, &secret_key).unwrap();
+/// let (secret_key, public_key) = MLKEM1024P384::generate_keypair().unwrap();
+/// let (shared_secret, encapped_key) = MLKEM1024P384::encap(&public_key).unwrap();
+/// let decapsulated = MLKEM1024P384::decap(&encapped_key, &secret_key).unwrap();
 /// assert_eq!(shared_secret.as_ref(), decapsulated.as_ref());
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MLKEM1024X25519;
+pub struct MLKEM1024P384;
 
-impl Kem for MLKEM1024X25519 {
-    const HPKE_KEM_ID: u16 = 0xFF01;
-    const SHARED_SECRET_SIZE: usize = crypto::mlkem::MLKEM_1024_X25519_SHARED_SECRET_SIZE;
-    const ENCAPPED_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X25519_CIPHERTEXT_SIZE;
-    const PUBLIC_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X25519_PUBLIC_KEY_SIZE;
-    const SECRET_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X25519_SECRET_KEY_SIZE;
-    const RANDOMNESS_SIZE: usize = crypto::mlkem::MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE;
+impl Kem for MLKEM1024P384 {
+    const HPKE_KEM_ID: u16 = 0x0051;
+    const SHARED_SECRET_SIZE: usize = crypto::mlkem::MLKEM_1024_P384_SHARED_SECRET_SIZE;
+    const ENCAPPED_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_P384_CIPHERTEXT_SIZE;
+    const PUBLIC_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_P384_PUBLIC_KEY_SIZE;
+    const SECRET_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_P384_SECRET_KEY_SIZE;
+    const RANDOMNESS_SIZE: usize = crypto::mlkem::MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE;
 
-    type PublicKey = crypto::mlkem::MlKem1024X25519PublicKey;
-    type SecretKey = crypto::mlkem::MlKem1024X25519SecretKey;
-    type EncappedKey = [u8; crypto::mlkem::MLKEM_1024_X25519_CIPHERTEXT_SIZE];
+    type PublicKey = crypto::mlkem::MlKem1024P384PublicKey;
+    type SecretKey = crypto::mlkem::MlKem1024P384SecretKey;
+    type EncappedKey = [u8; crypto::mlkem::MLKEM_1024_P384_CIPHERTEXT_SIZE];
 
     fn derive_keypair(input_keying_material: &[u8]) -> Result<(Self::SecretKey, Self::PublicKey), HpkeError> {
         // draft-ietf-hpke-pq-05 Section 4 (hybrid KEMs):
         //   seed = SHAKE256.LabeledDerive(input_keying_material, "DeriveKeyPair", "", 32)
         //   return KEM.DeriveKeyPair(seed)
         let suite_id = kem_suite_id(Self::HPKE_KEM_ID);
-        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X25519_SEED_SIZE];
+        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_P384_SEED_SIZE];
         <Shake256Kdf as Kdf>::labeled_derive(&mut seed, &[input_keying_material], &suite_id, b"DeriveKeyPair", &[])?;
 
-        let keypair = crypto::mlkem::MlKem1024X25519SecretKey::generate_derand(&seed);
+        let keypair =
+            crypto::mlkem::MlKem1024P384SecretKey::generate_derand(&seed).map_err(|_| HpkeError::DeriveKeyPairError);
         wipe(&mut seed);
-        return Ok(keypair);
+        return keypair;
     }
 
     #[cfg(feature = "random")]
     fn generate_keypair() -> Result<(Self::SecretKey, Self::PublicKey), HpkeError> {
-        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X25519_SEED_SIZE];
+        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_P384_SEED_SIZE];
         fill_random(&mut seed)?;
-        let keypair = crypto::mlkem::MlKem1024X25519SecretKey::generate_derand(&seed);
+        let keypair =
+            crypto::mlkem::MlKem1024P384SecretKey::generate_derand(&seed).map_err(|_| HpkeError::DeriveKeyPairError);
         wipe(&mut seed);
-        return Ok(keypair);
+        return keypair;
     }
 
     fn derive_public_key(secret_key: &Self::SecretKey) -> Self::PublicKey {
@@ -499,7 +488,7 @@ impl Kem for MLKEM1024X25519 {
 
     fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey, HpkeError> {
         let bytes: &[u8; Self::PUBLIC_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
-        return crypto::mlkem::MlKem1024X25519PublicKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
+        return crypto::mlkem::MlKem1024P384PublicKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
     }
 
     fn secret_key_to_bytes(out: &mut [u8], secret_key: &Self::SecretKey) -> Result<(), HpkeError> {
@@ -512,7 +501,7 @@ impl Kem for MLKEM1024X25519 {
 
     fn secret_key_from_bytes(bytes: &[u8]) -> Result<Self::SecretKey, HpkeError> {
         let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
-        return Ok(crypto::mlkem::MlKem1024X25519SecretKey::from_bytes(bytes));
+        return crypto::mlkem::MlKem1024P384SecretKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
     }
 
     fn encapped_key_to_bytes(out: &mut [u8], encapped_key: &Self::EncappedKey) -> Result<(), HpkeError> {
@@ -542,8 +531,8 @@ impl Kem for MLKEM1024X25519 {
         randomness: &[u8],
     ) -> Result<(Hash, Self::EncappedKey), HpkeError> {
         // The composite KEM consumes the ML-KEM-1024 message followed by the
-        // ephemeral X25519 scalar seed.
-        let randomness: &[u8; crypto::mlkem::MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE] =
+        // ephemeral P-384 scalar seed.
+        let randomness: &[u8; crypto::mlkem::MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE] =
             randomness.try_into().map_err(|_| HpkeError::DeserializeError)?;
         let (shared_secret, encapped_key) = recipient_public_key
             .encapsulate_derand(randomness)
@@ -556,8 +545,166 @@ impl Kem for MLKEM1024X25519 {
         recipient_public_key: &Self::PublicKey,
     ) -> Result<(Hash, Self::EncappedKey), HpkeError> {
         // The trait models the ephemeral secret as a KEM secret key, whereas
-        // MLKEM1024-X25519 encapsulation consumes 64 bytes of randomness.
+        // MLKEM1024-P384 encapsulation consumes 80 bytes of randomness.
         // Expand the 32-byte ephemeral seed deterministically with SHAKE256.
+        let mut randomness = [0u8; Self::RANDOMNESS_SIZE];
+        crypto::sha3::Shake256::hash(&ephemeral_secret_key.to_bytes(), &mut randomness);
+
+        let result = Self::encap_deterministic(recipient_public_key, &randomness);
+        wipe(&mut randomness);
+        return result;
+    }
+
+    fn decap(encapped_key: &Self::EncappedKey, recipient_secret_key: &Self::SecretKey) -> Result<Hash, HpkeError> {
+        let shared_secret = recipient_secret_key
+            .decapsulate(encapped_key)
+            .map_err(|_| HpkeError::DecapError)?;
+        return Ok(Hash::from(shared_secret));
+    }
+}
+
+/// MLKEM1024-X448 hybrid post-quantum KEM (ML-KEM-1024 with X448).
+///
+/// This wraps [`crypto::mlkem::MlKem1024X448SecretKey`], an **stdx extension**
+/// that applies the CG construction from
+/// `draft-irtf-cfrg-hybrid-kems-12` with a Curve448 nominal group. No IETF
+/// document specifies this composite KEM, and it is **not** the TLS
+/// `MLKEM1024X448` group from `draft-preussmattsson-tls-mlkem1024-x448-01`
+/// (that group concatenates the raw ML-KEM and X448 secrets and is implemented
+/// in `crypto_rustls`).
+///
+/// # Interoperability
+///
+/// MLKEM1024-X448 is **not** registered in the IANA "HPKE KEM Identifiers"
+/// registry and is not specified by `draft-ietf-hpke-pq-05`. The KEM identifier
+/// `0xFF02` is an stdx-private, unofficial value chosen to stay clear of the
+/// low IDs IANA is likely to assign to future official KEMs. Ciphertexts
+/// produced with this KEM only interoperate with implementations that adopt the
+/// same identifier and construction.
+///
+/// # Key encoding
+///
+/// A secret key is the 32-byte composite seed: [`Kem::secret_key_to_bytes`]
+/// returns that seed, and [`Kem::secret_key_from_bytes`] takes it and
+/// re-derives the full key pair (recomputing the public key). The seed is
+/// therefore the entire secret; treat it as such.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(all(feature = "alloc", feature = "random"))] {
+/// use hpke::kem::{Kem, MLKEM1024X448};
+///
+/// let (secret_key, public_key) = MLKEM1024X448::generate_keypair().unwrap();
+/// let (shared_secret, encapped_key) = MLKEM1024X448::encap(&public_key).unwrap();
+/// let decapsulated = MLKEM1024X448::decap(&encapped_key, &secret_key).unwrap();
+/// assert_eq!(shared_secret.as_ref(), decapsulated.as_ref());
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MLKEM1024X448;
+
+impl Kem for MLKEM1024X448 {
+    const HPKE_KEM_ID: u16 = 0xFF02;
+    const SHARED_SECRET_SIZE: usize = crypto::mlkem::MLKEM_1024_X448_SHARED_SECRET_SIZE;
+    const ENCAPPED_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X448_CIPHERTEXT_SIZE;
+    const PUBLIC_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X448_PUBLIC_KEY_SIZE;
+    const SECRET_KEY_SIZE: usize = crypto::mlkem::MLKEM_1024_X448_SECRET_KEY_SIZE;
+    const RANDOMNESS_SIZE: usize = crypto::mlkem::MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE;
+
+    type PublicKey = crypto::mlkem::MlKem1024X448PublicKey;
+    type SecretKey = crypto::mlkem::MlKem1024X448SecretKey;
+    type EncappedKey = [u8; crypto::mlkem::MLKEM_1024_X448_CIPHERTEXT_SIZE];
+
+    fn derive_keypair(input_keying_material: &[u8]) -> Result<(Self::SecretKey, Self::PublicKey), HpkeError> {
+        let suite_id = kem_suite_id(Self::HPKE_KEM_ID);
+        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X448_SEED_SIZE];
+        <Shake256Kdf as Kdf>::labeled_derive(&mut seed, &[input_keying_material], &suite_id, b"DeriveKeyPair", &[])?;
+
+        let keypair = crypto::mlkem::MlKem1024X448SecretKey::generate_derand(&seed);
+        wipe(&mut seed);
+        return Ok(keypair);
+    }
+
+    #[cfg(feature = "random")]
+    fn generate_keypair() -> Result<(Self::SecretKey, Self::PublicKey), HpkeError> {
+        let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X448_SEED_SIZE];
+        fill_random(&mut seed)?;
+        let keypair = crypto::mlkem::MlKem1024X448SecretKey::generate_derand(&seed);
+        wipe(&mut seed);
+        return Ok(keypair);
+    }
+
+    fn derive_public_key(secret_key: &Self::SecretKey) -> Self::PublicKey {
+        return secret_key.public_key();
+    }
+
+    fn public_key_to_bytes(out: &mut [u8], public_key: &Self::PublicKey) -> Result<(), HpkeError> {
+        if out.len() != Self::PUBLIC_KEY_SIZE {
+            return Err(HpkeError::DeserializeError);
+        }
+        out.copy_from_slice(&public_key.to_bytes());
+        return Ok(());
+    }
+
+    fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey, HpkeError> {
+        let bytes: &[u8; Self::PUBLIC_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        return crypto::mlkem::MlKem1024X448PublicKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
+    }
+
+    fn secret_key_to_bytes(out: &mut [u8], secret_key: &Self::SecretKey) -> Result<(), HpkeError> {
+        if out.len() != Self::SECRET_KEY_SIZE {
+            return Err(HpkeError::DeserializeError);
+        }
+        out.copy_from_slice(&secret_key.to_bytes());
+        return Ok(());
+    }
+
+    fn secret_key_from_bytes(bytes: &[u8]) -> Result<Self::SecretKey, HpkeError> {
+        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        return Ok(crypto::mlkem::MlKem1024X448SecretKey::from_bytes(bytes));
+    }
+
+    fn encapped_key_to_bytes(out: &mut [u8], encapped_key: &Self::EncappedKey) -> Result<(), HpkeError> {
+        if out.len() != Self::ENCAPPED_KEY_SIZE {
+            return Err(HpkeError::DeserializeError);
+        }
+        out.copy_from_slice(encapped_key);
+        return Ok(());
+    }
+
+    fn encapped_key_from_bytes(bytes: &[u8]) -> Result<Self::EncappedKey, HpkeError> {
+        let bytes: &[u8; Self::ENCAPPED_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        return Ok(*bytes);
+    }
+
+    #[cfg(feature = "random")]
+    fn encap(recipient_public_key: &Self::PublicKey) -> Result<(Hash, Self::EncappedKey), HpkeError> {
+        let mut randomness = [0u8; Self::RANDOMNESS_SIZE];
+        fill_random(&mut randomness)?;
+        let result = Self::encap_deterministic(recipient_public_key, &randomness);
+        wipe(&mut randomness);
+        return result;
+    }
+
+    fn encap_deterministic(
+        recipient_public_key: &Self::PublicKey,
+        randomness: &[u8],
+    ) -> Result<(Hash, Self::EncappedKey), HpkeError> {
+        let randomness: &[u8; crypto::mlkem::MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE] =
+            randomness.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        let (shared_secret, encapped_key) = recipient_public_key
+            .encapsulate_derand(randomness)
+            .map_err(|_| HpkeError::EncapError)?;
+        return Ok((Hash::from(shared_secret), encapped_key));
+    }
+
+    fn encap_with_ephemeral(
+        ephemeral_secret_key: &Self::SecretKey,
+        recipient_public_key: &Self::PublicKey,
+    ) -> Result<(Hash, Self::EncappedKey), HpkeError> {
+        // Expand the 32-byte ephemeral seed into the 88-byte deterministic
+        // encapsulation randomness expected by the composite KEM.
         let mut randomness = [0u8; Self::RANDOMNESS_SIZE];
         crypto::sha3::Shake256::hash(&ephemeral_secret_key.to_bytes(), &mut randomness);
 
@@ -642,124 +789,6 @@ trait DiffieHellmanGroup: Copy + Clone {
     /// Interprets a candidate scalar for `DeriveKeyPair`, returning `Err(())`
     /// when it is out of range (rejection sampling).
     fn scalar_from_candidate(bytes: &[u8]) -> Result<Self::SecretKey, ()>;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct X25519Group;
-
-impl DiffieHellmanGroup for X25519Group {
-    const DIFFIE_HELLMAN_OUTPUT_SIZE: usize = x25519::SHARED_SECRET_SIZE;
-    const PUBLIC_KEY_SIZE: usize = x25519::KEY_SIZE;
-    const SECRET_KEY_SIZE: usize = x25519::KEY_SIZE;
-    const BITMASK: u8 = 0xff;
-    const REJECTION_SAMPLING: bool = false;
-
-    type SecretKey = x25519::SecretKey;
-    type PublicKey = x25519::PublicKey;
-
-    fn diffie_hellman(secret_key: &Self::SecretKey, public_key: &Self::PublicKey, out: &mut [u8]) -> Result<(), ()> {
-        // `ecdh` rejects all-zero shared secrets, as draft-ietf-hpke-hpke-05
-        // Section 7.1.4 requires for X25519.
-        let shared = secret_key.ecdh(public_key).map_err(|_| ())?;
-        out.copy_from_slice(&shared);
-        return Ok(());
-    }
-
-    fn derive_public_key(secret_key: &Self::SecretKey) -> Self::PublicKey {
-        return secret_key.public_key();
-    }
-
-    fn serialize_public_key(out: &mut [u8], public_key: &Self::PublicKey) -> Result<(), HpkeError> {
-        if out.len() != Self::PUBLIC_KEY_SIZE {
-            return Err(HpkeError::DeserializeError);
-        }
-        out.copy_from_slice(&public_key.to_bytes());
-        return Ok(());
-    }
-
-    fn deserialize_public_key(bytes: &[u8]) -> Result<Self::PublicKey, HpkeError> {
-        let bytes: &[u8; Self::PUBLIC_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
-        return Ok(x25519::PublicKey::from_bytes(bytes));
-    }
-
-    fn serialize_secret_key(out: &mut [u8], secret_key: &Self::SecretKey) -> Result<(), HpkeError> {
-        if out.len() != Self::SECRET_KEY_SIZE {
-            return Err(HpkeError::DeserializeError);
-        }
-        // `draft-ietf-hpke-hpke-05` Section 7.1.2: X25519 private keys are
-        // identical to their byte string representation. The scalar is clamped
-        // inside `x25519` during scalar multiplication, not at serialization.
-        out.copy_from_slice(&secret_key.to_bytes());
-        return Ok(());
-    }
-
-    fn deserialize_secret_key(bytes: &[u8]) -> Result<Self::SecretKey, HpkeError> {
-        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
-        return Ok(x25519::SecretKey::from_bytes(bytes));
-    }
-
-    fn scalar_from_candidate(bytes: &[u8]) -> Result<Self::SecretKey, ()> {
-        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| ())?;
-        return Ok(x25519::SecretKey::from_bytes(bytes));
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct P256Group;
-
-impl DiffieHellmanGroup for P256Group {
-    const DIFFIE_HELLMAN_OUTPUT_SIZE: usize = p256::ECDH_SHARED_SECRET_SIZE;
-    const PUBLIC_KEY_SIZE: usize = p256::PUBLIC_KEY_UNCOMPRESSED_SIZE;
-    const SECRET_KEY_SIZE: usize = p256::SECRET_KEY_SIZE;
-    const BITMASK: u8 = 0xff;
-    const REJECTION_SAMPLING: bool = true;
-
-    type SecretKey = p256::SecretKey;
-    type PublicKey = p256::PublicKey;
-
-    fn diffie_hellman(secret_key: &Self::SecretKey, public_key: &Self::PublicKey, out: &mut [u8]) -> Result<(), ()> {
-        let shared = secret_key.ecdh(public_key).map_err(|_| ())?;
-        out.copy_from_slice(&shared);
-        return Ok(());
-    }
-
-    fn derive_public_key(secret_key: &Self::SecretKey) -> Self::PublicKey {
-        return secret_key.public_key();
-    }
-
-    fn serialize_public_key(out: &mut [u8], public_key: &Self::PublicKey) -> Result<(), HpkeError> {
-        if out.len() != Self::PUBLIC_KEY_SIZE {
-            return Err(HpkeError::DeserializeError);
-        }
-        out.copy_from_slice(&public_key.to_bytes());
-        return Ok(());
-    }
-
-    fn deserialize_public_key(bytes: &[u8]) -> Result<Self::PublicKey, HpkeError> {
-        // draft-ietf-hpke-hpke-05 Section 7.1.1 requires the uncompressed SEC1 encoding.
-        if bytes.len() != Self::PUBLIC_KEY_SIZE || bytes[0] != 0x04 {
-            return Err(HpkeError::DeserializeError);
-        }
-        return p256::PublicKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
-    }
-
-    fn serialize_secret_key(out: &mut [u8], secret_key: &Self::SecretKey) -> Result<(), HpkeError> {
-        if out.len() != Self::SECRET_KEY_SIZE {
-            return Err(HpkeError::DeserializeError);
-        }
-        out.copy_from_slice(&secret_key.to_bytes());
-        return Ok(());
-    }
-
-    fn deserialize_secret_key(bytes: &[u8]) -> Result<Self::SecretKey, HpkeError> {
-        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
-        return p256::SecretKey::from_bytes(bytes).map_err(|_| HpkeError::DeserializeError);
-    }
-
-    fn scalar_from_candidate(bytes: &[u8]) -> Result<Self::SecretKey, ()> {
-        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| ())?;
-        return p256::SecretKey::from_bytes(bytes).map_err(|_| ());
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,34 +1054,6 @@ macro_rules! diffie_hellman_kem {
         }
     };
 }
-
-diffie_hellman_kem!(
-    /// Diffie-Hellman KEM(X25519, HKDF-SHA256) (KEM id `0x0020`).
-    ///
-    /// Provided for interoperability with existing RFC 9180 deployments. It is
-    /// not post-quantum; new deployments SHOULD prefer the hybrid post-quantum
-    /// [`MLKEM768X25519`] KEM.
-    X25519HkdfSha256,
-    X25519Group,
-    HkdfSha256,
-    0x0020,
-    x25519::SecretKey,
-    x25519::PublicKey
-);
-
-diffie_hellman_kem!(
-    /// Diffie-Hellman KEM(P-256, HKDF-SHA256) (KEM id `0x0010`).
-    ///
-    /// Provided for interoperability with existing RFC 9180 deployments. It is
-    /// not post-quantum; new deployments SHOULD prefer the hybrid post-quantum
-    /// [`MLKEM768X25519`] KEM.
-    P256HkdfSha256,
-    P256Group,
-    HkdfSha256,
-    0x0010,
-    p256::SecretKey,
-    p256::PublicKey
-);
 
 diffie_hellman_kem!(
     /// Diffie-Hellman KEM(P-521, HKDF-SHA512) (KEM id `0x0012`).

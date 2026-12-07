@@ -6,8 +6,8 @@ use json::Value;
 use crate::{
     HpkeError, Mode,
     aead::{Aead, Aegis256, Aegis256X2, Aegis256X4, Aes256Gcm, ChaCha20Poly1305, ExportOnly},
-    kdf::{Blake3, HkdfSha256, HkdfSha512, Kdf, Shake256},
-    kem::{Kem, MLKEM768X25519, MLKEM1024X25519, P256HkdfSha256, P521HkdfSha512, X25519HkdfSha256},
+    kdf::{HkdfSha256, HkdfSha384, HkdfSha512, Kdf, Shake256},
+    kem::{Kem, MLKEM768X25519, MLKEM1024P384, MLKEM1024X448, P521HkdfSha512},
 };
 
 /// Decodes a hex field, treating a missing field as empty.
@@ -174,6 +174,10 @@ macro_rules! check_aead {
             (0x0001, 0x0002) => check_vector::<$kem, HkdfSha256, Aes256Gcm>($vector),
             (0x0001, 0x0003) => check_vector::<$kem, HkdfSha256, ChaCha20Poly1305>($vector),
             (0x0001, 0xffff) => check_vector::<$kem, HkdfSha256, ExportOnly>($vector),
+            (0x0002, 0x0001) => check_vector::<$kem, HkdfSha384, TestAes128Gcm>($vector),
+            (0x0002, 0x0002) => check_vector::<$kem, HkdfSha384, Aes256Gcm>($vector),
+            (0x0002, 0x0003) => check_vector::<$kem, HkdfSha384, ChaCha20Poly1305>($vector),
+            (0x0002, 0xffff) => check_vector::<$kem, HkdfSha384, ExportOnly>($vector),
             (0x0003, 0x0001) => check_vector::<$kem, HkdfSha512, TestAes128Gcm>($vector),
             (0x0003, 0x0002) => check_vector::<$kem, HkdfSha512, Aes256Gcm>($vector),
             (0x0003, 0x0003) => check_vector::<$kem, HkdfSha512, ChaCha20Poly1305>($vector),
@@ -183,27 +187,23 @@ macro_rules! check_aead {
     }};
 }
 
-/// Checks a single setup vector from Appendix D ("Edge-Case Test Vectors").
+/// Checks a single setup vector from `draft-ietf-hpke-pq-05`.
 ///
-/// Unlike Appendix C, the edge vectors do not list the ephemeral key pair, so
-/// the ephemeral key is reconstructed from `ikmE` via `encap_deterministic`
-/// (`draft-ietf-hpke-hpke-05` Appendix C.1).
-fn check_edge_vector<K: Kem, D: crate::kdf::Kdf, A: crate::aead::Aead>(vector: &Value<'_>) {
-    let mode = vector["mode"].as_u64().unwrap() as u8;
+/// Unlike the `draft-ietf-hpke-hpke` vectors, hybrid KEMs do not derive an
+/// ephemeral key pair from `ikmE`: `ikmE` is the KEM's deterministic
+/// encapsulation randomness, consumed by [`Kem::encap_deterministic`].
+fn check_pq_vector<K: Kem, D: crate::kdf::Kdf, A: crate::aead::Aead>(vector: &Value<'_>) {
     let info = hex_field(vector, "info");
 
+    // Recipient key pair.
     let (recipient_secret_key, recipient_public_key) = K::derive_keypair(&hex_field(vector, "ikmR")).unwrap();
-    assert_eq!(
-        secret_key_hex::<K>(&recipient_secret_key),
-        vector["skRm"].as_str().unwrap(),
-        "skRm mismatch"
-    );
     assert_eq!(
         public_key_hex::<K>(&recipient_public_key),
         vector["pkRm"].as_str().unwrap(),
         "pkRm mismatch"
     );
 
+    // Deterministic encapsulation from the vector's randomness.
     let (shared_secret, encapped_key) =
         K::encap_deterministic(&recipient_public_key, &hex_field(vector, "ikmE")).unwrap();
     assert_eq!(
@@ -219,136 +219,10 @@ fn check_edge_vector<K: Kem, D: crate::kdf::Kdf, A: crate::aead::Aead>(vector: &
         "enc mismatch"
     );
 
-    let encapped_key_from_vector = K::encapped_key_from_bytes(&hex_field(vector, "enc")).unwrap();
-    let pre_shared_key = hex_field(vector, "psk");
-    let pre_shared_key_id = hex_field(vector, "psk_id");
-    let recipient_mode = match mode {
-        0 => Mode::Base,
-        1 => Mode::PreSharedKey {
-            pre_shared_key: &pre_shared_key,
-            pre_shared_key_id: &pre_shared_key_id,
-        },
-        _ => panic!("unexpected mode {mode}"),
-    };
-    let mut recipient =
-        crate::new_recipient::<K, D, A>(&recipient_mode, &recipient_secret_key, &encapped_key_from_vector, &info)
-            .unwrap();
-
-    for (i, encryption) in vector["encryptions"].as_array().unwrap().iter().enumerate() {
-        let associated_data = hex_field(encryption, "aad");
-        let ciphertext = hex_field(encryption, "ct");
-        let plaintext = hex_field(encryption, "pt");
-
-        let split = ciphertext.len() - A::TAG_SIZE;
-        let (body, tag) = ciphertext.split_at(split);
-        let mut buffer = body.to_vec();
-        recipient
-            .open_in_place(&mut buffer, &associated_data, tag)
-            .unwrap_or_else(|err| panic!("encryption {i}: {err}"));
-        assert_eq!(buffer, plaintext, "encryption {i} plaintext mismatch");
-    }
-
-    for export in vector["exports"].as_array().unwrap() {
-        let exporter_context = hex_field(export, "exporter_context");
-        let len = export["L"].as_u64().unwrap() as usize;
-        let mut out = vec![0u8; len];
-        recipient.export(&mut out, &exporter_context).unwrap();
-        assert_eq!(
-            hex::encode(&out),
-            export["exported_value"].as_str().unwrap(),
-            "exported value mismatch"
-        );
-    }
-
-    // Forward check, as in `check_vector`.
-    let sender_mode = match mode {
-        0 => Mode::Base,
-        1 => Mode::PreSharedKey {
-            pre_shared_key: &pre_shared_key,
-            pre_shared_key_id: &pre_shared_key_id,
-        },
-        _ => panic!("unexpected mode {mode}"),
-    };
-    let mut sender =
-        crate::context::new_sender_from_shared_secret::<K, D, A>(&sender_mode, &shared_secret, &info).unwrap();
-    for (i, encryption) in vector["encryptions"].as_array().unwrap().iter().enumerate() {
-        let associated_data = hex_field(encryption, "aad");
-        let plaintext = hex_field(encryption, "pt");
-        let expected = hex_field(encryption, "ct");
-        let ciphertext = sender.seal(&plaintext, &associated_data).unwrap();
-        assert_eq!(ciphertext, expected, "encryption {i} ciphertext mismatch");
-    }
-}
-
-#[test]
-fn hpke_pq_vectors() {
-    let data: Value<'_> = json::from_str(include_str!("testdata/hpke-pq-test-vectors.json")).unwrap();
-    let mut tested = 0usize;
-
-    for vector in data.as_array().unwrap() {
-        let kem_id = vector["kem_id"].as_u64().unwrap() as u16;
-        let kdf_id = vector["kdf_id"].as_u64().unwrap() as u16;
-        let aead_id = vector["aead_id"].as_u64().unwrap() as u16;
-
-        assert_eq!(kem_id, 0x647a, "only MLKEM768-X25519 PQ vectors are bundled");
-        assert_eq!(aead_id, 0x0003, "only the ChaCha20-Poly1305 PQ vectors are bundled");
-
-        // The PQ vectors exercise Base mode only.
-        assert_eq!(vector["mode"].as_u64().unwrap(), 0);
-
-        match kdf_id {
-            0x0001 => check_pq_vector::<HkdfSha256, ChaCha20Poly1305>(vector),
-            0x0011 => check_pq_vector::<Shake256, ChaCha20Poly1305>(vector),
-            _ => panic!("unexpected kdf_id {kdf_id:#06x}"),
-        }
-        tested += 1;
-    }
-
-    assert_eq!(tested, 2, "expected 2 supported draft-ietf-hpke-pq-05 vectors");
-}
-
-/// Checks a single setup vector from `draft-ietf-hpke-pq-05`.
-///
-/// Unlike the `draft-ietf-hpke-hpke` vectors, hybrid KEMs do not derive an
-/// ephemeral key pair from `ikmE`: `ikmE` is the KEM's deterministic
-/// encapsulation randomness, consumed by [`Kem::encap_deterministic`].
-fn check_pq_vector<D: crate::kdf::Kdf, A: crate::aead::Aead>(vector: &Value<'_>) {
-    let info = hex_field(vector, "info");
-
-    // Recipient key pair.
-    let (recipient_secret_key, recipient_public_key) =
-        MLKEM768X25519::derive_keypair(&hex_field(vector, "ikmR")).unwrap();
-    assert_eq!(
-        public_key_hex::<MLKEM768X25519>(&recipient_public_key),
-        vector["pkRm"].as_str().unwrap(),
-        "pkRm mismatch"
-    );
-
-    // Deterministic encapsulation from the vector's randomness.
-    let (shared_secret, encapped_key) =
-        MLKEM768X25519::encap_deterministic(&recipient_public_key, &hex_field(vector, "ikmE")).unwrap();
-    assert_eq!(
-        shared_secret.as_ref(),
-        hex_field(vector, "shared_secret").as_slice(),
-        "shared_secret mismatch"
-    );
-    let mut encapped_key_bytes = vec![0u8; MLKEM768X25519::ENCAPPED_KEY_SIZE];
-    MLKEM768X25519::encapped_key_to_bytes(&mut encapped_key_bytes, &encapped_key).unwrap();
-    assert_eq!(
-        hex::encode(&encapped_key_bytes),
-        vector["enc"].as_str().unwrap(),
-        "enc mismatch"
-    );
-
     // Recipient setup (the PQ vectors only exercise Base mode).
-    let encapped_key_from_vector = MLKEM768X25519::encapped_key_from_bytes(&hex_field(vector, "enc")).unwrap();
-    let mut recipient = crate::new_recipient::<MLKEM768X25519, D, A>(
-        &Mode::Base,
-        &recipient_secret_key,
-        &encapped_key_from_vector,
-        &info,
-    )
-    .unwrap();
+    let encapped_key_from_vector = K::encapped_key_from_bytes(&hex_field(vector, "enc")).unwrap();
+    let mut recipient =
+        crate::new_recipient::<K, D, A>(&Mode::Base, &recipient_secret_key, &encapped_key_from_vector, &info).unwrap();
 
     // Encryptions.
     for (i, encryption) in vector["encryptions"].as_array().unwrap().iter().enumerate() {
@@ -379,6 +253,31 @@ fn check_pq_vector<D: crate::kdf::Kdf, A: crate::aead::Aead>(vector: &Value<'_>)
 }
 
 #[test]
+fn hpke_pq_vectors() {
+    let data: Value<'_> = json::from_str(include_str!("testdata/hpke-pq-test-vectors.json")).unwrap();
+    let mut tested = 0usize;
+
+    for vector in data.as_array().unwrap() {
+        let kem_id = vector["kem_id"].as_u64().unwrap() as u16;
+        let kdf_id = vector["kdf_id"].as_u64().unwrap() as u16;
+        let aead_id = vector["aead_id"].as_u64().unwrap() as u16;
+
+        // The PQ vectors exercise Base mode only.
+        assert_eq!(vector["mode"].as_u64().unwrap(), 0);
+
+        match (kem_id, kdf_id, aead_id) {
+            (0x647a, 0x0001, 0x0003) => check_pq_vector::<MLKEM768X25519, HkdfSha256, ChaCha20Poly1305>(vector),
+            (0x647a, 0x0011, 0x0003) => check_pq_vector::<MLKEM768X25519, Shake256, ChaCha20Poly1305>(vector),
+            (0x0051, 0x0002, 0x0002) => check_pq_vector::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(vector),
+            _ => panic!("unexpected PQ vector kem/kdf/aead {kem_id:#06x}/{kdf_id:#06x}/{aead_id:#06x}"),
+        }
+        tested += 1;
+    }
+
+    assert_eq!(tested, 3, "expected 3 supported draft-ietf-hpke-pq-05 vectors");
+}
+
+#[test]
 fn hpke_vectors() {
     let data: Value<'_> = json::from_str(include_str!("testdata/test-vectors.json")).unwrap();
     let mut tested = 0usize;
@@ -387,42 +286,16 @@ fn hpke_vectors() {
         let kem_id = vector["kem_id"].as_u64().unwrap() as u16;
 
         match kem_id {
-            0x0020 => check_aead!(X25519HkdfSha256, vector),
-            0x0010 => check_aead!(P256HkdfSha256, vector),
             0x0012 => check_aead!(P521HkdfSha512, vector),
-            // P-384 (0x0011) and X448 (0x0021) are not implemented.
-            0x0011 | 0x0021 => continue,
+            // P-256 (0x0010), X25519 (0x0020), P-384 (0x0011) and X448 (0x0021)
+            // are not implemented after the classical KEMs were removed.
+            0x0010 | 0x0020 | 0x0011 | 0x0021 => continue,
             _ => panic!("unexpected kem_id {kem_id:#06x}"),
         }
         tested += 1;
     }
 
-    assert_eq!(tested, 48, "expected 48 supported draft-ietf-hpke-hpke-05 vectors");
-}
-
-#[test]
-fn hpke_edge_vectors() {
-    let data: Value<'_> = json::from_str(include_str!("testdata/hpke-edge-test-vectors.json")).unwrap();
-    let mut tested = 0usize;
-
-    for vector in data.as_array().unwrap() {
-        let kem_id = vector["kem_id"].as_u64().unwrap() as u16;
-        let kdf_id = vector["kdf_id"].as_u64().unwrap() as u16;
-        let aead_id = vector["aead_id"].as_u64().unwrap() as u16;
-
-        // The edge vectors use DHKEM(X25519)/HKDF-SHA256/AES-128-GCM, except the
-        // P-256 rejection-sampling vector.
-        assert_eq!(kdf_id, 0x0001);
-        assert_eq!(aead_id, 0x0001);
-        match kem_id {
-            0x0020 => check_edge_vector::<X25519HkdfSha256, HkdfSha256, TestAes128Gcm>(vector),
-            0x0010 => check_edge_vector::<P256HkdfSha256, HkdfSha256, TestAes128Gcm>(vector),
-            _ => panic!("unexpected kem_id {kem_id:#06x}"),
-        }
-        tested += 1;
-    }
-
-    assert_eq!(tested, 5, "expected 5 edge-case vectors");
+    assert_eq!(tested, 16, "expected 16 supported draft-ietf-hpke-hpke-05 vectors");
 }
 
 #[test]
@@ -443,32 +316,25 @@ fn roundtrip_all_suites() {
         assert_eq!(recipient.open(&ciphertext, b"aad").unwrap(), b"second message");
     }
 
-    roundtrip::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>();
-    roundtrip::<X25519HkdfSha256, HkdfSha256, ChaCha20Poly1305>();
-    roundtrip::<P256HkdfSha256, HkdfSha256, Aes256Gcm>();
     roundtrip::<P521HkdfSha512, HkdfSha512, Aes256Gcm>();
-    roundtrip::<MLKEM768X25519, HkdfSha256, Aes256Gcm>();
+    roundtrip::<P521HkdfSha512, HkdfSha512, ChaCha20Poly1305>();
+    roundtrip::<MLKEM768X25519, HkdfSha512, Aes256Gcm>();
     roundtrip::<MLKEM768X25519, HkdfSha512, ChaCha20Poly1305>();
     roundtrip::<MLKEM768X25519, Shake256, Aes256Gcm>();
     roundtrip::<MLKEM768X25519, Shake256, ChaCha20Poly1305>();
-    roundtrip::<MLKEM768X25519, Blake3, Aes256Gcm>();
-    roundtrip::<MLKEM768X25519, Blake3, ChaCha20Poly1305>();
-
-    roundtrip::<MLKEM1024X25519, HkdfSha256, Aes256Gcm>();
-    roundtrip::<MLKEM1024X25519, HkdfSha512, ChaCha20Poly1305>();
-    roundtrip::<MLKEM1024X25519, Shake256, Aes256Gcm>();
-    roundtrip::<MLKEM1024X25519, Shake256, ChaCha20Poly1305>();
-    roundtrip::<MLKEM1024X25519, Blake3, Aes256Gcm>();
-    roundtrip::<MLKEM1024X25519, Blake3, ChaCha20Poly1305>();
+    roundtrip::<MLKEM1024P384, HkdfSha384, Aes256Gcm>();
+    roundtrip::<MLKEM1024P384, HkdfSha384, ChaCha20Poly1305>();
+    roundtrip::<MLKEM1024P384, Shake256, Aes256Gcm>();
+    roundtrip::<MLKEM1024X448, HkdfSha384, Aes256Gcm>();
+    roundtrip::<MLKEM1024X448, Shake256, ChaCha20Poly1305>();
 
     // AEGIS has a 32-byte nonce and a 32-byte tag. Cover two-stage and
     // single-stage KDFs, since the latter derives `Nk + Nn + Nh` bytes in one
     // call.
-    roundtrip::<X25519HkdfSha256, HkdfSha256, Aegis256>();
-    roundtrip::<X25519HkdfSha256, HkdfSha512, Aegis256X2>();
-    roundtrip::<MLKEM768X25519, HkdfSha256, Aegis256X4>();
+    roundtrip::<P521HkdfSha512, HkdfSha512, Aegis256>();
     roundtrip::<MLKEM768X25519, Shake256, Aegis256>();
-    roundtrip::<MLKEM768X25519, Blake3, Aegis256X2>();
+    roundtrip::<MLKEM1024P384, HkdfSha384, Aegis256X2>();
+    roundtrip::<MLKEM1024X448, Shake256, Aegis256X4>();
 }
 
 #[test]
@@ -490,10 +356,10 @@ fn aegis_aead_parameters() {
 #[test]
 fn aegis_multiple_messages_and_tampering() {
     fn roundtrip<A: Aead>() {
-        let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+        let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
         let (encapped_key, mut sender) =
-            crate::new_sender::<X25519HkdfSha256, HkdfSha256, A>(&Mode::Base, &recipient_public_key, b"info").unwrap();
-        let mut recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, A>(
+            crate::new_sender::<P521HkdfSha512, HkdfSha512, A>(&Mode::Base, &recipient_public_key, b"info").unwrap();
+        let mut recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, A>(
             &Mode::Base,
             &recipient_secret_key,
             &encapped_key,
@@ -528,163 +394,223 @@ fn aegis_multiple_messages_and_tampering() {
 }
 
 #[test]
-fn mlkem1024_x25519_constants_and_derivation() {
-    assert_eq!(MLKEM1024X25519::HPKE_KEM_ID, 0xFF01);
-    assert_eq!(MLKEM1024X25519::SHARED_SECRET_SIZE, 32);
-    assert_eq!(MLKEM1024X25519::ENCAPPED_KEY_SIZE, 1600);
-    assert_eq!(MLKEM1024X25519::PUBLIC_KEY_SIZE, 1600);
-    assert_eq!(MLKEM1024X25519::SECRET_KEY_SIZE, 32);
-    assert_eq!(MLKEM1024X25519::RANDOMNESS_SIZE, 64);
+fn mlkem1024_p384_constants_and_derivation() {
+    assert_eq!(MLKEM1024P384::HPKE_KEM_ID, 0x0051);
+    assert_eq!(MLKEM1024P384::SHARED_SECRET_SIZE, 32);
+    assert_eq!(MLKEM1024P384::ENCAPPED_KEY_SIZE, 1665);
+    assert_eq!(MLKEM1024P384::PUBLIC_KEY_SIZE, 1665);
+    assert_eq!(MLKEM1024P384::SECRET_KEY_SIZE, 32);
+    assert_eq!(MLKEM1024P384::RANDOMNESS_SIZE, 80);
 
-    let input_keying_material = b"MLKEM1024-X25519 derive key pair test";
-    let (secret_key, public_key) = MLKEM1024X25519::derive_keypair(input_keying_material).unwrap();
+    let input_keying_material = b"MLKEM1024-P384 derive key pair test";
+    let (secret_key, public_key) = MLKEM1024P384::derive_keypair(input_keying_material).unwrap();
 
-    // `derive_keypair` must use the private KEM identifier in the SHAKE256
+    // `derive_keypair` must use the registered KEM identifier in the SHAKE256
     // `LabeledDerive` suite id and then delegate to the composite KEM.
-    let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X25519_SEED_SIZE];
-    Shake256::labeled_derive(&mut seed, &[input_keying_material], b"KEM\xff\x01", b"DeriveKeyPair", &[]).unwrap();
-    let (expected_secret_key, expected_public_key) = crypto::mlkem::MlKem1024X25519SecretKey::generate_derand(&seed);
+    let mut seed = [0u8; crypto::mlkem::MLKEM_1024_P384_SEED_SIZE];
+    Shake256::labeled_derive(&mut seed, &[input_keying_material], b"KEM\x00\x51", b"DeriveKeyPair", &[]).unwrap();
+    let (expected_secret_key, expected_public_key) =
+        crypto::mlkem::MlKem1024P384SecretKey::generate_derand(&seed).unwrap();
     assert_eq!(secret_key.to_bytes(), expected_secret_key.to_bytes());
     assert_eq!(public_key, expected_public_key);
 
-    // Derivation is deterministic and depends on the input keying material.
-    let (secret_key_2, public_key_2) = MLKEM1024X25519::derive_keypair(input_keying_material).unwrap();
+    let (secret_key_2, public_key_2) = MLKEM1024P384::derive_keypair(input_keying_material).unwrap();
     assert_eq!(secret_key.to_bytes(), secret_key_2.to_bytes());
     assert_eq!(public_key, public_key_2);
 
-    let (secret_key_3, public_key_3) = MLKEM1024X25519::derive_keypair(b"other input keying material").unwrap();
+    let (secret_key_3, public_key_3) = MLKEM1024P384::derive_keypair(b"other input keying material").unwrap();
     assert_ne!(secret_key.to_bytes(), secret_key_3.to_bytes());
     assert_ne!(public_key, public_key_3);
 }
 
 #[test]
-fn mlkem1024_x25519_encapsulation_roundtrips() {
-    let (secret_key, public_key) = MLKEM1024X25519::generate_keypair().unwrap();
+fn mlkem1024_p384_encapsulation_roundtrips() {
+    let (secret_key, public_key) = MLKEM1024P384::generate_keypair().unwrap();
 
-    // Random encapsulation.
-    let (shared_secret, encapped_key) = MLKEM1024X25519::encap(&public_key).unwrap();
+    let (shared_secret, encapped_key) = MLKEM1024P384::encap(&public_key).unwrap();
     assert_eq!(
-        MLKEM1024X25519::decap(&encapped_key, &secret_key).unwrap().as_ref(),
+        MLKEM1024P384::decap(&encapped_key, &secret_key).unwrap().as_ref(),
         shared_secret.as_ref()
     );
 
-    // Deterministic encapsulation matches the underlying composite KEM.
-    let randomness = [0x5au8; crypto::mlkem::MLKEM_1024_X25519_ENCAPS_RANDOMNESS_SIZE];
-    let (shared_secret, encapped_key) = MLKEM1024X25519::encap_deterministic(&public_key, &randomness).unwrap();
+    let randomness = [0x5au8; crypto::mlkem::MLKEM_1024_P384_ENCAPS_RANDOMNESS_SIZE];
+    let (shared_secret, encapped_key) = MLKEM1024P384::encap_deterministic(&public_key, &randomness).unwrap();
     let (expected_shared_secret, expected_encapped_key) = public_key.encapsulate_derand(&randomness).unwrap();
     assert_eq!(shared_secret.as_ref(), &expected_shared_secret);
     assert_eq!(encapped_key, expected_encapped_key);
     assert_eq!(
-        MLKEM1024X25519::decap(&encapped_key, &secret_key).unwrap().as_ref(),
+        MLKEM1024P384::decap(&encapped_key, &secret_key).unwrap().as_ref(),
         shared_secret.as_ref()
     );
 
-    // The deterministic interface rejects randomness of the wrong length.
     assert_eq!(
-        MLKEM1024X25519::encap_deterministic(&public_key, &[0u8; 63]).err(),
+        MLKEM1024P384::encap_deterministic(&public_key, &[0u8; 79]).err(),
         Some(HpkeError::DeserializeError)
     );
 
-    // `encap_with_ephemeral` is deterministic for a given ephemeral key.
-    let (ephemeral_secret_key, _) = MLKEM1024X25519::generate_keypair().unwrap();
+    let (ephemeral_secret_key, _) = MLKEM1024P384::generate_keypair().unwrap();
     let (shared_secret, encapped_key) =
-        MLKEM1024X25519::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
+        MLKEM1024P384::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
     let (shared_secret_2, encapped_key_2) =
-        MLKEM1024X25519::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
+        MLKEM1024P384::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
     assert_eq!(shared_secret.as_ref(), shared_secret_2.as_ref());
     assert_eq!(encapped_key, encapped_key_2);
-    assert_eq!(
-        MLKEM1024X25519::decap(&encapped_key, &secret_key).unwrap().as_ref(),
-        shared_secret.as_ref()
-    );
 }
 
 #[test]
-fn mlkem1024_x25519_rejects_invalid_encodings() {
-    let (secret_key, public_key) = MLKEM1024X25519::generate_keypair().unwrap();
+fn mlkem1024_p384_rejects_invalid_encodings() {
+    let (secret_key, public_key) = MLKEM1024P384::generate_keypair().unwrap();
 
-    let mut public_key_bytes = vec![0u8; MLKEM1024X25519::PUBLIC_KEY_SIZE];
-    MLKEM1024X25519::public_key_to_bytes(&mut public_key_bytes, &public_key).unwrap();
-
-    // Wrong lengths.
+    let mut public_key_bytes = vec![0u8; MLKEM1024P384::PUBLIC_KEY_SIZE];
+    MLKEM1024P384::public_key_to_bytes(&mut public_key_bytes, &public_key).unwrap();
     assert!(matches!(
-        MLKEM1024X25519::public_key_from_bytes(&public_key_bytes[..1599]),
+        MLKEM1024P384::public_key_from_bytes(&public_key_bytes[..1664]),
         Err(HpkeError::DeserializeError)
     ));
     assert!(matches!(
-        MLKEM1024X25519::public_key_to_bytes(&mut [0u8; 1599], &public_key),
+        MLKEM1024P384::public_key_to_bytes(&mut [0u8; 1664], &public_key),
         Err(HpkeError::DeserializeError)
     ));
 
-    let mut secret_key_bytes = [0u8; MLKEM1024X25519::SECRET_KEY_SIZE];
-    MLKEM1024X25519::secret_key_to_bytes(&mut secret_key_bytes, &secret_key).unwrap();
+    let mut secret_key_bytes = [0u8; MLKEM1024P384::SECRET_KEY_SIZE];
+    MLKEM1024P384::secret_key_to_bytes(&mut secret_key_bytes, &secret_key).unwrap();
     assert!(matches!(
-        MLKEM1024X25519::secret_key_from_bytes(&secret_key_bytes[..31]),
-        Err(HpkeError::DeserializeError)
-    ));
-    assert!(matches!(
-        MLKEM1024X25519::secret_key_to_bytes(&mut [0u8; 31], &secret_key),
+        MLKEM1024P384::secret_key_from_bytes(&secret_key_bytes[..31]),
         Err(HpkeError::DeserializeError)
     ));
 
     assert!(matches!(
-        MLKEM1024X25519::encapped_key_from_bytes(&[0u8; 1599]),
-        Err(HpkeError::DeserializeError)
-    ));
-    assert!(matches!(
-        MLKEM1024X25519::encapped_key_to_bytes(&mut [0u8; 1599], &[0u8; 1600]),
+        MLKEM1024P384::encapped_key_from_bytes(&[0u8; 1664]),
         Err(HpkeError::DeserializeError)
     ));
 
-    // The X25519 public-key component is validated when parsing.
+    // The P-384 public-key component is validated when parsing.
     let mut invalid_public_key = public_key_bytes;
-    invalid_public_key[crypto::mlkem::PUBLIC_KEY_SIZE_1024..].fill(0);
+    invalid_public_key[crypto::mlkem::PUBLIC_KEY_SIZE_1024] = 0x02;
     assert!(matches!(
-        MLKEM1024X25519::public_key_from_bytes(&invalid_public_key),
+        MLKEM1024P384::public_key_from_bytes(&invalid_public_key),
         Err(HpkeError::DeserializeError)
     ));
 
-    // A low-order X25519 ciphertext component is rejected during decapsulation.
-    let (_, mut encapped_key) = MLKEM1024X25519::encap(&public_key).unwrap();
-    encapped_key[crypto::mlkem::CIPHERTEXT_SIZE_1024..].fill(0);
+    // An invalid P-384 ciphertext component is rejected during decapsulation.
+    let (_, mut encapped_key) = MLKEM1024P384::encap(&public_key).unwrap();
+    encapped_key[crypto::mlkem::CIPHERTEXT_SIZE_1024] = 0x02;
     assert!(matches!(
-        MLKEM1024X25519::decap(&encapped_key, &secret_key),
+        MLKEM1024P384::decap(&encapped_key, &secret_key),
         Err(HpkeError::DecapError)
     ));
 }
 
 #[test]
-fn mlkem1024_x25519_pre_shared_key_mode() {
-    let (recipient_secret_key, recipient_public_key) = MLKEM1024X25519::generate_keypair().unwrap();
-    let pre_shared_key = [0x33u8; 32];
-    let pre_shared_key_id = b"mlkem1024-x25519 psk";
-    let mode = Mode::PreSharedKey {
-        pre_shared_key: &pre_shared_key,
-        pre_shared_key_id,
-    };
+fn mlkem1024_x448_constants_and_derivation() {
+    assert_eq!(MLKEM1024X448::HPKE_KEM_ID, 0xFF02);
+    assert_eq!(MLKEM1024X448::SHARED_SECRET_SIZE, 32);
+    assert_eq!(MLKEM1024X448::ENCAPPED_KEY_SIZE, 1624);
+    assert_eq!(MLKEM1024X448::PUBLIC_KEY_SIZE, 1624);
+    assert_eq!(MLKEM1024X448::SECRET_KEY_SIZE, 32);
+    assert_eq!(MLKEM1024X448::RANDOMNESS_SIZE, 88);
 
-    let (encapped_key, mut sender) =
-        crate::new_sender::<MLKEM1024X25519, Shake256, ChaCha20Poly1305>(&mode, &recipient_public_key, b"info")
-            .unwrap();
-    let ciphertext = sender.seal(b"psk message", b"aad").unwrap();
+    let input_keying_material = b"MLKEM1024-X448 derive key pair test";
+    let (secret_key, public_key) = MLKEM1024X448::derive_keypair(input_keying_material).unwrap();
 
-    let mut recipient = crate::new_recipient::<MLKEM1024X25519, Shake256, ChaCha20Poly1305>(
-        &mode,
-        &recipient_secret_key,
-        &encapped_key,
-        b"info",
-    )
-    .unwrap();
-    assert_eq!(recipient.open(&ciphertext, b"aad").unwrap(), b"psk message");
+    let mut seed = [0u8; crypto::mlkem::MLKEM_1024_X448_SEED_SIZE];
+    Shake256::labeled_derive(&mut seed, &[input_keying_material], b"KEM\xff\x02", b"DeriveKeyPair", &[]).unwrap();
+    let (expected_secret_key, expected_public_key) = crypto::mlkem::MlKem1024X448SecretKey::generate_derand(&seed);
+    assert_eq!(secret_key.to_bytes(), expected_secret_key.to_bytes());
+    assert_eq!(public_key, expected_public_key);
+
+    let (secret_key_2, public_key_2) = MLKEM1024X448::derive_keypair(input_keying_material).unwrap();
+    assert_eq!(secret_key.to_bytes(), secret_key_2.to_bytes());
+    assert_eq!(public_key, public_key_2);
+
+    let (secret_key_3, public_key_3) = MLKEM1024X448::derive_keypair(b"other input keying material").unwrap();
+    assert_ne!(secret_key.to_bytes(), secret_key_3.to_bytes());
+    assert_ne!(public_key, public_key_3);
+}
+
+#[test]
+fn mlkem1024_x448_encapsulation_roundtrips() {
+    let (secret_key, public_key) = MLKEM1024X448::generate_keypair().unwrap();
+
+    let (shared_secret, encapped_key) = MLKEM1024X448::encap(&public_key).unwrap();
+    assert_eq!(
+        MLKEM1024X448::decap(&encapped_key, &secret_key).unwrap().as_ref(),
+        shared_secret.as_ref()
+    );
+
+    let randomness = [0x5au8; crypto::mlkem::MLKEM_1024_X448_ENCAPS_RANDOMNESS_SIZE];
+    let (shared_secret, encapped_key) = MLKEM1024X448::encap_deterministic(&public_key, &randomness).unwrap();
+    let (expected_shared_secret, expected_encapped_key) = public_key.encapsulate_derand(&randomness).unwrap();
+    assert_eq!(shared_secret.as_ref(), &expected_shared_secret);
+    assert_eq!(encapped_key, expected_encapped_key);
+    assert_eq!(
+        MLKEM1024X448::decap(&encapped_key, &secret_key).unwrap().as_ref(),
+        shared_secret.as_ref()
+    );
+
+    assert_eq!(
+        MLKEM1024X448::encap_deterministic(&public_key, &[0u8; 87]).err(),
+        Some(HpkeError::DeserializeError)
+    );
+
+    let (ephemeral_secret_key, _) = MLKEM1024X448::generate_keypair().unwrap();
+    let (shared_secret, encapped_key) =
+        MLKEM1024X448::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
+    let (shared_secret_2, encapped_key_2) =
+        MLKEM1024X448::encap_with_ephemeral(&ephemeral_secret_key, &public_key).unwrap();
+    assert_eq!(shared_secret.as_ref(), shared_secret_2.as_ref());
+    assert_eq!(encapped_key, encapped_key_2);
+}
+
+#[test]
+fn mlkem1024_x448_rejects_invalid_encodings() {
+    let (secret_key, public_key) = MLKEM1024X448::generate_keypair().unwrap();
+
+    let mut public_key_bytes = vec![0u8; MLKEM1024X448::PUBLIC_KEY_SIZE];
+    MLKEM1024X448::public_key_to_bytes(&mut public_key_bytes, &public_key).unwrap();
+    assert!(matches!(
+        MLKEM1024X448::public_key_from_bytes(&public_key_bytes[..1623]),
+        Err(HpkeError::DeserializeError)
+    ));
+    assert!(matches!(
+        MLKEM1024X448::public_key_to_bytes(&mut [0u8; 1623], &public_key),
+        Err(HpkeError::DeserializeError)
+    ));
+
+    let mut secret_key_bytes = [0u8; MLKEM1024X448::SECRET_KEY_SIZE];
+    MLKEM1024X448::secret_key_to_bytes(&mut secret_key_bytes, &secret_key).unwrap();
+    assert!(matches!(
+        MLKEM1024X448::secret_key_from_bytes(&secret_key_bytes[..31]),
+        Err(HpkeError::DeserializeError)
+    ));
+
+    assert!(matches!(
+        MLKEM1024X448::encapped_key_from_bytes(&[0u8; 1623]),
+        Err(HpkeError::DeserializeError)
+    ));
+
+    let mut invalid_public_key = public_key_bytes;
+    invalid_public_key[crypto::mlkem::PUBLIC_KEY_SIZE_1024..].fill(0);
+    assert!(matches!(
+        MLKEM1024X448::public_key_from_bytes(&invalid_public_key),
+        Err(HpkeError::DeserializeError)
+    ));
+
+    let (_, mut encapped_key) = MLKEM1024X448::encap(&public_key).unwrap();
+    encapped_key[crypto::mlkem::CIPHERTEXT_SIZE_1024..].fill(0);
+    assert!(matches!(
+        MLKEM1024X448::decap(&encapped_key, &secret_key),
+        Err(HpkeError::DecapError)
+    ));
 }
 
 #[test]
 fn roundtrip_pre_shared_key_mode() {
-    let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
     let pre_shared_key = [0x11u8; 32];
     let pre_shared_key_id = b"psk id";
 
-    let (encapped_key, mut sender) = crate::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let (encapped_key, mut sender) = crate::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::PreSharedKey {
             pre_shared_key: &pre_shared_key,
             pre_shared_key_id,
@@ -695,7 +621,7 @@ fn roundtrip_pre_shared_key_mode() {
     .unwrap();
     let ciphertext = sender.seal(b"psk message", b"").unwrap();
 
-    let mut recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let mut recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::PreSharedKey {
             pre_shared_key: &pre_shared_key,
             pre_shared_key_id,
@@ -709,7 +635,7 @@ fn roundtrip_pre_shared_key_mode() {
 
     // A different pre-shared key must not authenticate.
     let wrong_pre_shared_key = [0x22u8; 32];
-    let mut recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let mut recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::PreSharedKey {
             pre_shared_key: &wrong_pre_shared_key,
             pre_shared_key_id,
@@ -724,10 +650,10 @@ fn roundtrip_pre_shared_key_mode() {
 
 #[test]
 fn empty_pre_shared_key_inputs_are_rejected() {
-    let (_, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (_, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
 
     // Empty pre-shared key.
-    let err = crate::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let err = crate::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::PreSharedKey {
             pre_shared_key: &[],
             pre_shared_key_id: b"id",
@@ -740,7 +666,7 @@ fn empty_pre_shared_key_inputs_are_rejected() {
     assert_eq!(err, HpkeError::ValidationError);
 
     // Empty pre-shared key identifier.
-    let err = crate::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let err = crate::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::PreSharedKey {
             pre_shared_key: &[0x11u8; 32],
             pre_shared_key_id: &[],
@@ -835,9 +761,9 @@ impl Aead for LengthLimitedAead {
 
 #[test]
 fn plaintext_and_ciphertext_length_limits() {
-    let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
     let (encapped_key, mut sender) =
-        crate::new_sender::<X25519HkdfSha256, HkdfSha256, LengthLimitedAead>(&Mode::Base, &recipient_public_key, b"")
+        crate::new_sender::<P521HkdfSha512, HkdfSha512, LengthLimitedAead>(&Mode::Base, &recipient_public_key, b"")
             .unwrap();
 
     // At the limit: accepted.
@@ -845,7 +771,7 @@ fn plaintext_and_ciphertext_length_limits() {
     // Over the limit: rejected before encryption.
     assert_eq!(sender.seal(&[0u8; 9], b""), Err(HpkeError::MessageLimitReached));
 
-    let mut recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, LengthLimitedAead>(
+    let mut recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, LengthLimitedAead>(
         &Mode::Base,
         &recipient_secret_key,
         &encapped_key,
@@ -859,15 +785,15 @@ fn plaintext_and_ciphertext_length_limits() {
 
 #[test]
 fn export_only_suite() {
-    let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
     let (encapped_key, sender) =
-        crate::new_sender::<X25519HkdfSha256, HkdfSha256, ExportOnly>(&Mode::Base, &recipient_public_key, b"info")
+        crate::new_sender::<P521HkdfSha512, HkdfSha512, ExportOnly>(&Mode::Base, &recipient_public_key, b"info")
             .unwrap();
 
     let mut sent = [0u8; 64];
     sender.export(&mut sent, b"exporter context").unwrap();
 
-    let recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, ExportOnly>(
+    let recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, ExportOnly>(
         &Mode::Base,
         &recipient_secret_key,
         &encapped_key,
@@ -893,10 +819,10 @@ fn export_only_suite() {
 
 #[test]
 fn export_output_too_long() {
-    let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
     let (encapped_key, sender) =
-        crate::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
-    let recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+        crate::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
+    let recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::Base,
         &recipient_secret_key,
         &encapped_key,
@@ -904,23 +830,23 @@ fn export_output_too_long() {
     )
     .unwrap();
 
-    // HKDF-SHA256 can produce at most 255 * 32 bytes.
-    let mut out = vec![0u8; 255 * 32 + 1];
+    // HKDF-SHA512 can produce at most 255 * 64 bytes.
+    let mut out = vec![0u8; 255 * 64 + 1];
     assert_eq!(sender.export(&mut out, b""), Err(HpkeError::KdfOutputTooLong));
     assert_eq!(recipient.export(&mut out, b""), Err(HpkeError::KdfOutputTooLong));
 }
 
 #[test]
 fn tampered_ciphertext_is_rejected() {
-    let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
+    let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
     let (encapped_key, mut sender) =
-        crate::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
+        crate::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
     let mut ciphertext = sender.seal(b"secret", b"").unwrap();
 
     let last = ciphertext.len() - 1;
     ciphertext[last] ^= 0x01;
 
-    let mut recipient = crate::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+    let mut recipient = crate::new_recipient::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
         &Mode::Base,
         &recipient_secret_key,
         &encapped_key,
@@ -943,9 +869,7 @@ fn key_serialization_roundtrips() {
         K::secret_key_to_bytes(&mut secret_key_bytes, &secret_key).unwrap();
         let deserialized_secret_key = K::secret_key_from_bytes(&secret_key_bytes).unwrap();
 
-        // Serializing a deserialized key reproduces the original bytes. For
-        // X25519 this is a verbatim copy: draft-ietf-hpke-hpke-05 Section 7.1.2
-        // does not clamp private keys.
+        // Serializing a deserialized key reproduces the original bytes.
         let mut reencoded_secret_key = vec![0u8; K::SECRET_KEY_SIZE];
         K::secret_key_to_bytes(&mut reencoded_secret_key, &deserialized_secret_key).unwrap();
         assert_eq!(secret_key_bytes, reencoded_secret_key);
@@ -965,11 +889,10 @@ fn key_serialization_roundtrips() {
         );
     }
 
-    roundtrip::<X25519HkdfSha256>();
-    roundtrip::<P256HkdfSha256>();
     roundtrip::<P521HkdfSha512>();
     roundtrip::<MLKEM768X25519>();
-    roundtrip::<MLKEM1024X25519>();
+    roundtrip::<MLKEM1024P384>();
+    roundtrip::<MLKEM1024X448>();
 }
 
 #[test]
@@ -1012,17 +935,6 @@ fn kdf_labeled_derivations() {
 }
 
 #[test]
-fn p256_rejects_compressed_public_key() {
-    let (_, public_key) = P256HkdfSha256::generate_keypair().unwrap();
-    let compressed = public_key.to_compressed_bytes();
-    assert_eq!(compressed.len(), 33);
-    assert_eq!(
-        P256HkdfSha256::public_key_from_bytes(&compressed),
-        Err(HpkeError::DeserializeError)
-    );
-}
-
-#[test]
 fn shake256_labeled_derive() {
     let suite_id = b"HPKE\x64\x7a\x00\x11\x00\x03";
 
@@ -1058,64 +970,6 @@ fn shake256_export_output_too_long() {
     let (encapped_key, sender) =
         crate::new_sender::<MLKEM768X25519, Shake256, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
     let recipient = crate::new_recipient::<MLKEM768X25519, Shake256, Aes256Gcm>(
-        &Mode::Base,
-        &recipient_secret_key,
-        &encapped_key,
-        b"",
-    )
-    .unwrap();
-
-    // A single-stage KDF can produce at most 2^16 - 1 bytes.
-    let mut out = vec![0u8; 1 << 16];
-    assert_eq!(sender.export(&mut out, b""), Err(HpkeError::KdfOutputTooLong));
-    assert_eq!(recipient.export(&mut out, b""), Err(HpkeError::KdfOutputTooLong));
-}
-
-#[test]
-fn blake3_labeled_derive() {
-    // The unofficial stdx identifier is encoded in the suite id.
-    assert_eq!(Blake3::HPKE_KDF_ID, 0xFF01);
-
-    let suite_id = b"HPKE\x64\x7a\xff\x01\x00\x03";
-
-    // Deterministic, non-degenerate output of the requested length.
-    let mut a = [0u8; 32];
-    let mut b = [0u8; 32];
-    Blake3::labeled_derive(&mut a, &[b"ikm"], suite_id, b"label", &[b"info"]).unwrap();
-    Blake3::labeled_derive(&mut b, &[b"ikm"], suite_id, b"label", &[b"info"]).unwrap();
-    assert_eq!(a, b);
-    assert_ne!(a, [0u8; 32]);
-
-    // Splitting an input across parts matches the concatenation.
-    let mut c = [0u8; 32];
-    Blake3::labeled_derive(&mut c, &[b"i", b"km"], suite_id, b"label", &[b"info"]).unwrap();
-    assert_eq!(a, c);
-
-    // A different label changes the output.
-    let mut d = [0u8; 32];
-    Blake3::labeled_derive(&mut d, &[b"ikm"], suite_id, b"other", &[b"info"]).unwrap();
-    assert_ne!(a, d);
-
-    // The XOF can produce more than the 32-byte output size. The requested length is
-    // part of the labeled input, so this is unrelated to the 32-byte `a`.
-    let mut long = [0u8; 64];
-    Blake3::labeled_derive(&mut long, &[b"ikm"], suite_id, b"label", &[b"info"]).unwrap();
-    assert_ne!(long, [0u8; 64]);
-
-    // Output larger than 2^16 - 1 bytes is rejected.
-    let mut too_long = vec![0u8; 1 << 16];
-    assert_eq!(
-        Blake3::labeled_derive(&mut too_long, &[b"ikm"], suite_id, b"label", &[]),
-        Err(HpkeError::KdfOutputTooLong)
-    );
-}
-
-#[test]
-fn blake3_export_output_too_long() {
-    let (recipient_secret_key, recipient_public_key) = MLKEM768X25519::generate_keypair().unwrap();
-    let (encapped_key, sender) =
-        crate::new_sender::<MLKEM768X25519, Blake3, Aes256Gcm>(&Mode::Base, &recipient_public_key, b"").unwrap();
-    let recipient = crate::new_recipient::<MLKEM768X25519, Blake3, Aes256Gcm>(
         &Mode::Base,
         &recipient_secret_key,
         &encapped_key,
