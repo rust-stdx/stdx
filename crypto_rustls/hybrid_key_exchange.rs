@@ -6,8 +6,11 @@
 //! concatenated (in the order dictated by [`Layout`]) into the input keying
 //! material for the TLS 1.3 key schedule.
 //!
-//! This mirrors the construction standardized for `X25519MLKEM768` in
-//! draft-ietf-tls-ecdhe-mlkem.
+//! This mirrors the PQ/T hybrid constructions standardized in RFC 10024
+//! within the framework of RFC 9954. `X25519MLKEM768` places the post-quantum
+//! component first for historical reasons, `SecP384r1MLKEM1024` follows the
+//! usual convention of placing the classical component first, and
+//! `MLKEM1024X448` follows the draft's PQ-first layout.
 
 use rustls::{
     Error, NamedGroup, PeerMisbehaved, ProtocolVersion,
@@ -142,8 +145,8 @@ pub(crate) struct Layout {
     pub(crate) post_quantum_server_share_len: usize,
     /// Whether the post-quantum component comes first in shares and secrets.
     ///
-    /// `X25519MLKEM768` places the post-quantum component first;
-    /// `SECP256R1MLKEM768` places the classical component first.
+    /// `X25519MLKEM768` and `MLKEM1024X448` place the post-quantum component
+    /// first; `SecP384r1MLKEM1024` places the classical component first.
     pub(crate) post_quantum_first: bool,
 }
 

@@ -66,6 +66,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         vec![
             SignatureScheme::ECDSA_NISTP256_SHA256,
             SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
             SignatureScheme::ED25519,
             SignatureScheme::RSA_PSS_SHA256,
             SignatureScheme::RSA_PSS_SHA384,
@@ -73,38 +74,49 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             SignatureScheme::RSA_PKCS1_SHA256,
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ML_DSA_44,
+            SignatureScheme::ML_DSA_65,
+            SignatureScheme::ML_DSA_87,
         ]
     }
 }
 
-fn ed25519_key() -> PrivateKeyDer<'static> {
-    let key = crypto::curve25519::ed25519::SecretKey::generate().unwrap();
-    let der = crypto::encoding::pkcs8::encode_ed25519_pkcs8_der(&key).to_vec();
+fn p384_key() -> PrivateKeyDer<'static> {
+    let key = crypto::p384::SecretKey::generate().unwrap();
+    let der = crypto::encoding::pkcs8::encode_p384_pkcs8_der(&key).to_vec();
     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))
 }
 
-fn p256_key() -> PrivateKeyDer<'static> {
-    let key = crypto::p256::SecretKey::generate().unwrap();
-    let der = crypto::encoding::pkcs8::encode_p256_pkcs8_der(&key).unwrap().to_vec();
+fn p521_key() -> PrivateKeyDer<'static> {
+    let key = crypto::p521::SecretKey::generate().unwrap();
+    let der = crypto::encoding::pkcs8::encode_p521_pkcs8_der(&key).to_vec();
     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))
 }
 
 fn configs(provider: CryptoProvider, key: PrivateKeyDer<'static>) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+    configs_with(provider.clone(), provider, key)
+}
+
+fn configs_with(
+    client_provider: CryptoProvider,
+    server_provider: CryptoProvider,
+    key: PrivateKeyDer<'static>,
+) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
     let certs = vec![CertificateDer::from(vec![0x30, 0x00])];
 
     // `with_single_cert` would validate that the certificate's public key
     // matches the private key. These tests use a dummy certificate (the client
     // verifier accepts anything), so build the `CertifiedKey` directly.
-    let signing_key = provider.key_provider.load_private_key(key).unwrap();
+    let signing_key = server_provider.key_provider.load_private_key(key).unwrap();
     let certified = CertifiedKey::new(certs, signing_key);
 
-    let server = ServerConfig::builder_with_provider(Arc::new(provider.clone()))
+    let server = ServerConfig::builder_with_provider(Arc::new(server_provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
 
-    let client = ClientConfig::builder_with_provider(Arc::new(provider))
+    let client = ClientConfig::builder_with_provider(Arc::new(client_provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -112,6 +124,22 @@ fn configs(provider: CryptoProvider, key: PrivateKeyDer<'static>) -> (Arc<Client
         .with_no_client_auth();
 
     (Arc::new(client), Arc::new(server))
+}
+
+fn provider_with_only(group: u16) -> CryptoProvider {
+    let mut provider = crypto_rustls::default_provider();
+    provider
+        .kx_groups
+        .retain(|candidate| u16::from(candidate.name()) == group);
+    provider
+}
+
+fn provider_with_groups(groups: &[u16]) -> CryptoProvider {
+    let mut provider = crypto_rustls::default_provider();
+    provider
+        .kx_groups
+        .retain(|candidate| groups.contains(&u16::from(candidate.name())));
+    provider
 }
 
 /// Runs a full handshake plus one application-data exchange, returning the
@@ -150,29 +178,26 @@ fn run_handshake(
 
 #[test]
 fn negotiates_post_quantum_hybrid_by_default() {
-    let (client, server) = configs(crypto_rustls::default_provider(), ed25519_key());
+    let (client, server) = configs(crypto_rustls::default_provider(), p384_key());
     let (group, suite) = run_handshake(client, server);
 
     assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
     assert!(matches!(
         suite,
-        CipherSuite::TLS13_AES_128_GCM_SHA256
-            | CipherSuite::TLS13_AES_256_GCM_SHA384
-            | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        CipherSuite::TLS13_AES_256_GCM_SHA384 | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
     ));
 }
 
 #[test]
 fn every_cipher_suite_handshakes() {
     for suite in [
-        CipherSuite::TLS13_AES_128_GCM_SHA256,
         CipherSuite::TLS13_AES_256_GCM_SHA384,
         CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
     ] {
         let mut provider = crypto_rustls::default_provider();
         provider.cipher_suites.retain(|candidate| candidate.suite() == suite);
 
-        let (client, server) = configs(provider, ed25519_key());
+        let (client, server) = configs(provider, p384_key());
         let (group, negotiated) = run_handshake(client, server);
 
         assert_eq!(negotiated, suite);
@@ -181,20 +206,105 @@ fn every_cipher_suite_handshakes() {
 }
 
 #[test]
-fn falls_back_to_classical_x25519() {
-    let mut provider = crypto_rustls::default_provider();
-    provider
-        .kx_groups
-        .retain(|group| group.name() != NamedGroup::X25519MLKEM768);
-
-    let (client, server) = configs(provider, ed25519_key());
-    let (group, _) = run_handshake(client, server);
-    assert_eq!(group, Some(NamedGroup::X25519));
+fn offers_pq_hybrids_then_x448_then_p521_fallback() {
+    let provider = crypto_rustls::default_provider();
+    let groups: Vec<u16> = provider.kx_groups.iter().map(|group| u16::from(group.name())).collect();
+    assert_eq!(groups, [0x11ec, 0x11ed, 0x11ef, 0x001e, 0x0019]);
 }
 
 #[test]
-fn serves_with_ecdsa_p256_key() {
-    let (client, server) = configs(crypto_rustls::default_provider(), p256_key());
+fn negotiates_secp384r1_mlkem1024_when_only_offered() {
+    let mut provider = crypto_rustls::default_provider();
+    provider.kx_groups.retain(|group| u16::from(group.name()) == 0x11ed);
+
+    let (client, server) = configs(provider, p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group.map(u16::from), Some(0x11ed));
+}
+
+#[test]
+fn negotiates_mlkem1024_x448_when_only_offered() {
+    let mut provider = crypto_rustls::default_provider();
+    provider.kx_groups.retain(|group| u16::from(group.name()) == 0x11ef);
+
+    let (client, server) = configs(provider, p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group.map(u16::from), Some(0x11ef));
+}
+
+#[test]
+fn negotiates_x448_when_only_offered() {
+    let (client, server) = configs(provider_with_only(0x001e), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::X448));
+}
+
+#[test]
+fn prefers_x448_over_p521_when_both_offered() {
+    let (client, server) = configs_with(
+        crypto_rustls::default_provider(),
+        provider_with_groups(&[0x001e, 0x0019]),
+        p384_key(),
+    );
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::X448));
+}
+
+#[test]
+fn falls_back_to_classical_x448_with_default_client() {
+    // The default client sends an X25519MLKEM768 key share, but advertises
+    // X448 too. A server that supports only X448 must trigger a
+    // HelloRetryRequest and complete the handshake with classical ECDHE.
+    let (client, server) = configs_with(crypto_rustls::default_provider(), provider_with_only(0x001e), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::X448));
+}
+
+#[test]
+fn falls_back_to_classical_x448_with_default_server() {
+    // The default server prefers the post-quantum hybrids, but a client that
+    // offers only X448 must still be able to connect.
+    let (client, server) = configs_with(provider_with_only(0x001e), crypto_rustls::default_provider(), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::X448));
+}
+
+#[test]
+fn negotiates_classical_p521_when_only_offered() {
+    let (client, server) = configs(provider_with_only(0x0019), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group.map(u16::from), Some(0x0019));
+}
+
+#[test]
+fn falls_back_to_classical_p521_with_default_client() {
+    // The default client sends an X25519MLKEM768 key share, but advertises
+    // P-521 too. A server that supports only P-521 must trigger a
+    // HelloRetryRequest and complete the handshake with classical ECDHE.
+    let (client, server) = configs_with(crypto_rustls::default_provider(), provider_with_only(0x0019), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::secp521r1));
+}
+
+#[test]
+fn falls_back_to_classical_p521_with_default_server() {
+    // The default server prefers the post-quantum hybrids, but a client that
+    // offers only P-521 must still be able to connect.
+    let (client, server) = configs_with(provider_with_only(0x0019), crypto_rustls::default_provider(), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::secp521r1));
+}
+
+#[test]
+fn serves_with_ecdsa_p384_key() {
+    let (client, server) = configs(crypto_rustls::default_provider(), p384_key());
+    let (group, _) = run_handshake(client, server);
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+}
+
+#[test]
+fn serves_with_ecdsa_p521_key() {
+    let (client, server) = configs(crypto_rustls::default_provider(), p521_key());
     let (group, _) = run_handshake(client, server);
     assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
 }
@@ -232,8 +342,6 @@ fn full_post_quantum_handshake_with_mldsa_certificate() {
     assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
     assert!(matches!(
         suite,
-        CipherSuite::TLS13_AES_128_GCM_SHA256
-            | CipherSuite::TLS13_AES_256_GCM_SHA384
-            | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        CipherSuite::TLS13_AES_256_GCM_SHA384 | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
     ));
 }

@@ -1,7 +1,9 @@
 //! TLS 1.3 cipher suites for this provider.
 //!
-//! The three mandatory TLS 1.3 suites are offered, in priority order:
-//! AES-256-GCM, ChaCha20-Poly1305 and AES-128-GCM.
+//! Two 256-bit suites are offered, in priority order: AES-256-GCM and
+//! ChaCha20-Poly1305. `TLS_AES_128_GCM_SHA256` is retained for QUIC Initial
+//! keys (RFC 9001 §5.2) and for callers that explicitly opt in, but it is not
+//! offered by [`default_provider`](crate::default_provider).
 
 use rustls::{
     CipherSuite, SupportedCipherSuite, Tls13CipherSuite,
@@ -10,14 +12,14 @@ use rustls::{
 
 use crate::{aead, hash, hmac, quic};
 
-/// All cipher suites supported by this provider, in preference order.
-pub(crate) static ALL_CIPHER_SUITES: &[SupportedCipherSuite] = &[
-    TLS13_AES_256_GCM_SHA384,
-    TLS13_CHACHA20_POLY1305_SHA256,
-    TLS13_AES_128_GCM_SHA256,
-];
+/// All cipher suites offered by this provider, in preference order.
+pub(crate) static ALL_CIPHER_SUITES: &[SupportedCipherSuite] =
+    &[TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256];
 
 /// `TLS_AES_128_GCM_SHA256`.
+///
+/// Not offered for TLS records by [`default_provider`](crate::default_provider);
+/// retained for QUIC Initial keys and for callers that explicitly opt in.
 pub(crate) static TLS13_AES_128_GCM_SHA256: SupportedCipherSuite = SupportedCipherSuite::Tls13(&Tls13CipherSuite {
     common: CipherSuiteCommon {
         suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
@@ -55,3 +57,73 @@ pub(crate) static TLS13_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
         aead_alg: &aead::ChaCha20Poly1305,
         quic: Some(&quic::CHACHA20_POLY1305),
     });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suite(suite: &SupportedCipherSuite) -> &Tls13CipherSuite {
+        match suite {
+            SupportedCipherSuite::Tls13(suite) => suite,
+        }
+    }
+
+    #[test]
+    fn suite_order_and_code_points() {
+        let offered: Vec<CipherSuite> = ALL_CIPHER_SUITES.iter().map(|suite| suite.suite()).collect();
+        assert_eq!(
+            offered,
+            [
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
+
+        assert_eq!(u16::from(CipherSuite::TLS13_AES_128_GCM_SHA256), 0x1301);
+        assert_eq!(u16::from(CipherSuite::TLS13_AES_256_GCM_SHA384), 0x1302);
+        assert_eq!(u16::from(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256), 0x1303);
+    }
+
+    #[test]
+    fn aes_128_is_not_offered() {
+        let offered: Vec<CipherSuite> = ALL_CIPHER_SUITES.iter().map(|suite| suite.suite()).collect();
+        assert!(!offered.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
+    }
+
+    #[test]
+    fn quic_initial_suite_is_aes_128_even_when_not_offered() {
+        let offered: Vec<CipherSuite> = ALL_CIPHER_SUITES.iter().map(|suite| suite.suite()).collect();
+        assert!(!offered.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
+
+        let suite = crate::quic_initial_suite();
+        assert_eq!(suite.suite.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
+    }
+
+    #[test]
+    fn suite_parameters_match_rfc8446() {
+        let aes128 = suite(&TLS13_AES_128_GCM_SHA256);
+        assert_eq!(aes128.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
+        assert_eq!(aes128.common.hash_provider.output_len(), 32);
+        assert_eq!(aes128.aead_alg.key_len(), 16);
+        assert!(aes128.quic.is_some());
+
+        let aes256 = suite(&TLS13_AES_256_GCM_SHA384);
+        assert_eq!(aes256.common.suite, CipherSuite::TLS13_AES_256_GCM_SHA384);
+        assert_eq!(aes256.common.hash_provider.output_len(), 48);
+        assert_eq!(aes256.aead_alg.key_len(), 32);
+        assert!(aes256.quic.is_some());
+
+        let chacha = suite(&TLS13_CHACHA20_POLY1305_SHA256);
+        assert_eq!(chacha.common.suite, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        assert_eq!(chacha.common.hash_provider.output_len(), 32);
+        assert_eq!(chacha.aead_alg.key_len(), 32);
+        assert!(chacha.quic.is_some());
+    }
+
+    #[test]
+    fn confidentiality_limits_match_policy() {
+        assert_eq!(suite(&TLS13_AES_128_GCM_SHA256).common.confidentiality_limit, 1 << 24);
+        assert_eq!(suite(&TLS13_AES_256_GCM_SHA384).common.confidentiality_limit, 1 << 24);
+        assert_eq!(suite(&TLS13_CHACHA20_POLY1305_SHA256).common.confidentiality_limit, u64::MAX);
+    }
+}

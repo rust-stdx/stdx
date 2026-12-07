@@ -20,7 +20,9 @@ random = { path = "../random", default-features = false, features = ["system"] }
 rustls = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
 hex = { path = "../hex" }
+json = { path = "../json", features = ["derive"] }
 
 rustls = { workspace = true, features = ["std"] }

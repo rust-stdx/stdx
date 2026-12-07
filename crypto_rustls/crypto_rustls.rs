@@ -8,15 +8,24 @@
 //!
 //! # Supported algorithms
 //!
-//! * TLS 1.3 cipher suites: `TLS_AES_128_GCM_SHA256`,
-//!   `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
+//! * TLS 1.3 cipher suites: `TLS_AES_256_GCM_SHA384` and
+//!   `TLS_CHACHA20_POLY1305_SHA256`. `TLS_AES_128_GCM_SHA256` is deliberately
+//!   not offered; see [Limitations](#limitations).
 //! * Key exchange: `X25519MLKEM768` (post-quantum hybrid, preferred),
-//!   `X25519`, `secp256r1` and `secp384r1`.
-//! * Signature verification: ECDSA P-256/P-384, Ed25519, RSA PKCS#1 v1.5 and
-//!   PSS, and ML-DSA-44/65/87 (FIPS 204).
-//! * Signing (for serving TLS or client certificates): ECDSA P-256/P-384,
-//!   Ed25519 and ML-DSA-44/65/87. RSA private keys are not supported.
-//! * QUIC (RFC 9001) packet protection for all three cipher suites.
+//!   `SecP384r1MLKEM1024` (post-quantum hybrid, both standardized in RFC
+//!   10024), `MLKEM1024X448` (draft
+//!   `draft-preussmattsson-tls-mlkem1024-x448-01`), `X448` (RFC 7748,
+//!   classical fallback), and `secp521r1` (NIST P-521, classical fallback
+//!   offered last).
+//! * Signature verification: ECDSA P-256/P-384/P-521, Ed25519, RSA PKCS#1 v1.5
+//!   and PSS, ML-DSA-44/65/87 (FIPS 204), and the composite
+//!   ML-DSA-87+Ed448+SHAKE256, ML-DSA-87+ECDSA-P384+SHA512 and
+//!   ML-DSA-87+ECDSA-P521+SHA512 schemes (RFC 10073, X.509 only).
+//! * Signing (for serving TLS or client certificates): ECDSA P-384/P-521 and
+//!   ML-DSA-44/65/87. P-256, RSA and Ed25519 private keys are not supported
+//!   for signing.
+//! * QUIC (RFC 9001) packet protection for both offered cipher suites, plus
+//!   AES-128-GCM for Initial packets.
 //!
 //! ML-DSA is supported in the "pure" mode required by RFC 9881 and the TLS 1.3
 //! ML-DSA profile (empty FIPS 204 context). Private keys must be in the RFC
@@ -25,10 +34,29 @@
 //! plus expanded key) is accepted.
 //!
 //! The `X25519MLKEM768` hybrid is offered first, so a post-quantum key share is
-//! sent by default in the ClientHello, while classical groups remain available
-//! for peers that do not support it. Encapsulation keys received from a peer
-//! are validated per FIPS 203 section 7.2 (modulus check); a malformed key
-//! share is rejected as `PeerMisbehaved::InvalidKeyShare`.
+//! sent by default in the ClientHello. The three hybrids are preferred; the
+//! classical `X448` group is offered next, and `secp521r1` is offered last, so
+//! peers that support at least one hybrid use post-quantum key agreement, while
+//! peers that support only X448 or P-521 can still connect with classical
+//! ECDHE. Deployments that require post-quantum key exchange should remove both
+//! classical groups from the provider's `kx_groups`.
+//! Encapsulation keys received from a peer are validated per FIPS 203 section
+//! 7.2 (modulus check); a malformed key share is rejected as
+//! `PeerMisbehaved::InvalidKeyShare`.
+//!
+//! `MLKEM1024X448` is defined by an individual Informational draft, not an RFC,
+//! and is not on the IETF Recommended list. It is offered after the
+//! standardized hybrids and is not sent as the default key share.
+//!
+//! # P-521 browser compatibility
+//!
+//! P-521 is standardized in RFC 8446 (`ecdsa_secp521r1_sha512`, code point
+//! `0x0603`) and is supported by Firefox. Chrome and Edge (BoringSSL) do not
+//! advertise that signature scheme for certificate verification as of
+//! December 2026, so a P-521 server certificate fails the handshake in those
+//! browsers. They also do not advertise `secp521r1` in `supported_groups`.
+//! Prefer P-384 for public web deployments; use P-521 only for internal or
+//! non-browser peers.
 //!
 //! RSA PKCS#1 v1.5 certificates are accepted both with the customary `NULL`
 //! `AlgorithmIdentifier` parameters and with the parameters absent (RFC 4055
@@ -37,13 +65,38 @@
 //! # Limitations
 //!
 //! * TLS 1.2 is not supported. Only TLS 1.3 cipher suites are provided.
+//! * Only the 256-bit `TLS_AES_256_GCM_SHA384` and
+//!   `TLS_CHACHA20_POLY1305_SHA256` suites are offered for TLS records.
+//!   `TLS_AES_128_GCM_SHA256` is deliberately not offered, so peers that only
+//!   support it cannot connect. This deviates from RFC 9846 section 9.1, which
+//!   requires TLS implementations to implement AES-128-GCM. AES-128-GCM is
+//!   still used for QUIC Initial packet protection (RFC 9001 section 5.2).
+//! * Rustls servers honor the client's cipher-suite order by default. Firefox
+//!   and Go list AES-128 first and ChaCha20 second, so they negotiate ChaCha20
+//!   with this provider unless `ServerConfig::ignore_client_order` is set to
+//!   `true`. Set it to prefer AES-256 on servers.
+//! * Only the `X25519MLKEM768`, `SecP384r1MLKEM1024` and `MLKEM1024X448`
+//!   hybrids, plus the classical `X448` and `secp521r1` fallbacks, are offered.
+//!   The classical groups are last and are only selected when the peer supports
+//!   none of the hybrids; between them, X448 is preferred over P-521.
+//!   `MLKEM1024X448` is draft-only and has no OpenSSL interop as of December
+//!   2026.
+//! * Composite ML-DSA-87+Ed448+SHAKE256 and the ML-DSA-87 ECDSA P-384/P-521
+//!   composites are available for X.509 certificate verification but cannot be
+//!   negotiated for a TLS handshake: the TLS draft still assigns them `TBD8`,
+//!   `TBD4` and `TBD5`. There are no composite signing key providers for the
+//!   same reason.
 //! * RSA signing is not supported. The [`crypto`] crate implements RSA
 //!   verification only, so a TLS server (or a client using client
-//!   authentication) must use an ECDSA P-256/P-384, Ed25519 or ML-DSA private
-//!   key. RSA-signed certificate chains are still verified normally.
+//!   authentication) must use an ECDSA P-384/P-521 or ML-DSA private key.
+//!   RSA-signed certificate chains are still verified normally.
+//! * P-256 and Ed25519 signing are not supported. P-256 and Ed25519
+//!   certificates and handshake signatures are still verified, but their
+//!   private keys are rejected when loading a server or client-authentication
+//!   key. The minimum signing curve is P-384.
 //! * The curve implementations bind each curve to a single hash (P-256 with
-//!   SHA-256, P-384 with SHA-384), so the uncommon cross combinations are not
-//!   registered.
+//!   SHA-256, P-384 with SHA-384, P-521 with SHA-512), so the uncommon cross
+//!   combinations are not registered.
 //!
 //! # Usage
 //!
@@ -78,7 +131,13 @@ use rustls::crypto::CryptoProvider;
 /// `ServerConfig::builder_with_provider()`.
 ///
 /// The provider offers only TLS 1.3, prefers the `X25519MLKEM768`
-/// post-quantum hybrid key exchange, and supports QUIC.
+/// post-quantum hybrid key exchange (with classical `X448` and `secp521r1`
+/// fallbacks), and supports QUIC.
+///
+/// TLS records use `TLS_AES_256_GCM_SHA384` and
+/// `TLS_CHACHA20_POLY1305_SHA256`. `TLS_AES_128_GCM_SHA256` is not offered;
+/// QUIC Initial keys still use AES-128-GCM as required by RFC 9001, through
+/// [`quic_initial_suite`].
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: ciphersuites::ALL_CIPHER_SUITES.to_vec(),
@@ -89,11 +148,24 @@ pub fn default_provider() -> CryptoProvider {
     }
 }
 
+/// The QUIC Initial packet-protection suite.
+///
+/// RFC 9001 section 5.2 fixes Initial keys to AES-128-GCM, independently of the
+/// TLS cipher suites offered by [`default_provider`]. QUIC users must use this
+/// suite for Initial keys even though AES-128-GCM is not offered for TLS
+/// records.
+pub fn quic_initial_suite() -> rustls::quic::Suite {
+    ciphersuites::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .and_then(|suite| suite.quic_suite())
+        .expect("AES-128-GCM is available for QUIC Initial keys")
+}
+
 /// Installs [`default_provider`] as the process-default rustls
 /// [`CryptoProvider`].
 ///
-/// This is the intended entry point when `rustls` (or `reqwest`) is compiled
-/// without a built-in cryptography provider, such as when using reqwest's
+/// This is the intended entry point when `rustls` (or `httpx`) is compiled
+/// without a built-in cryptography provider, such as when using httpx's
 /// `rustls-no-provider` feature. Call it once before building any rustls
 /// configuration.
 ///

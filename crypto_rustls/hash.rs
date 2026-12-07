@@ -119,6 +119,42 @@ mod tests {
     }
 
     #[test]
+    fn sha256_million_a_vector() {
+        // FIPS 180-4 / NIST CAVP long-message vector.
+        let expected = hex::decode("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0").unwrap();
+        let data = vec![b'a'; 1_000_000];
+
+        assert_eq!(Sha256.hash(&data).as_ref(), expected);
+
+        // The same vector through the incremental context, in chunks that
+        // cross SHA-256's 64-byte block boundary.
+        let mut ctx = Sha256.start();
+        for chunk in data.chunks(4_096) {
+            ctx.update(chunk);
+        }
+        assert_eq!(ctx.finish().as_ref(), expected);
+    }
+
+    #[test]
+    fn sha384_million_a_vector() {
+        // FIPS 180-4 / NIST CAVP long-message vector.
+        let expected = hex::decode(
+            "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b\
+             07b8b3dc38ecc4ebae97ddd87f3d8985",
+        )
+        .unwrap();
+        let data = vec![b'a'; 1_000_000];
+
+        assert_eq!(Sha384.hash(&data).as_ref(), expected);
+
+        let mut ctx = Sha384.start();
+        for chunk in data.chunks(4_096) {
+            ctx.update(chunk);
+        }
+        assert_eq!(ctx.finish().as_ref(), expected);
+    }
+
+    #[test]
     fn incremental_matches_one_shot() {
         let data = b"hello incremental world";
         let mut ctx = Sha256.start();
