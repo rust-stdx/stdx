@@ -32,6 +32,12 @@
 //! # }
 //! ```
 //!
+//! # Public resolver presets
+//!
+//! [`ResolverConfig::cloudflare`], [`ResolverConfig::google`],
+//! [`ResolverConfig::quad9`], and [`ResolverConfig::nextdns`] provide
+//! ready-made configurations for popular public resolvers.
+//!
 //! # Features
 //!
 //! - `system-config` (default): reads `/etc/resolv.conf` and `/etc/hosts` on

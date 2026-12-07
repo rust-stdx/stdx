@@ -134,6 +134,43 @@ impl ResolverConfig {
             NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001))),
         ])
     }
+
+    /// Returns Google Public DNS servers, which apply no filtering.
+    pub fn google() -> Self {
+        ResolverConfig::new(vec![
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844))),
+        ])
+    }
+
+    /// Returns Quad9's public DNS servers.
+    ///
+    /// These are the standard Quad9 addresses, which block domains flagged by
+    /// Quad9's threat-intelligence partners.
+    pub fn quad9() -> Self {
+        ResolverConfig::new(vec![
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))),
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(149, 112, 112, 112))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 9))),
+        ])
+    }
+
+    /// Returns NextDNS's public anycast DNS servers.
+    ///
+    /// These unconfigured addresses resolve without filtering. To apply a
+    /// NextDNS configuration, build a [`NameServer`] for the configuration's
+    /// own address or DoH endpoint instead.
+    pub fn nextdns() -> Self {
+        ResolverConfig::new(vec![
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(45, 90, 28, 0))),
+            NameServer::udp(IpAddr::V4(Ipv4Addr::new(45, 90, 30, 0))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2a07, 0xa8c0, 0, 0, 0, 0, 0, 0))),
+            NameServer::udp(IpAddr::V6(Ipv6Addr::new(0x2a07, 0xa8c1, 0, 0, 0, 0, 0, 0))),
+        ])
+    }
 }
 
 /// How `lookup_ip` queries address families.
@@ -226,5 +263,53 @@ impl Default for ResolverOptions {
             ip_strategy: IpStrategy::Ipv4AndIpv6,
             cache: CacheConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_udp_preset(config: ResolverConfig, expected: [&str; 4]) {
+        assert!(config.search.is_empty());
+        assert_eq!(config.name_servers.len(), expected.len());
+        for (server, expected) in config.name_servers.iter().zip(expected) {
+            assert_eq!(server.address, expected.parse::<IpAddr>().unwrap());
+            assert_eq!(server.port, 53);
+            assert_eq!(server.scope_id, None);
+            assert_eq!(server.protocol, NameServerProtocol::Udp);
+        }
+    }
+
+    #[test]
+    fn cloudflare_preset() {
+        assert_udp_preset(
+            ResolverConfig::cloudflare(),
+            ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"],
+        );
+    }
+
+    #[test]
+    fn google_preset() {
+        assert_udp_preset(
+            ResolverConfig::google(),
+            ["8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"],
+        );
+    }
+
+    #[test]
+    fn quad9_preset() {
+        assert_udp_preset(
+            ResolverConfig::quad9(),
+            ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"],
+        );
+    }
+
+    #[test]
+    fn nextdns_preset() {
+        assert_udp_preset(
+            ResolverConfig::nextdns(),
+            ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"],
+        );
     }
 }
