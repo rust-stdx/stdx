@@ -1,0 +1,44 @@
+[package]
+name = "dns"
+version = "0.1.0"
+description = "A small async DNS stub resolver with UDP, TCP, and pluggable DNS-over-HTTPS transports."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./dns.rs"
+
+[features]
+default = ["system-config"]
+system-config = []
+# Hidden helpers for the fuzz targets; not part of the stable API.
+fuzzing = []
+
+[dependencies]
+small_collections = { path = "../small_collections" }
+singleflight = { path = "../singleflight" }
+thiserror = { path = "../thiserror" }
+
+bytes = { workspace = true }
+hickory-proto = { workspace = true, features = ["std"] }
+moka = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+alloc_counter = { path = "../alloc_counter" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, features = ["std"] }
