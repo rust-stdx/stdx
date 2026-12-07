@@ -257,8 +257,9 @@ fn conformance_sign_and_ecdsa_eddsa() {
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if name.contains("448") || name.starts_with("ecdsa-04") {
-            // Ed448 and cross-curve SHA-512 ECDSA are outside the crypto crate's
-            // supported key/algorithm pairs.
+            // These vectors use EdDSA with an Ed448 key or cross-curve SHA-512
+            // ECDSA. This crate supports Ed448 only through the fully-specified
+            // Ed448 algorithm identifier, not the deprecated polymorphic EdDSA.
             continue;
         }
         let bytes = fs::read(&path).unwrap();

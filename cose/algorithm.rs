@@ -4,7 +4,8 @@ use core::fmt;
 
 use crate::Error;
 
-/// A COSE algorithm identifier (RFC 9053, RFC 9864, RFC 9964).
+/// A COSE algorithm identifier (RFC 9053, RFC 9864, RFC 9964, and the
+/// JOSE/COSE composite-signature draft).
 ///
 /// Only algorithms implemented by this crate have named variants. Any other
 /// numeric identifier is preserved as [`Algorithm::Unknown`], which lets COSE
@@ -29,6 +30,8 @@ pub enum Algorithm {
     ES512,
     /// EdDSA using the Ed25519 parameter set (fully specified).
     Ed25519,
+    /// EdDSA using the Ed448 parameter set (fully specified).
+    Ed448,
     /// EdDSA (deprecated polymorphic identifier).
     EdDSA,
     /// ML-DSA-44.
@@ -37,6 +40,11 @@ pub enum Algorithm {
     MlDsa65,
     /// ML-DSA-87.
     MlDsa87,
+    /// Composite ML-DSA-44 + Ed25519 (RFC 10073).
+    ///
+    /// The COSE value `-58` is requested by the JOSE/COSE composite-signature
+    /// draft and is not yet in the IANA COSE algorithm registry.
+    MlDsa44Ed25519,
     /// RSASSA-PKCS1-v1_5 with SHA-256.
     RS256,
     /// RSASSA-PKCS1-v1_5 with SHA-384.
@@ -75,10 +83,12 @@ impl Algorithm {
             Algorithm::ES384 => -35,
             Algorithm::ES512 => -36,
             Algorithm::Ed25519 => -19,
+            Algorithm::Ed448 => -53,
             Algorithm::EdDSA => -8,
             Algorithm::MlDsa44 => -48,
             Algorithm::MlDsa65 => -49,
             Algorithm::MlDsa87 => -50,
+            Algorithm::MlDsa44Ed25519 => -58,
             Algorithm::RS256 => -257,
             Algorithm::RS384 => -258,
             Algorithm::RS512 => -259,
@@ -105,10 +115,12 @@ impl Algorithm {
             -35 => Algorithm::ES384,
             -36 => Algorithm::ES512,
             -19 => Algorithm::Ed25519,
+            -53 => Algorithm::Ed448,
             -8 => Algorithm::EdDSA,
             -48 => Algorithm::MlDsa44,
             -49 => Algorithm::MlDsa65,
             -50 => Algorithm::MlDsa87,
+            -58 => Algorithm::MlDsa44Ed25519,
             -257 => Algorithm::RS256,
             -258 => Algorithm::RS384,
             -259 => Algorithm::RS512,
@@ -134,10 +146,12 @@ impl Algorithm {
             Algorithm::ES384 => Some("ES384"),
             Algorithm::ES512 => Some("ES512"),
             Algorithm::Ed25519 => Some("Ed25519"),
+            Algorithm::Ed448 => Some("Ed448"),
             Algorithm::EdDSA => Some("EdDSA"),
             Algorithm::MlDsa44 => Some("ML-DSA-44"),
             Algorithm::MlDsa65 => Some("ML-DSA-65"),
             Algorithm::MlDsa87 => Some("ML-DSA-87"),
+            Algorithm::MlDsa44Ed25519 => Some("ML-DSA-44-Ed25519"),
             Algorithm::RS256 => Some("RS256"),
             Algorithm::RS384 => Some("RS384"),
             Algorithm::RS512 => Some("RS512"),
@@ -165,10 +179,12 @@ impl Algorithm {
                 | Algorithm::ES384
                 | Algorithm::ES512
                 | Algorithm::Ed25519
+                | Algorithm::Ed448
                 | Algorithm::EdDSA
                 | Algorithm::MlDsa44
                 | Algorithm::MlDsa65
                 | Algorithm::MlDsa87
+                | Algorithm::MlDsa44Ed25519
                 | Algorithm::RS256
                 | Algorithm::RS384
                 | Algorithm::RS512
@@ -212,9 +228,11 @@ impl Algorithm {
             Algorithm::ESP384 | Algorithm::ES384 => Some(96),
             Algorithm::ESP512 | Algorithm::ES512 => Some(132),
             Algorithm::Ed25519 | Algorithm::EdDSA => Some(64),
+            Algorithm::Ed448 => Some(crypto::curve448::ed448::SIGNATURE_SIZE),
             Algorithm::MlDsa44 => Some(crypto::mldsa::ML_DSA_44_SIGNATURE_SIZE),
             Algorithm::MlDsa65 => Some(crypto::mldsa::ML_DSA_65_SIGNATURE_SIZE),
             Algorithm::MlDsa87 => Some(crypto::mldsa::ML_DSA_87_SIGNATURE_SIZE),
+            Algorithm::MlDsa44Ed25519 => Some(crypto::mldsa::MlDsa44Ed25519Sha512PublicKey::SIGNATURE_SIZE),
             Algorithm::RS256
             | Algorithm::RS384
             | Algorithm::RS512
@@ -269,7 +287,10 @@ impl Algorithm {
             Algorithm::ESP384 | Algorithm::ES384 => kty == KeyType::Ec2 && curve == Some(Curve::P384),
             Algorithm::ESP512 | Algorithm::ES512 => kty == KeyType::Ec2 && curve == Some(Curve::P521),
             Algorithm::Ed25519 | Algorithm::EdDSA => kty == KeyType::Okp && curve == Some(Curve::Ed25519),
-            Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87 => kty == KeyType::Akp,
+            Algorithm::Ed448 => kty == KeyType::Okp && curve == Some(Curve::Ed448),
+            Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87 | Algorithm::MlDsa44Ed25519 => {
+                kty == KeyType::Akp
+            }
             Algorithm::RS256
             | Algorithm::RS384
             | Algorithm::RS512
@@ -319,10 +340,12 @@ impl core::str::FromStr for Algorithm {
             "ES384" => Algorithm::ES384,
             "ES512" => Algorithm::ES512,
             "Ed25519" => Algorithm::Ed25519,
+            "Ed448" => Algorithm::Ed448,
             "EdDSA" => Algorithm::EdDSA,
             "ML-DSA-44" | "MLDSA44" | "ML-DSA44" => Algorithm::MlDsa44,
             "ML-DSA-65" | "MLDSA65" | "ML-DSA65" => Algorithm::MlDsa65,
             "ML-DSA-87" | "MLDSA87" | "ML-DSA87" => Algorithm::MlDsa87,
+            "ML-DSA-44-Ed25519" | "MLDSA44-Ed25519" | "ML-DSA44-Ed25519" => Algorithm::MlDsa44Ed25519,
             "RS256" => Algorithm::RS256,
             "RS384" => Algorithm::RS384,
             "RS512" => Algorithm::RS512,
@@ -488,6 +511,8 @@ pub enum Curve {
     P521,
     /// Ed25519.
     Ed25519,
+    /// Ed448.
+    Ed448,
     /// An unregistered curve.
     Unknown(i64),
 }
@@ -501,6 +526,7 @@ impl Curve {
             Curve::P384 => 2,
             Curve::P521 => 3,
             Curve::Ed25519 => 6,
+            Curve::Ed448 => 7,
             Curve::Unknown(value) => value,
         }
     }
@@ -513,6 +539,7 @@ impl Curve {
             2 => Curve::P384,
             3 => Curve::P521,
             6 => Curve::Ed25519,
+            7 => Curve::Ed448,
             other => Curve::Unknown(other),
         }
     }
@@ -524,6 +551,7 @@ impl Curve {
             Curve::P384 => Some("P-384"),
             Curve::P521 => Some("P-521"),
             Curve::Ed25519 => Some("Ed25519"),
+            Curve::Ed448 => Some("Ed448"),
             Curve::Unknown(_) => None,
         }
     }
@@ -536,6 +564,7 @@ impl Curve {
             Curve::P384 => Some(48),
             Curve::P521 => Some(66),
             Curve::Ed25519 => Some(32),
+            Curve::Ed448 => Some(57),
             Curve::Unknown(_) => None,
         }
     }

@@ -4,21 +4,21 @@ use cose::{
     Algorithm, CoseKey, CoseKeySet, Curve, Header, KeyBuilder, KeyType, Mac, Mac0, Mac0Builder, MacBuilder, Sign,
     Sign1, Sign1Builder, SignatureSlot, SymmetricKey, VerifyOptions,
 };
-use crypto::{curve25519::ed25519, p256};
+use crypto::{curve448::ed448, p521};
 
-fn ed25519_key() -> (ed25519::SecretKey, ed25519::PublicKey) {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+fn ed448_key() -> (ed448::SecretKey, ed448::PublicKey) {
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
     (secret, public)
 }
 
 #[test]
 fn sign1_end_to_end_without_alloc() {
-    let (secret, public) = ed25519_key();
+    let (secret, public) = ed448_key();
 
     let mut protected_buf = [0u8; 64];
     let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .key_id(b"key-1")
         .build_protected_into(&mut protected_buf)
         .unwrap();
@@ -118,26 +118,26 @@ fn mac_direct_without_alloc() {
 
 #[test]
 fn multi_signer_without_alloc() {
-    let (ed_secret, ed_public) = ed25519_key();
-    let p256_secret = p256::SecretKey::from_bytes(&[1u8; 32]).unwrap();
-    let p256_public = p256_secret.public_key();
+    let (ed_secret, ed_public) = ed448_key();
+    let p521_secret = p521::SecretKey::from_bytes(&[1u8; 66]).unwrap();
+    let p521_public = p521_secret.public_key();
 
     let mut p1_buf = [0u8; 32];
     let p1 = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .build_protected_into(&mut p1_buf)
         .unwrap();
     let mut p2_buf = [0u8; 32];
     let p2 = Header::builder()
-        .algorithm(Algorithm::ESP256)
+        .algorithm(Algorithm::ESP512)
         .build_protected_into(&mut p2_buf)
         .unwrap();
 
-    let mut sig1 = [0u8; 64];
-    let mut sig2 = [0u8; 64];
+    let mut sig1 = [0u8; 114];
+    let mut sig2 = [0u8; 132];
     let mut slots = [
         SignatureSlot::new(&ed_secret, p1, Header::empty_unprotected(), &mut sig1),
-        SignatureSlot::new(&p256_secret, p2, Header::empty_unprotected(), &mut sig2),
+        SignatureSlot::new(&p521_secret, p2, Header::empty_unprotected(), &mut sig2),
     ];
 
     let mut message_buf = [0u8; 4096];
@@ -161,21 +161,21 @@ fn multi_signer_without_alloc() {
         0
     );
     message
-        .verify_with_scratch(1, &p256_public, b"", &VerifyOptions::default(), &mut scratch)
+        .verify_with_scratch(1, &p521_public, b"", &VerifyOptions::default(), &mut scratch)
         .unwrap();
 }
 
 #[test]
 fn key_and_key_set_without_alloc() {
-    let (_, public) = ed25519_key();
+    let (_, public) = ed448_key();
 
     let mut key_buf = [0u8; 128];
     let key = KeyBuilder::new(KeyType::Okp)
-        .algorithm(Algorithm::Ed25519)
-        .okp(Curve::Ed25519, &public.to_bytes())
+        .algorithm(Algorithm::Ed448)
+        .okp(Curve::Ed448, &public.to_bytes())
         .build_into(&mut key_buf)
         .unwrap();
-    let recovered = ed25519::PublicKey::try_from(&key).unwrap();
+    let recovered = ed448::PublicKey::try_from(&key).unwrap();
     assert_eq!(recovered.to_bytes(), public.to_bytes());
 
     assert_eq!(CoseKey::from_slice(key.as_bytes()).unwrap().kty().unwrap(), KeyType::Okp);

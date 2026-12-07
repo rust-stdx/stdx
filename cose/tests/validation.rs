@@ -4,10 +4,10 @@ use cose::{
     Algorithm, Curve, Error, Header, HeaderValue, KeyBuilder, KeyType, Label, Sign1, Sign1Builder, VerifyOptions,
     YCoordinate,
 };
-use crypto::{curve25519::ed25519, p256};
+use crypto::{curve448::ed448, mldsa::MlDsa44Ed25519Sha512SecretKey, p256};
 
-fn key() -> (ed25519::SecretKey, ed25519::PublicKey) {
-    let secret = ed25519::SecretKey::generate().unwrap();
+fn key() -> (ed448::SecretKey, ed448::PublicKey) {
+    let secret = ed448::SecretKey::generate().unwrap();
     let public = secret.public_key();
     (secret, public)
 }
@@ -16,7 +16,7 @@ fn key() -> (ed25519::SecretKey, ed25519::PublicKey) {
 fn crit_must_be_understood() {
     let (secret, public) = key();
     let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .critical(Label::from(100))
         .value(Label::from(100), HeaderValue::Text("private"))
         .build_protected()
@@ -49,7 +49,7 @@ fn crit_must_be_understood() {
 #[test]
 fn crit_without_matching_parameter_is_rejected() {
     let result = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .critical(Label::from(100))
         .build_protected();
     assert!(matches!(result, Err(Error::InvalidHeader)));
@@ -63,12 +63,9 @@ fn crit_in_unprotected_is_rejected() {
 
 #[test]
 fn duplicate_across_buckets_is_rejected() {
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
     let unprotected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .build_unprotected()
         .unwrap();
     assert!(matches!(cose::Headers::new(protected, unprotected), Err(Error::DuplicateLabel)));
@@ -78,7 +75,7 @@ fn duplicate_across_buckets_is_rejected() {
 fn require_protected_alg() {
     let (secret, public) = key();
     let unprotected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .build_unprotected()
         .unwrap();
     let token = Sign1Builder::new()
@@ -104,10 +101,7 @@ fn require_protected_alg() {
 #[test]
 fn allowed_algorithms() {
     let (secret, public) = key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
     let token = Sign1Builder::new()
         .protected(protected)
         .payload(b"hello")
@@ -131,10 +125,7 @@ fn allowed_algorithms() {
 #[test]
 fn wrong_tag_and_trailing_bytes() {
     let (secret, _) = key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
     let token = Sign1Builder::new()
         .protected(protected)
         .payload(b"hello")
@@ -175,8 +166,6 @@ fn compressed_and_private_only_ec2_keys() {
         .unwrap();
     let recovered = p256::PublicKey::try_from(&key).unwrap();
     assert_eq!(recovered.to_bytes(), public.to_bytes());
-    let recovered = p256::SecretKey::try_from(&key).unwrap();
-    assert_eq!(recovered.to_bytes(), secret.to_bytes());
 }
 
 #[test]
@@ -194,4 +183,71 @@ fn header_builder_bytes() {
         .build_unprotected()
         .unwrap();
     assert_eq!(header.as_bytes(), hex::decode("A2012604423131").unwrap());
+}
+
+#[test]
+fn ed448_and_composite_algorithm_identifiers() {
+    assert_eq!(Algorithm::Ed448.as_i64(), -53);
+    assert_eq!(Algorithm::from_i64(-53), Algorithm::Ed448);
+    assert_eq!(Algorithm::Ed448.name(), Some("Ed448"));
+    assert_eq!("Ed448".parse::<Algorithm>().unwrap(), Algorithm::Ed448);
+
+    assert_eq!(Curve::Ed448.as_i64(), 7);
+    assert_eq!(Curve::from_i64(7), Curve::Ed448);
+    assert_eq!(Curve::Ed448.name(), Some("Ed448"));
+    assert_eq!(Curve::Ed448.key_size(), Some(57));
+
+    assert_eq!(Algorithm::MlDsa44Ed25519.as_i64(), -58);
+    assert_eq!(Algorithm::from_i64(-58), Algorithm::MlDsa44Ed25519);
+    assert_eq!(Algorithm::MlDsa44Ed25519.name(), Some("ML-DSA-44-Ed25519"));
+    assert_eq!("ML-DSA-44-Ed25519".parse::<Algorithm>().unwrap(), Algorithm::MlDsa44Ed25519);
+
+    assert!(Algorithm::Ed448.is_signature());
+    assert!(Algorithm::MlDsa44Ed25519.is_signature());
+    assert_eq!(Algorithm::Ed448.signature_len(), Some(114));
+    assert_eq!(Algorithm::MlDsa44Ed25519.signature_len(), Some(2484));
+}
+
+#[test]
+fn ed448_key_validation_rejects_wrong_sizes_and_points() {
+    let secret = ed448::SecretKey::generate().unwrap();
+    let public = secret.public_key();
+    let mut short = [0u8; 32];
+    short.copy_from_slice(&public.to_bytes()[..32]);
+
+    let key = KeyBuilder::new(KeyType::Okp)
+        .algorithm(Algorithm::Ed448)
+        .okp(Curve::Ed448, &short)
+        .build();
+    assert!(matches!(key, Err(Error::InvalidKey)));
+
+    let key = KeyBuilder::new(KeyType::Okp)
+        .algorithm(Algorithm::Ed448)
+        .okp(Curve::Ed448, &[0u8; 57])
+        .build();
+    assert!(matches!(key, Err(Error::InvalidKey)));
+
+    let key = KeyBuilder::new(KeyType::Okp)
+        .algorithm(Algorithm::Ed25519)
+        .okp(Curve::Ed448, &public.to_bytes())
+        .build();
+    assert!(matches!(key, Err(Error::UnsupportedAlgorithm(_))));
+}
+
+#[test]
+fn composite_key_validation_rejects_wrong_sizes() {
+    let secret = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+    let public = secret.public_key();
+
+    let key = KeyBuilder::new(KeyType::Akp)
+        .algorithm(Algorithm::MlDsa44Ed25519)
+        .akp(Algorithm::MlDsa44Ed25519, &public.to_bytes()[..32])
+        .build();
+    assert!(matches!(key, Err(Error::InvalidKey)));
+
+    let key = KeyBuilder::new(KeyType::Akp)
+        .algorithm(Algorithm::MlDsa44Ed25519)
+        .akp_private(Algorithm::MlDsa44Ed25519, &[0u8; 32])
+        .build();
+    assert!(matches!(key, Err(Error::InvalidKey)));
 }

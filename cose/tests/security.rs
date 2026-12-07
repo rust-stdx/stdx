@@ -4,7 +4,7 @@ use cose::{
     Algorithm, CoseKey, CoseKeySet, Curve, Error, Header, KeyBuilder, KeyOp, KeyType, Mac, MacBuilder, Sign1Builder,
     SymmetricKey, VerifyOptions,
 };
-use crypto::{curve25519::ed25519, p256};
+use crypto::{curve448::ed448, curve25519::ed25519, p256};
 
 fn symmetric_key() -> SymmetricKey<'static> {
     SymmetricKey::new(Algorithm::Hmac256_256, &[0x42u8; 32]).unwrap()
@@ -223,12 +223,9 @@ fn conversions_honor_key_ops_and_algorithm() {
 
 #[test]
 fn key_set_verification_attempt_limit() {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
     let token = Sign1Builder::new()
         .protected(protected)
         .payload(b"hello")
@@ -238,7 +235,7 @@ fn key_set_verification_attempt_limit() {
 
     let mut builder = cose::KeySetBuilder::new();
     for i in 0..10u8 {
-        let other = ed25519::SecretKey::from_bytes(&[i + 1; 32]).public_key();
+        let other = ed448::SecretKey::from_bytes(&[i + 1; 57]).public_key();
         builder = builder.push(CoseKey::from(&other));
     }
     let key_set = builder.build().unwrap();
@@ -259,7 +256,7 @@ fn key_set_verification_attempt_limit() {
     // supplied; a matching key in the first slots still verifies.
     let mut builder = cose::KeySetBuilder::new().push(CoseKey::from(&public));
     for i in 0..10u8 {
-        let other = ed25519::SecretKey::from_bytes(&[i + 1; 32]).public_key();
+        let other = ed448::SecretKey::from_bytes(&[i + 1; 57]).public_key();
         builder = builder.push(CoseKey::from(&other));
     }
     let key_set = builder.build().unwrap();

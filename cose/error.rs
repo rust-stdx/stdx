@@ -96,6 +96,8 @@ pub enum Error {
     EllipticCurve(crypto::EllipticCurveError),
     /// An ML-DSA operation failed.
     MlDsa(crypto::mldsa::MlDsaError),
+    /// A composite ML-DSA operation failed.
+    MlDsaComposite(crypto::mldsa::MlDsa44Ed25519Error),
     /// An RSA operation failed.
     Rsa(crypto::RsaError),
     /// The operating system's random number generator failed.
@@ -150,6 +152,7 @@ impl fmt::Display for Error {
             } => write!(f, "buffer is too small: need {required} bytes, have {available}"),
             Error::EllipticCurve(err) => write!(f, "{err}"),
             Error::MlDsa(err) => write!(f, "{err}"),
+            Error::MlDsaComposite(err) => write!(f, "{err}"),
             Error::Rsa(err) => write!(f, "{err}"),
             Error::Random(err) => write!(f, "{err}"),
             Error::Unspecified(err) => f.write_str(err),
@@ -174,6 +177,12 @@ impl From<crypto::EllipticCurveError> for Error {
 impl From<crypto::mldsa::MlDsaError> for Error {
     fn from(err: crypto::mldsa::MlDsaError) -> Self {
         Error::MlDsa(err)
+    }
+}
+
+impl From<crypto::mldsa::MlDsa44Ed25519Error> for Error {
+    fn from(err: crypto::mldsa::MlDsa44Ed25519Error) -> Self {
+        Error::MlDsaComposite(err)
     }
 }
 

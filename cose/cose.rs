@@ -60,19 +60,53 @@
 //! scope of this crate; unknown algorithms and parameters are preserved so
 //! that keys and messages still round-trip.
 //!
+//! # Supported algorithms
+//!
+//! Sizes are those of the encoded key and signature material. RSA key and
+//! signature sizes depend on the modulus.
+//!
+//! | Algorithm | COSE ID | Key type | Public key | Signature | Signing |
+//! | --- | --- | --- | --- | --- | --- |
+//! | `EdDSA` (deprecated, Ed25519) | -8 | OKP / Ed25519 | 32 B | 64 B | verification only |
+//! | `Ed25519` | -19 | OKP / Ed25519 | 32 B | 64 B | verification only |
+//! | `Ed448` | -53 | OKP / Ed448 | 57 B | 114 B | sign + verify |
+//! | `ES256` / `ESP256` | -7 / -9 | EC2 / P-256 | 64 B | 64 B | verification only |
+//! | `ES384` / `ESP384` | -35 / -51 | EC2 / P-384 | 96 B | 96 B | sign + verify |
+//! | `ES512` / `ESP512` | -36 / -52 | EC2 / P-521 | 132 B | 132 B | sign + verify |
+//! | `ML-DSA-44` | -48 | AKP | 1312 B | 2420 B | sign + verify |
+//! | `ML-DSA-65` | -49 | AKP | 1952 B | 3309 B | sign + verify |
+//! | `ML-DSA-87` | -50 | AKP | 2592 B | 4627 B | sign + verify |
+//! | `ML-DSA-44-Ed25519` | -58* | AKP | 1344 B | 2484 B | sign + verify |
+//! | `RS256` / `RS384` / `RS512` | -257 / -258 / -259 | RSA | modulus | modulus | verification only |
+//! | `PS256` / `PS384` / `PS512` | -37 / -38 / -39 | RSA | modulus | modulus | verification only |
+//! | `HMAC 256/64` | 4 | Symmetric | shared secret | 8 B | MAC only |
+//! | `HMAC 256/256` | 5 | Symmetric | shared secret | 32 B | MAC only |
+//! | `HMAC 384/384` | 6 | Symmetric | shared secret | 48 B | MAC only |
+//! | `HMAC 512/512` | 7 | Symmetric | shared secret | 64 B | MAC only |
+//!
+//! `*` `ML-DSA-44-Ed25519` implements RFC 10073
+//! `id-MLDSA44-Ed25519-SHA512`. Its COSE value `-58` is requested by the
+//! JOSE/COSE composite-signature draft and is not yet assigned in the IANA
+//! COSE algorithm registry.
+//!
+//! Ed25519 (`Ed25519`/`EdDSA`) and P-256 (`ESP256`/`ES256`) are
+//! verification-only. The crate verifies these signatures but does not provide
+//! signing keys for them.
+//!
 //! # Features
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | `std` | yes | Standard library, randomness, and `alloc`. |
 //! | `alloc` | via `std` | `Vec`-returning conveniences, owned builders, and key conversions. |
-//! | `random` | via `std` | ML-DSA signing and key generation in `crypto`. |
+//! | `random` | via `std` | ML-DSA and composite ML-DSA signing, and ML-DSA key generation in `crypto`. |
 //! | `zeroize` | yes | Zeroize owned key/header buffers on drop. |
 //!
 //! # Crypto key types
 //!
 //! Like the `jwt` crate, this crate implements [`Signer`], [`Verifier`], and
-//! [`Macer`] directly for the stdx `crypto` key types. The `crypto` crate is
+//! [`Macer`] directly for the stdx `crypto` key types. This includes Ed448 and
+//! the RFC 10073 `ML-DSA-44-Ed25519` composite key type. The `crypto` crate is
 //! **not** re-exported; users import it themselves.
 //!
 //! # Example
@@ -80,13 +114,13 @@
 //! ```
 //! # #[cfg(feature = "alloc")] {
 //! use cose::{Algorithm, Header, Sign1, Sign1Builder, VerifyOptions};
-//! use crypto::curve25519::ed25519;
+//! use crypto::curve448::ed448;
 //!
-//! let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+//! let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
 //! let public = secret.public_key();
 //!
 //! let protected = Header::builder()
-//!     .algorithm(Algorithm::Ed25519)
+//!     .algorithm(Algorithm::Ed448)
 //!     .key_id(b"key-1")
 //!     .build_protected()
 //!     .unwrap();

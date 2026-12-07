@@ -83,7 +83,8 @@ pub struct AkpKey<'a> {
     pub alg: Algorithm,
     /// The public key, when present.
     pub public: Option<&'a [u8]>,
-    /// The private key/seed, when present.
+    /// The private key when present: a 32-byte seed for pure ML-DSA, or the
+    /// RFC 10073 composite private-key encoding for composite ML-DSA.
     pub private: Option<&'a [u8]>,
 }
 
@@ -303,7 +304,7 @@ impl<'a> CoseKey<'a> {
     /// Validates the key's structure, parameter types, and key material.
     ///
     /// For the key types implemented by this crate, the RSA modulus/exponent,
-    /// EC point/scalar, and Ed25519 public key are parsed by the `crypto`
+    /// EC point/scalar, and Ed25519/Ed448 public key are parsed by the `crypto`
     /// crate. This means a structurally well-formed but cryptographically
     /// invalid key is rejected here, not only when it is converted.
     ///
@@ -598,18 +599,29 @@ fn validate_view(view: &KeyView<'_>) -> Result<()> {
             x,
             d,
         } => {
-            if *crv != Curve::Ed25519 {
-                return Err(Error::UnsupportedCurve(*crv));
-            }
+            let size = match crv {
+                Curve::Ed25519 => crypto::curve25519::ed25519::PUBLIC_KEY_SIZE,
+                Curve::Ed448 => crypto::curve448::ed448::PUBLIC_KEY_SIZE,
+                other => return Err(Error::UnsupportedCurve(*other)),
+            };
             match (x, d) {
                 (None, None) => return Err(Error::InvalidKey),
-                (Some(x), _) if x.len() != 32 => return Err(Error::InvalidKey),
-                (_, Some(d)) if d.len() != 32 => return Err(Error::InvalidKey),
+                (Some(x), _) if x.len() != size => return Err(Error::InvalidKey),
+                (_, Some(d)) if d.len() != size => return Err(Error::InvalidKey),
                 _ => {}
             }
             if let Some(x) = x {
-                let x: [u8; 32] = (*x).try_into().map_err(|_| Error::InvalidKey)?;
-                crypto::curve25519::ed25519::PublicKey::from_bytes(&x).map_err(|_| Error::InvalidKey)?;
+                match crv {
+                    Curve::Ed25519 => {
+                        let x: [u8; 32] = (*x).try_into().map_err(|_| Error::InvalidKey)?;
+                        crypto::curve25519::ed25519::PublicKey::from_bytes(&x).map_err(|_| Error::InvalidKey)?;
+                    }
+                    Curve::Ed448 => {
+                        let x: [u8; 57] = (*x).try_into().map_err(|_| Error::InvalidKey)?;
+                        crypto::curve448::ed448::PublicKey::from_bytes(&x).map_err(|_| Error::InvalidKey)?;
+                    }
+                    _ => unreachable!("curve was checked above"),
+                }
             }
         }
         Material::Ec2 {
@@ -678,10 +690,14 @@ fn validate_view(view: &KeyView<'_>) -> Result<()> {
             private,
         } => {
             let alg = view.alg.ok_or(Error::InvalidKey)?;
-            let public_size = match alg {
-                Algorithm::MlDsa44 => crypto::mldsa::ML_DSA_44_PUBLIC_KEY_SIZE,
-                Algorithm::MlDsa65 => crypto::mldsa::ML_DSA_65_PUBLIC_KEY_SIZE,
-                Algorithm::MlDsa87 => crypto::mldsa::ML_DSA_87_PUBLIC_KEY_SIZE,
+            let (public_size, private_size) = match alg {
+                Algorithm::MlDsa44 => (crypto::mldsa::ML_DSA_44_PUBLIC_KEY_SIZE, 32),
+                Algorithm::MlDsa65 => (crypto::mldsa::ML_DSA_65_PUBLIC_KEY_SIZE, 32),
+                Algorithm::MlDsa87 => (crypto::mldsa::ML_DSA_87_PUBLIC_KEY_SIZE, 32),
+                Algorithm::MlDsa44Ed25519 => (
+                    crypto::mldsa::MlDsa44Ed25519Sha512PublicKey::SIZE,
+                    crypto::mldsa::MlDsa44Ed25519Sha512SecretKey::SIZE,
+                ),
                 _ => return Err(Error::UnsupportedAlgorithm(alg)),
             };
             match (public, private) {
@@ -689,7 +705,7 @@ fn validate_view(view: &KeyView<'_>) -> Result<()> {
                 (Some(public), _) if public.len() != public_size => {
                     return Err(Error::InvalidKey);
                 }
-                (_, Some(private)) if private.len() != 32 => return Err(Error::InvalidKey),
+                (_, Some(private)) if private.len() != private_size => return Err(Error::InvalidKey),
                 _ => {}
             }
         }
@@ -955,13 +971,17 @@ impl<'a> KeyBuilder<'a> {
         self
     }
 
-    /// Sets AKP private key material (the 32-byte ML-DSA seed) and `alg`.
+    /// Sets AKP private key material and `alg`.
+    ///
+    /// This is a 32-byte seed for pure ML-DSA, or the RFC 10073 composite
+    /// private-key encoding (ML-DSA seed ‖ traditional seed) for composite
+    /// ML-DSA.
     #[inline]
-    pub fn akp_private(mut self, alg: Algorithm, seed: &'a [u8]) -> Self {
+    pub fn akp_private(mut self, alg: Algorithm, private: &'a [u8]) -> Self {
         self.alg = Some(alg);
         self.material = Material::Akp {
             public: None,
-            private: Some(seed),
+            private: Some(private),
         };
         self
     }
@@ -1500,16 +1520,28 @@ impl From<&crypto::curve25519::ed25519::PublicKey> for CoseKey<'static> {
 }
 
 #[cfg(feature = "alloc")]
-impl From<&crypto::curve25519::ed25519::SecretKey> for CoseKey<'static> {
-    fn from(key: &crypto::curve25519::ed25519::SecretKey) -> Self {
+impl From<&crypto::curve448::ed448::PublicKey> for CoseKey<'static> {
+    fn from(key: &crypto::curve448::ed448::PublicKey) -> Self {
+        let bytes = key.to_bytes();
+        KeyBuilder::new(KeyType::Okp)
+            .algorithm(Algorithm::Ed448)
+            .okp(Curve::Ed448, &bytes)
+            .build()
+            .expect("valid Ed448 public key")
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<&crypto::curve448::ed448::SecretKey> for CoseKey<'static> {
+    fn from(key: &crypto::curve448::ed448::SecretKey) -> Self {
         let public = key.public_key().to_bytes();
         let private = key.to_bytes();
         KeyBuilder::new(KeyType::Okp)
-            .algorithm(Algorithm::Ed25519)
-            .okp(Curve::Ed25519, &public)
+            .algorithm(Algorithm::Ed448)
+            .okp(Curve::Ed448, &public)
             .value(Label::Int(-4), HeaderValue::Bytes(&private))
             .build()
-            .expect("valid Ed25519 secret key")
+            .expect("valid Ed448 secret key")
     }
 }
 
@@ -1522,20 +1554,6 @@ impl From<&crypto::p256::PublicKey> for CoseKey<'static> {
             .ec2(Curve::P256, &x, YCoordinate::Bytes(&y))
             .build()
             .expect("valid P-256 public key")
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl From<&crypto::p256::SecretKey> for CoseKey<'static> {
-    fn from(key: &crypto::p256::SecretKey) -> Self {
-        let (x, y) = key.public_key().x_y();
-        let d = key.to_bytes();
-        KeyBuilder::new(KeyType::Ec2)
-            .algorithm(Algorithm::ESP256)
-            .ec2(Curve::P256, &x, YCoordinate::Bytes(&y))
-            .value(Label::Int(-4), HeaderValue::Bytes(&d))
-            .build()
-            .expect("valid P-256 secret key")
     }
 }
 
@@ -1612,6 +1630,30 @@ impl From<&crypto::mldsa::MlDsa44SecretKey> for CoseKey<'static> {
             .value(Label::Int(-2), HeaderValue::Bytes(seed))
             .build()
             .expect("valid ML-DSA-44 secret key")
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<&crypto::mldsa::MlDsa44Ed25519Sha512PublicKey> for CoseKey<'static> {
+    fn from(key: &crypto::mldsa::MlDsa44Ed25519Sha512PublicKey) -> Self {
+        let public = key.to_bytes();
+        KeyBuilder::new(KeyType::Akp)
+            .akp(Algorithm::MlDsa44Ed25519, &public)
+            .build()
+            .expect("valid ML-DSA-44-Ed25519 public key")
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<&crypto::mldsa::MlDsa44Ed25519Sha512SecretKey> for CoseKey<'static> {
+    fn from(key: &crypto::mldsa::MlDsa44Ed25519Sha512SecretKey) -> Self {
+        let public = key.public_key().to_bytes();
+        let private = key.to_bytes();
+        KeyBuilder::new(KeyType::Akp)
+            .akp(Algorithm::MlDsa44Ed25519, &public)
+            .value(Label::Int(-2), HeaderValue::Bytes(&private))
+            .build()
+            .expect("valid ML-DSA-44-Ed25519 secret key")
     }
 }
 
@@ -1695,6 +1737,10 @@ fn fixed_32(bytes: &[u8]) -> Result<[u8; 32]> {
     bytes.try_into().map_err(|_| Error::InvalidKey)
 }
 
+fn fixed_57(bytes: &[u8]) -> Result<[u8; 57]> {
+    bytes.try_into().map_err(|_| Error::InvalidKey)
+}
+
 impl TryFrom<&CoseKey<'_>> for crypto::curve25519::ed25519::PublicKey {
     type Error = Error;
 
@@ -1711,14 +1757,30 @@ impl TryFrom<&CoseKey<'_>> for crypto::curve25519::ed25519::PublicKey {
     }
 }
 
-impl TryFrom<&CoseKey<'_>> for crypto::curve25519::ed25519::SecretKey {
+impl TryFrom<&CoseKey<'_>> for crypto::curve448::ed448::PublicKey {
     type Error = Error;
 
     fn try_from(key: &CoseKey<'_>) -> Result<Self> {
-        key.validate_for(Algorithm::Ed25519, KeyOp::Sign)?;
+        key.validate_for(Algorithm::Ed448, KeyOp::Verify)?;
+        let okp = key.okp()?;
+        if let Some(x) = okp.x {
+            return crypto::curve448::ed448::PublicKey::from_bytes(&fixed_57(x)?).map_err(|_| Error::InvalidKey);
+        }
+        if let Some(d) = okp.d {
+            return Ok(crypto::curve448::ed448::SecretKey::from_bytes(&fixed_57(d)?).public_key());
+        }
+        Err(Error::InvalidKey)
+    }
+}
+
+impl TryFrom<&CoseKey<'_>> for crypto::curve448::ed448::SecretKey {
+    type Error = Error;
+
+    fn try_from(key: &CoseKey<'_>) -> Result<Self> {
+        key.validate_for(Algorithm::Ed448, KeyOp::Sign)?;
         let okp = key.okp()?;
         let d = okp.d.ok_or(Error::InvalidKey)?;
-        Ok(crypto::curve25519::ed25519::SecretKey::from_bytes(&fixed_32(d)?))
+        Ok(crypto::curve448::ed448::SecretKey::from_bytes(&fixed_57(d)?))
     }
 }
 
@@ -1766,7 +1828,39 @@ macro_rules! ec2_public_conversion {
     };
 }
 
-ec2_public_conversion!(crypto::p256::PublicKey, crypto::p256::SecretKey, P256, 32, Algorithm::ESP256);
+macro_rules! ec2_public_only_conversion {
+    ($public:ty, $secret:ty, $size:literal, $alg:expr) => {
+        impl TryFrom<&CoseKey<'_>> for $public {
+            type Error = Error;
+
+            fn try_from(key: &CoseKey<'_>) -> Result<Self> {
+                key.validate_for($alg, KeyOp::Verify)?;
+                let ec2 = key.ec2()?;
+                match (ec2.x, ec2.y, ec2.d) {
+                    (Some(x), Some(YCoordinate::Bytes(y)), _) => {
+                        let x: [u8; $size] = x.try_into().map_err(|_| Error::InvalidKey)?;
+                        let y: [u8; $size] = y.try_into().map_err(|_| Error::InvalidKey)?;
+                        <$public>::from_x_y(&x, &y).map_err(|_| Error::InvalidKey)
+                    }
+                    (Some(x), Some(YCoordinate::Sign(sign)), _) => {
+                        let mut sec1 = [0u8; $size + 1];
+                        sec1[0] = if sign { 0x03 } else { 0x02 };
+                        sec1[1..].copy_from_slice(x);
+                        <$public>::from_bytes(&sec1).map_err(|_| Error::InvalidKey)
+                    }
+                    (_, _, Some(d)) => {
+                        let d: [u8; $size] = d.try_into().map_err(|_| Error::InvalidKey)?;
+                        let secret = <$secret>::from_bytes(&d).map_err(|_| Error::InvalidKey)?;
+                        Ok(secret.public_key())
+                    }
+                    _ => Err(Error::InvalidKey),
+                }
+            }
+        }
+    };
+}
+
+ec2_public_only_conversion!(crypto::p256::PublicKey, crypto::p256::SecretKey, 32, Algorithm::ESP256);
 ec2_public_conversion!(crypto::p384::PublicKey, crypto::p384::SecretKey, P384, 48, Algorithm::ESP384);
 ec2_public_conversion!(crypto::p521::PublicKey, crypto::p521::SecretKey, P521, 66, Algorithm::ESP512);
 
@@ -1859,6 +1953,32 @@ impl TryFrom<&CoseKey<'_>> for crypto::mldsa::MlDsa87SecretKey {
         let private = akp_private(key, Algorithm::MlDsa87)?;
         let seed: &[u8; 32] = private.try_into().map_err(|_| Error::InvalidKey)?;
         Ok(Self::new(seed))
+    }
+}
+
+impl TryFrom<&CoseKey<'_>> for crypto::mldsa::MlDsa44Ed25519Sha512PublicKey {
+    type Error = Error;
+    fn try_from(key: &CoseKey<'_>) -> Result<Self> {
+        key.validate_for(Algorithm::MlDsa44Ed25519, KeyOp::Verify)?;
+        let akp = key.akp()?;
+        if let Some(public) = akp.public {
+            return Self::try_from(public).map_err(|_| Error::InvalidKey);
+        }
+        if let Some(private) = akp.private {
+            return Ok(crypto::mldsa::MlDsa44Ed25519Sha512SecretKey::try_from(private)
+                .map_err(|_| Error::InvalidKey)?
+                .public_key());
+        }
+        Err(Error::InvalidKey)
+    }
+}
+
+impl TryFrom<&CoseKey<'_>> for crypto::mldsa::MlDsa44Ed25519Sha512SecretKey {
+    type Error = Error;
+    fn try_from(key: &CoseKey<'_>) -> Result<Self> {
+        key.validate_for(Algorithm::MlDsa44Ed25519, KeyOp::Sign)?;
+        let private = akp_private(key, Algorithm::MlDsa44Ed25519)?;
+        Self::try_from(private).map_err(|_| Error::InvalidKey)
     }
 }
 

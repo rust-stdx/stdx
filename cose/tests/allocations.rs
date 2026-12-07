@@ -5,10 +5,10 @@ use cose::{
     Algorithm, CoseKey, CoseKeySet, Header, KeyBuilder, KeySetBuilder, KeyType, Mac0, Mac0Builder, MacBuilder, Sign1,
     Sign1Builder, SymmetricKey, VerifyOptions,
 };
-use crypto::curve25519::ed25519;
+use crypto::curve448::ed448;
 
-fn key() -> (ed25519::SecretKey, ed25519::PublicKey) {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+fn key() -> (ed448::SecretKey, ed448::PublicKey) {
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
     (secret, public)
 }
@@ -27,7 +27,7 @@ fn assert_allocs<F: FnMut()>(expected: u64, name: &str, mut f: F) {
 fn parse_verify_encode_allocations() {
     let (secret, public) = key();
     let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .key_id(b"key-1")
         .build_protected()
         .unwrap();
@@ -56,11 +56,8 @@ fn parse_verify_encode_allocations() {
         message.verify(&public, b"", &VerifyOptions::default()).unwrap();
     });
 
-    assert_allocs(2, "header build + sign (Ed25519)", || {
-        let protected = Header::builder()
-            .algorithm(Algorithm::Ed25519)
-            .build_protected()
-            .unwrap();
+    assert_allocs(2, "header build + sign (Ed448)", || {
+        let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
         let _ = Sign1Builder::new()
             .protected(protected)
             .payload(b"hello")
@@ -75,7 +72,7 @@ fn zero_alloc_signing_and_mac() {
     let protected = {
         let mut buffer = [0u8; 64];
         let header = Header::builder()
-            .algorithm(Algorithm::Ed25519)
+            .algorithm(Algorithm::Ed448)
             .build_protected_into(&mut buffer)
             .unwrap();
         header.to_vec()
@@ -85,7 +82,7 @@ fn zero_alloc_signing_and_mac() {
     assert_allocs(0, "sign_into", || {
         let mut protected_buf = [0u8; 64];
         let protected = Header::builder()
-            .algorithm(Algorithm::Ed25519)
+            .algorithm(Algorithm::Ed448)
             .build_protected_into(&mut protected_buf)
             .unwrap();
         let mut message = [0u8; 256];
@@ -134,7 +131,7 @@ fn key_allocations() {
     assert_allocs(0, "KeyBuilder::build_into", || {
         let mut buffer = [0u8; 128];
         KeyBuilder::new(KeyType::Okp)
-            .algorithm(Algorithm::Ed25519)
+            .algorithm(Algorithm::Ed448)
             .okp(cose::Curve::P256, &[0u8; 32])
             .build_into(&mut buffer)
             .ok();

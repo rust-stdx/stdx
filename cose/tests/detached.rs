@@ -1,10 +1,10 @@
 #![cfg(feature = "alloc")]
 
 use cose::{Algorithm, Header, Mac, Mac0, Mac0Builder, MacBuilder, Sign, SignBuilder, SymmetricKey, VerifyOptions};
-use crypto::curve25519::ed25519;
+use crypto::curve448::ed448;
 
-fn ed25519_key() -> (ed25519::SecretKey, ed25519::PublicKey) {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+fn ed448_key() -> (ed448::SecretKey, ed448::PublicKey) {
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
     (secret, public)
 }
@@ -15,11 +15,8 @@ fn mac_key() -> SymmetricKey<'static> {
 
 #[test]
 fn sign_detached_and_untagged_roundtrip() {
-    let (secret, public) = ed25519_key();
-    let signer_protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let (secret, public) = ed448_key();
+    let signer_protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
     let body_protected = Header::builder()
         .content_type("application/json")
         .build_protected()

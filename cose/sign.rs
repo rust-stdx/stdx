@@ -526,6 +526,10 @@ fn verify_with_cose_key(key: &crate::CoseKey<'_>, algorithm: Algorithm, tbs: &[u
             let public = crypto::curve25519::ed25519::PublicKey::try_from(key)?;
             Verifier::verify(&public, tbs, signature)
         }
+        (KeyType::Okp, Algorithm::Ed448) => {
+            let public = crypto::curve448::ed448::PublicKey::try_from(key)?;
+            Verifier::verify(&public, tbs, signature)
+        }
         (KeyType::Ec2, Algorithm::ESP256 | Algorithm::ES256) => {
             let public = crypto::p256::PublicKey::try_from(key)?;
             Verifier::verify(&public, tbs, signature)
@@ -548,6 +552,10 @@ fn verify_with_cose_key(key: &crate::CoseKey<'_>, algorithm: Algorithm, tbs: &[u
         }
         (KeyType::Akp, Algorithm::MlDsa87) => {
             let public = crypto::mldsa::MlDsa87PublicKey::try_from(key)?;
+            Verifier::verify(&public, tbs, signature)
+        }
+        (KeyType::Akp, Algorithm::MlDsa44Ed25519) => {
+            let public = crypto::mldsa::MlDsa44Ed25519Sha512PublicKey::try_from(key)?;
             Verifier::verify(&public, tbs, signature)
         }
         (KeyType::Rsa, _) => {
@@ -629,8 +637,8 @@ impl<'a> Sign1Builder<'a> {
 
     /// Signs and encodes into `out` without allocating.
     ///
-    /// This supports signatures up to 132 bytes (ECDSA P-256/P-384/P-521 and
-    /// Ed25519). For larger signatures such as ML-DSA, use
+    /// This supports signatures up to 132 bytes (ECDSA P-384/P-521 and Ed448).
+    /// For larger signatures such as ML-DSA, use
     /// [`Sign1Builder::sign_into_with_signature`].
     ///
     /// # Errors

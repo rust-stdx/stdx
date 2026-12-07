@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use cose::{Algorithm, Error, Header, Sign, Sign1Builder, SignBuilder, Signer, Verifier, VerifyOptions};
-use crypto::curve25519::ed25519;
+use crypto::curve448::ed448;
 
 struct ZeroSigner {
     written: usize,
@@ -11,11 +11,11 @@ struct ZeroSigner {
 
 impl Signer for ZeroSigner {
     fn algorithm(&self) -> Algorithm {
-        Algorithm::Ed25519
+        Algorithm::Ed448
     }
 
     fn signature_len(&self) -> usize {
-        64
+        114
     }
 
     fn sign_into(&self, _message: &[u8], out: &mut [u8]) -> cose::Result<usize> {
@@ -31,7 +31,7 @@ struct CountingVerifier {
 
 impl Verifier for CountingVerifier {
     fn algorithm(&self) -> Algorithm {
-        Algorithm::Ed25519
+        Algorithm::Ed448
     }
 
     fn verify(&self, _message: &[u8], _signature: &[u8]) -> cose::Result<()> {
@@ -42,12 +42,9 @@ impl Verifier for CountingVerifier {
 
 #[test]
 fn sign_builder_signs_with_the_final_context() {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
 
     let builder = SignBuilder::new()
         .payload(b"first")
@@ -65,10 +62,7 @@ fn sign_builder_rejects_short_signatures() {
     let signer = ZeroSigner {
         written: 1,
     };
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
 
     let result = SignBuilder::new()
         .payload(b"payload")
@@ -81,12 +75,9 @@ fn sign_builder_rejects_short_signatures() {
 #[test]
 fn verify_any_honors_the_signature_attempt_budget() {
     let signer = ZeroSigner {
-        written: 64,
+        written: 114,
     };
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
 
     let mut builder = SignBuilder::new().payload(b"payload");
     for _ in 0..4 {
@@ -116,12 +107,9 @@ fn verify_any_honors_the_signature_attempt_budget() {
 
 #[test]
 fn verify_any_tries_signatures_until_the_budget_is_spent() {
-    let secret = ed25519::SecretKey::from_bytes(&[9u8; 32]);
+    let secret = ed448::SecretKey::from_bytes(&[9u8; 57]);
     let public = secret.public_key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
 
     let token = SignBuilder::new()
         .payload(b"payload")
@@ -145,15 +133,10 @@ fn verify_any_tries_signatures_until_the_budget_is_spent() {
 
 #[test]
 fn sign1_scratch_too_small_reports_required_size() {
-    let secret = ed25519::SecretKey::from_bytes(&[7u8; 32]);
+    let secret = ed448::SecretKey::from_bytes(&[7u8; 57]);
     let public = secret.public_key();
     let token = Sign1Builder::new()
-        .protected(
-            Header::builder()
-                .algorithm(Algorithm::Ed25519)
-                .build_protected()
-                .unwrap(),
-        )
+        .protected(Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap())
         .payload(b"payload")
         .sign(&secret)
         .unwrap();

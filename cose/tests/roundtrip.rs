@@ -4,7 +4,43 @@ use cose::{
     Algorithm, CoseKey, Curve, Header, KeyBuilder, KeyOp, KeySetBuilder, KeyType, Mac0, Mac0Builder, MacBuilder, Macer,
     Sign1, Sign1Builder, SignBuilder, SymmetricKey, VerifyOptions,
 };
-use crypto::{curve25519::ed25519, mldsa::*, p256, p384, p521};
+use crypto::{curve448::ed448, curve25519::ed25519, mldsa::*, p256, p384, p521};
+
+struct Ed25519Signer<'a>(&'a ed25519::SecretKey);
+
+impl cose::Signer for Ed25519Signer<'_> {
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::Ed25519
+    }
+
+    fn signature_len(&self) -> usize {
+        64
+    }
+
+    fn sign_into(&self, message: &[u8], out: &mut [u8]) -> cose::Result<usize> {
+        let signature = self.0.sign(message);
+        out[..64].copy_from_slice(&signature);
+        Ok(64)
+    }
+}
+
+struct P256Signer<'a>(&'a p256::SecretKey);
+
+impl cose::Signer for P256Signer<'_> {
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::ESP256
+    }
+
+    fn signature_len(&self) -> usize {
+        64
+    }
+
+    fn sign_into(&self, message: &[u8], out: &mut [u8]) -> cose::Result<usize> {
+        let signature = self.0.sign(message).map_err(|_| cose::Error::InvalidSignature)?;
+        out[..64].copy_from_slice(&signature);
+        Ok(64)
+    }
+}
 
 fn sign_verify(signer: &dyn cose::Signer, verifier: &dyn cose::Verifier, alg: Algorithm) {
     let protected = Header::builder().algorithm(alg).build_protected().unwrap();
@@ -20,18 +56,25 @@ fn sign_verify(signer: &dyn cose::Signer, verifier: &dyn cose::Verifier, alg: Al
 }
 
 #[test]
-fn ed25519_roundtrip() {
+fn ed25519_verification_only() {
     let secret = ed25519::SecretKey::generate().unwrap();
     let public = secret.public_key();
-    sign_verify(&secret, &public, Algorithm::Ed25519);
+    sign_verify(&Ed25519Signer(&secret), &public, Algorithm::Ed25519);
 }
 
 #[test]
-fn p256_roundtrip() {
+fn ed448_roundtrip() {
+    let secret = ed448::SecretKey::generate().unwrap();
+    let public = secret.public_key();
+    sign_verify(&secret, &public, Algorithm::Ed448);
+}
+
+#[test]
+fn p256_verification_only() {
     let secret = p256::SecretKey::generate().unwrap();
     let public = secret.public_key();
-    sign_verify(&secret, &public, Algorithm::ESP256);
-    sign_verify(&secret, &public, Algorithm::ES256);
+    sign_verify(&P256Signer(&secret), &public, Algorithm::ESP256);
+    sign_verify(&P256Signer(&secret), &public, Algorithm::ES256);
 }
 
 #[test]
@@ -70,13 +113,17 @@ fn mldsa87_roundtrip() {
 }
 
 #[test]
-fn detached_payload_and_untagged() {
-    let secret = ed25519::SecretKey::generate().unwrap();
+fn mldsa44_ed25519_roundtrip() {
+    let secret = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
     let public = secret.public_key();
-    let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
-        .build_protected()
-        .unwrap();
+    sign_verify(&secret, &public, Algorithm::MlDsa44Ed25519);
+}
+
+#[test]
+fn detached_payload_and_untagged() {
+    let secret = ed448::SecretKey::generate().unwrap();
+    let public = secret.public_key();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
 
     let token = Sign1Builder::new()
         .protected(protected)
@@ -96,9 +143,9 @@ fn detached_payload_and_untagged() {
 
 #[test]
 fn sign_with_multiple_signers() {
-    let ed = ed25519::SecretKey::generate().unwrap();
+    let ed = ed448::SecretKey::generate().unwrap();
     let ed_public = ed.public_key();
-    let ec = p256::SecretKey::generate().unwrap();
+    let ec = p521::SecretKey::generate().unwrap();
     let ec_public = ec.public_key();
 
     let body = Header::builder()
@@ -110,17 +157,14 @@ fn sign_with_multiple_signers() {
         .payload(b"{}")
         .add_signature(
             &ed,
-            Header::builder()
-                .algorithm(Algorithm::Ed25519)
-                .build_protected()
-                .unwrap(),
+            Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap(),
             Header::empty_unprotected(),
         )
         .unwrap()
         .add_signature(
             &ec,
             Header::builder()
-                .algorithm(Algorithm::ESP256)
+                .algorithm(Algorithm::ESP512)
                 .build_protected()
                 .unwrap(),
             Header::empty_unprotected(),
@@ -184,12 +228,6 @@ fn cose_key_roundtrip() {
     assert_eq!(parsed.alg(), Some(Algorithm::ESP256));
     let recovered = p256::PublicKey::try_from(&parsed).unwrap();
     assert_eq!(recovered.to_bytes(), public.to_bytes());
-
-    let secret_key = CoseKey::from(&secret);
-    let secret_key_bytes = secret_key.to_vec();
-    let parsed = CoseKey::from_slice(&secret_key_bytes).unwrap();
-    let recovered = p256::SecretKey::try_from(&parsed).unwrap();
-    assert_eq!(recovered.to_bytes(), secret.to_bytes());
 }
 
 #[test]
@@ -202,6 +240,24 @@ fn ed25519_key_roundtrip() {
     assert_eq!(parsed.okp().unwrap().crv, Curve::Ed25519);
     let recovered = ed25519::PublicKey::try_from(&parsed).unwrap();
     assert_eq!(recovered.to_bytes(), public.to_bytes());
+}
+
+#[test]
+fn ed448_key_roundtrip() {
+    let secret = ed448::SecretKey::generate().unwrap();
+    let public = secret.public_key();
+    let bytes = CoseKey::from(&public).to_vec();
+    let parsed = CoseKey::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.kty().unwrap(), KeyType::Okp);
+    assert_eq!(parsed.alg(), Some(Algorithm::Ed448));
+    assert_eq!(parsed.okp().unwrap().crv, Curve::Ed448);
+    let recovered = ed448::PublicKey::try_from(&parsed).unwrap();
+    assert_eq!(recovered.to_bytes(), public.to_bytes());
+
+    let secret_bytes = CoseKey::from(&secret).to_vec();
+    let parsed = CoseKey::from_slice(&secret_bytes).unwrap();
+    let recovered = ed448::SecretKey::try_from(&parsed).unwrap();
+    assert_eq!(recovered.to_bytes(), secret.to_bytes());
 }
 
 #[test]
@@ -219,6 +275,23 @@ fn mldsa_key_roundtrip() {
     let parsed = CoseKey::from_slice(&secret_bytes).unwrap();
     let recovered = MlDsa44SecretKey::try_from(&parsed).unwrap();
     assert_eq!(recovered.seed(), secret.seed());
+}
+
+#[test]
+fn mldsa44_ed25519_key_roundtrip() {
+    let secret = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+    let public = secret.public_key();
+    let bytes = CoseKey::from(&public).to_vec();
+    let parsed = CoseKey::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.kty().unwrap(), KeyType::Akp);
+    assert_eq!(parsed.alg(), Some(Algorithm::MlDsa44Ed25519));
+    let recovered = MlDsa44Ed25519Sha512PublicKey::try_from(&parsed).unwrap();
+    assert_eq!(recovered.to_bytes(), public.to_bytes());
+
+    let secret_bytes = CoseKey::from(&secret).to_vec();
+    let parsed = CoseKey::from_slice(&secret_bytes).unwrap();
+    let recovered = MlDsa44Ed25519Sha512SecretKey::try_from(&parsed).unwrap();
+    assert_eq!(recovered.to_bytes(), secret.to_bytes());
 }
 
 #[test]
@@ -298,12 +371,12 @@ fn duplicate_header_label_is_rejected() {
 
 #[test]
 fn no_alloc_sign_and_verify() {
-    let secret = ed25519::SecretKey::generate().unwrap();
+    let secret = ed448::SecretKey::generate().unwrap();
     let public = secret.public_key();
 
     let mut protected_buf = [0u8; 64];
     let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .key_id(b"key-1")
         .build_protected_into(&mut protected_buf)
         .unwrap();
@@ -324,14 +397,14 @@ fn no_alloc_sign_and_verify() {
 
 #[test]
 fn verify_with_key_set_alloc() {
-    let secret = ed25519::SecretKey::generate().unwrap();
+    let secret = ed448::SecretKey::generate().unwrap();
     let public = secret.public_key();
 
     let mut key_buf = [0u8; 128];
     let key = KeyBuilder::new(KeyType::Okp)
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .key_id(b"key-1")
-        .okp(Curve::Ed25519, &public.to_bytes())
+        .okp(Curve::Ed448, &public.to_bytes())
         .build_into(&mut key_buf)
         .unwrap();
     let key_set = KeySetBuilder::new()
@@ -340,7 +413,7 @@ fn verify_with_key_set_alloc() {
         .unwrap();
 
     let protected = Header::builder()
-        .algorithm(Algorithm::Ed25519)
+        .algorithm(Algorithm::Ed448)
         .key_id(b"key-1")
         .build_protected()
         .unwrap();
@@ -358,6 +431,43 @@ fn verify_with_key_set_alloc() {
     let mut scratch = [0u8; 128];
     message
         .verify_with_key_set_scratch(&key_set, b"", &VerifyOptions::default(), &mut scratch)
+        .unwrap();
+}
+
+#[test]
+fn verify_with_key_set_ed448_and_composite() {
+    let ed = ed448::SecretKey::generate().unwrap();
+    let ed_public = ed.public_key();
+    let protected = Header::builder().algorithm(Algorithm::Ed448).build_protected().unwrap();
+    let token = Sign1Builder::new()
+        .protected(protected)
+        .payload(b"hello")
+        .sign(&ed)
+        .unwrap();
+    let key_set = KeySetBuilder::new().push(CoseKey::from(&ed_public)).build().unwrap();
+    let message = Sign1::from_slice(&token).unwrap();
+    message
+        .verify_with_key_set(&key_set, b"", &VerifyOptions::default())
+        .unwrap();
+
+    let composite = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+    let composite_public = composite.public_key();
+    let protected = Header::builder()
+        .algorithm(Algorithm::MlDsa44Ed25519)
+        .build_protected()
+        .unwrap();
+    let token = Sign1Builder::new()
+        .protected(protected)
+        .payload(b"hello")
+        .sign(&composite)
+        .unwrap();
+    let key_set = KeySetBuilder::new()
+        .push(CoseKey::from(&composite_public))
+        .build()
+        .unwrap();
+    let message = Sign1::from_slice(&token).unwrap();
+    message
+        .verify_with_key_set(&key_set, b"", &VerifyOptions::default())
         .unwrap();
 }
 

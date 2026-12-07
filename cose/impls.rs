@@ -4,14 +4,15 @@ use core::fmt;
 
 use constant_time_eq::constant_time_eq;
 #[cfg(feature = "random")]
-use crypto::mldsa::{MlDsa44SecretKey, MlDsa65SecretKey, MlDsa87SecretKey};
+use crypto::mldsa::{MlDsa44Ed25519Sha512SecretKey, MlDsa44SecretKey, MlDsa65SecretKey, MlDsa87SecretKey};
 use crypto::{
     Hasher,
+    curve448::ed448,
     curve25519::ed25519,
     hmac::Hmac,
     mldsa::{
-        ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_SIGNATURE_SIZE, ML_DSA_87_SIGNATURE_SIZE, MlDsa44PublicKey,
-        MlDsa65PublicKey, MlDsa87PublicKey,
+        ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_SIGNATURE_SIZE, ML_DSA_87_SIGNATURE_SIZE, MlDsa44Ed25519Sha512PublicKey,
+        MlDsa44PublicKey, MlDsa65PublicKey, MlDsa87PublicKey,
     },
     p256, p384, p521, rsa,
     sha2::{Sha256, Sha384, Sha512},
@@ -126,25 +127,8 @@ fn copy_tag(tag: &crypto::Hash, len: usize, out: &mut [u8]) -> Result<usize> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Ed25519
+// Ed25519 (verification only)
 ////////////////////////////////////////////////////////////////////////////////
-
-impl Signer for ed25519::SecretKey {
-    #[inline]
-    fn algorithm(&self) -> Algorithm {
-        Algorithm::Ed25519
-    }
-
-    #[inline]
-    fn signature_len(&self) -> usize {
-        64
-    }
-
-    fn sign_into(&self, message: &[u8], out: &mut [u8]) -> Result<usize> {
-        let signature = self.sign(message);
-        copy_signature(&signature, out)
-    }
-}
 
 impl Verifier for ed25519::PublicKey {
     #[inline]
@@ -155,6 +139,39 @@ impl Verifier for ed25519::PublicKey {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
         let signature: &[u8; 64] = signature.try_into().map_err(|_| Error::InvalidSignature)?;
         ed25519::PublicKey::verify(self, message, signature).map_err(|_| Error::InvalidSignature)
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Ed448
+////////////////////////////////////////////////////////////////////////////////
+
+impl Signer for ed448::SecretKey {
+    #[inline]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::Ed448
+    }
+
+    #[inline]
+    fn signature_len(&self) -> usize {
+        ed448::SIGNATURE_SIZE
+    }
+
+    fn sign_into(&self, message: &[u8], out: &mut [u8]) -> Result<usize> {
+        let signature = self.sign(message);
+        copy_signature(&signature, out)
+    }
+}
+
+impl Verifier for ed448::PublicKey {
+    #[inline]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::Ed448
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        let signature: &[u8; ed448::SIGNATURE_SIZE] = signature.try_into().map_err(|_| Error::InvalidSignature)?;
+        ed448::PublicKey::verify(self, message, signature).map_err(|_| Error::InvalidSignature)
     }
 }
 
@@ -210,7 +227,7 @@ macro_rules! ecdsa_verifier {
     };
 }
 
-ecdsa_signer!(p256::SecretKey, Algorithm::ESP256, 64);
+// P-256 is verification-only.
 ecdsa_verifier!(p256::PublicKey, Algorithm::ESP256, 64);
 ecdsa_signer!(p384::SecretKey, Algorithm::ESP384, 96);
 ecdsa_verifier!(p384::PublicKey, Algorithm::ESP384, 96);
@@ -263,6 +280,11 @@ macro_rules! mldsa_signer {
 mldsa_verifier!(MlDsa44PublicKey, Algorithm::MlDsa44, ML_DSA_44_SIGNATURE_SIZE);
 mldsa_verifier!(MlDsa65PublicKey, Algorithm::MlDsa65, ML_DSA_65_SIGNATURE_SIZE);
 mldsa_verifier!(MlDsa87PublicKey, Algorithm::MlDsa87, ML_DSA_87_SIGNATURE_SIZE);
+mldsa_verifier!(
+    MlDsa44Ed25519Sha512PublicKey,
+    Algorithm::MlDsa44Ed25519,
+    MlDsa44Ed25519Sha512PublicKey::SIGNATURE_SIZE
+);
 
 #[cfg(feature = "random")]
 mldsa_signer!(MlDsa44SecretKey, Algorithm::MlDsa44, ML_DSA_44_SIGNATURE_SIZE);
@@ -270,6 +292,12 @@ mldsa_signer!(MlDsa44SecretKey, Algorithm::MlDsa44, ML_DSA_44_SIGNATURE_SIZE);
 mldsa_signer!(MlDsa65SecretKey, Algorithm::MlDsa65, ML_DSA_65_SIGNATURE_SIZE);
 #[cfg(feature = "random")]
 mldsa_signer!(MlDsa87SecretKey, Algorithm::MlDsa87, ML_DSA_87_SIGNATURE_SIZE);
+#[cfg(feature = "random")]
+mldsa_signer!(
+    MlDsa44Ed25519Sha512SecretKey,
+    Algorithm::MlDsa44Ed25519,
+    MlDsa44Ed25519Sha512PublicKey::SIGNATURE_SIZE
+);
 
 ////////////////////////////////////////////////////////////////////////////////
 // RSA
