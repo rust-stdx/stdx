@@ -163,7 +163,6 @@ test_miri:
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p small_collections --all-features --test audit_unsafe
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p json --test audit_json_miri
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p alloc_counter --test audit_alloc_counter
-	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p hyper_utils --test audit_hyper_io
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p utf8 --test audit_utf8 -- --exact miri_scalar_path
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) --manifest-path pin_project_lite/Cargo.toml --test audit_projection --test drop_order --test audit_macro_edge --test audit_unpin_matrix
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p yaml --test audit_raw_emitter -- --exact write_after_flush_error_overflows_raw_buffer

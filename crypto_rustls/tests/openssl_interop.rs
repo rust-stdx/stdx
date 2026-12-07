@@ -158,11 +158,23 @@ fn generate_certificate(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Accepts a connection, waiting at most ten seconds for one to arrive.
+///
+/// Returns `None` if no peer connects in time or the listener fails. The
+/// returned stream is always in blocking mode, which rustls requires: the
+/// listener is non-blocking so that acceptance can time out, and BSD-derived
+/// platforms (macOS in particular) make an accepted socket inherit that
+/// `O_NONBLOCK` flag, unlike Linux.
 fn accept_with_timeout(listener: &TcpListener) -> Option<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match listener.accept() {
-            Ok((stream, _)) => return Some(stream),
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_err() {
+                    return None;
+                }
+                return Some(stream);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
                     return None;
@@ -957,6 +969,16 @@ fn tls13_chacha20_poly1305_sha256_client_interop_with_openssl() {
 #[test]
 fn tls13_chacha20_poly1305_sha256_server_interop_with_openssl() {
     server_cipher_interop_with_openssl(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+}
+
+#[test]
+fn tls13_aes_128_gcm_sha256_client_interop_with_openssl() {
+    client_cipher_interop_with_openssl(CipherSuite::TLS13_AES_128_GCM_SHA256);
+}
+
+#[test]
+fn tls13_aes_128_gcm_sha256_server_interop_with_openssl() {
+    server_cipher_interop_with_openssl(CipherSuite::TLS13_AES_128_GCM_SHA256);
 }
 
 #[test]

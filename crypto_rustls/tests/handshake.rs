@@ -193,6 +193,7 @@ fn every_cipher_suite_handshakes() {
     for suite in [
         CipherSuite::TLS13_AES_256_GCM_SHA384,
         CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
     ] {
         let mut provider = crypto_rustls::default_provider();
         provider.cipher_suites.retain(|candidate| candidate.suite() == suite);
@@ -203,6 +204,23 @@ fn every_cipher_suite_handshakes() {
         assert_eq!(negotiated, suite);
         assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
     }
+}
+
+/// Rustls refuses to construct QUIC sessions unless the provider contains a
+/// QUIC-compatible AES-128-GCM suite. This is the regression that broke the
+/// HTTP/3 tests when AES-128 was removed from the provider.
+#[test]
+fn quic_sessions_can_be_constructed() {
+    use rustls::quic;
+
+    let (client, server) = configs(crypto_rustls::default_provider(), p384_key());
+
+    let name = ServerName::try_from("example.com").unwrap().to_owned();
+    let client = quic::ClientConnection::new(client, quic::Version::V1, name, Vec::new());
+    assert!(client.is_ok(), "{:?}", client.err());
+
+    let server = quic::ServerConnection::new(server, quic::Version::V1, Vec::new());
+    assert!(server.is_ok(), "{:?}", server.err());
 }
 
 #[test]

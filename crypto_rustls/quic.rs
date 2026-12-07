@@ -6,7 +6,7 @@
 //! perform AEAD protection of packet payloads; the header protection keys
 //! apply the AES-ECB or ChaCha20 mask defined in RFC 9001 §5.4.
 //!
-//! [`AES_128_GCM`] is also retained for Initial packets, which RFC 9001
+//! [`AES_128_GCM`] is also used for Initial packets, which RFC 9001
 //! requires to use AES-128-GCM regardless of the negotiated TLS cipher suite.
 
 use crypto::{
@@ -92,7 +92,8 @@ impl Algorithm for KeyBuilder {
 /// QUIC Initial packet protection parameters.
 ///
 /// RFC 9001 section 5.2 fixes Initial keys to AES-128-GCM, so this is used even
-/// though `TLS_AES_128_GCM_SHA256` is not offered for TLS records.
+/// when the negotiated TLS record cipher suite is AES-256-GCM or
+/// ChaCha20-Poly1305.
 pub(crate) static AES_128_GCM: KeyBuilder = KeyBuilder {
     packet: PacketAlgorithm::Aes128Gcm,
     header: HeaderAlgorithm::Aes128,

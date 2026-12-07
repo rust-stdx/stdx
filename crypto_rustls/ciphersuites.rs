@@ -1,9 +1,10 @@
 //! TLS 1.3 cipher suites for this provider.
 //!
-//! Two 256-bit suites are offered, in priority order: AES-256-GCM and
-//! ChaCha20-Poly1305. `TLS_AES_128_GCM_SHA256` is retained for QUIC Initial
-//! keys (RFC 9001 §5.2) and for callers that explicitly opt in, but it is not
-//! offered by [`default_provider`](crate::default_provider).
+//! Three suites are offered, in priority order: AES-256-GCM,
+//! ChaCha20-Poly1305, and AES-128-GCM. AES-128-GCM is last because the 256-bit
+//! suites are preferred, but it must remain in the provider: rustls requires a
+//! QUIC-compatible `TLS_AES_128_GCM_SHA256` to create QUIC connections and to
+//! protect Initial packets (RFC 9001 §5.2).
 
 use rustls::{
     CipherSuite, SupportedCipherSuite, Tls13CipherSuite,
@@ -13,13 +14,17 @@ use rustls::{
 use crate::{aead, hash, hmac, quic};
 
 /// All cipher suites offered by this provider, in preference order.
-pub(crate) static ALL_CIPHER_SUITES: &[SupportedCipherSuite] =
-    &[TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256];
+pub(crate) static ALL_CIPHER_SUITES: &[SupportedCipherSuite] = &[
+    TLS13_AES_256_GCM_SHA384,
+    TLS13_CHACHA20_POLY1305_SHA256,
+    TLS13_AES_128_GCM_SHA256,
+];
 
 /// `TLS_AES_128_GCM_SHA256`.
 ///
-/// Not offered for TLS records by [`default_provider`](crate::default_provider);
-/// retained for QUIC Initial keys and for callers that explicitly opt in.
+/// Offered last so the 256-bit suites are preferred. It must stay in the
+/// provider because rustls requires a QUIC-compatible AES-128-GCM suite to
+/// create QUIC connections and derive Initial keys (RFC 9001 §5.2).
 pub(crate) static TLS13_AES_128_GCM_SHA256: SupportedCipherSuite = SupportedCipherSuite::Tls13(&Tls13CipherSuite {
     common: CipherSuiteCommon {
         suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
@@ -76,6 +81,7 @@ mod tests {
             [
                 CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
             ]
         );
 
@@ -85,18 +91,39 @@ mod tests {
     }
 
     #[test]
-    fn aes_128_is_not_offered() {
-        let offered: Vec<CipherSuite> = ALL_CIPHER_SUITES.iter().map(|suite| suite.suite()).collect();
-        assert!(!offered.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
+    fn aes_128_is_offered_last() {
+        assert_eq!(
+            ALL_CIPHER_SUITES.last().map(|suite| suite.suite()),
+            Some(CipherSuite::TLS13_AES_128_GCM_SHA256)
+        );
     }
 
     #[test]
-    fn quic_initial_suite_is_aes_128_even_when_not_offered() {
-        let offered: Vec<CipherSuite> = ALL_CIPHER_SUITES.iter().map(|suite| suite.suite()).collect();
-        assert!(!offered.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
-
+    fn quic_initial_suite_is_aes_128() {
         let suite = crate::quic_initial_suite();
         assert_eq!(suite.suite.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
+    }
+
+    /// Rustls refuses to create QUIC connections unless the provider contains
+    /// a QUIC-compatible AES-128-GCM suite. This guards the provider list
+    /// against a regression that would break HTTP/3.
+    #[test]
+    fn default_provider_supports_quic() {
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h3".to_vec()];
+
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connection = rustls::quic::ClientConnection::new(
+            std::sync::Arc::new(config),
+            rustls::quic::Version::V1,
+            name,
+            Vec::new(),
+        );
+        assert!(connection.is_ok(), "{:?}", connection.err());
     }
 
     #[test]

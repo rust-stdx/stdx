@@ -140,11 +140,21 @@ fn parse_nameserver(value: &str) -> Option<(IpAddr, Option<u32>)> {
     Some((address, scope_id))
 }
 
-#[cfg(all(feature = "system-config", unix))]
+/// Resolves an IPv6 zone identifier to an interface index.
+///
+/// A numeric zone (`%7`) is already an interface index and is accepted on every
+/// platform. A named zone (`%en0`) is resolved with `if_nametoindex` on Unix and
+/// is rejected elsewhere.
+#[cfg(feature = "system-config")]
 fn interface_index(zone: &str) -> Option<u32> {
     if let Ok(index) = zone.parse::<u32>() {
         return Some(index);
     }
+    interface_index_from_name(zone)
+}
+
+#[cfg(all(feature = "system-config", unix))]
+fn interface_index_from_name(zone: &str) -> Option<u32> {
     let name = CString::new(zone).ok()?;
     // SAFETY: `name` is a valid NUL-terminated C string for the duration of
     // the call, and `if_nametoindex` does not retain the pointer.
@@ -153,7 +163,7 @@ fn interface_index(zone: &str) -> Option<u32> {
 }
 
 #[cfg(all(feature = "system-config", not(unix)))]
-fn interface_index(_zone: &str) -> Option<u32> {
+fn interface_index_from_name(_zone: &str) -> Option<u32> {
     None
 }
 

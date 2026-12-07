@@ -41,7 +41,9 @@ impl QuicClientConfig {
     /// HTTP/3, `h3`) before calling this function. TLS 1.3 must be enabled.
     ///
     /// QUIC Initial keys always use AES-128-GCM (RFC 9001 section 5.2), so this
-    /// does not depend on the cipher suites offered by the TLS provider.
+    /// does not depend on the negotiated TLS cipher suite. The provider must
+    /// still include a QUIC-compatible AES-128-GCM suite because rustls checks
+    /// for one when it creates the QUIC connection.
     pub(crate) fn new(inner: Arc<rustls::ClientConfig>) -> Self {
         QuicClientConfig {
             inner,
