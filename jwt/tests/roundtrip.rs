@@ -1,9 +1,12 @@
 #![cfg(feature = "std")]
 
 use crypto::{
+    curve448::ed448,
     curve25519::ed25519,
     mldsa::{
-        MlDsa44PublicKey, MlDsa44SecretKey, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa87PublicKey, MlDsa87SecretKey,
+        MlDsa44Ed25519Sha512PublicKey, MlDsa44Ed25519Sha512SecretKey, MlDsa44PublicKey, MlDsa44SecretKey,
+        MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65PublicKey, MlDsa65SecretKey,
+        MlDsa87Ed448Shake256PublicKey, MlDsa87Ed448Shake256SecretKey, MlDsa87PublicKey, MlDsa87SecretKey,
     },
     p256, p384, p521,
 };
@@ -29,17 +32,17 @@ fn assert_sign_verify<V: Verifier>(signing_key: &dyn Signer, verifying_key: &V, 
 }
 
 #[test]
-fn ed25519_roundtrip() {
-    let secret_key = ed25519::SecretKey::generate().unwrap();
+fn ed448_roundtrip() {
+    let secret_key = ed448::SecretKey::generate().unwrap();
     let public_key = secret_key.public_key();
-    assert_sign_verify(&secret_key, &public_key, Algorithm::EdDSA);
+    assert_sign_verify(&secret_key, &public_key, Algorithm::Ed448);
 }
 
 #[test]
-fn p256_roundtrip() {
-    let secret_key = p256::SecretKey::generate().unwrap();
+fn p384_roundtrip() {
+    let secret_key = p384::SecretKey::generate().unwrap();
     let public_key = secret_key.public_key();
-    assert_sign_verify(&secret_key, &public_key, Algorithm::ES256);
+    assert_sign_verify(&secret_key, &public_key, Algorithm::ES384);
 }
 
 #[test]
@@ -49,12 +52,86 @@ fn p521_roundtrip() {
     assert_sign_verify(&secret_key, &public_key, Algorithm::ES512);
 }
 
-fn sign_es384(secret_key: &p384::SecretKey, header: &Header, claims: &json::OwnedValue) -> String {
+fn sign_p256(secret_key: &p256::SecretKey, header: &Header, claims: &json::OwnedValue) -> String {
     let header_base64 = base64::encode(json::to_string(header).as_bytes(), base64::Alphabet::UrlNoPadding);
     let claims_base64 = base64::encode(json::to_string(claims).as_bytes(), base64::Alphabet::UrlNoPadding);
     let signing_input = format!("{header_base64}.{claims_base64}");
     let signature = secret_key.sign(signing_input.as_bytes()).unwrap();
     format!("{signing_input}.{}", base64::encode(signature, base64::Alphabet::UrlNoPadding))
+}
+
+#[test]
+fn p256_verification_only() {
+    let secret_key = p256::SecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
+    let header = Header {
+        alg: Algorithm::ES256,
+        ..Default::default()
+    };
+
+    // P-256 signing is no longer exposed by JWT, but externally produced ES256
+    // tokens must still verify.
+    let token = sign_p256(&secret_key, &header, &claims());
+    let parsed_header = parse_header(&token).unwrap();
+    let verified: json::OwnedValue =
+        parse_and_verify(&public_key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    // A JWK containing private P-256 material still decodes as a public key and
+    // can verify, but cannot sign.
+    let mut jwk = Jwk::from(&public_key);
+    if let JwkCrypto::Ec {
+        d, ..
+    } = &mut jwk.crypto
+    {
+        *d = Some(secret_key.to_bytes().into());
+    }
+    let key = Key::try_from(&jwk).unwrap();
+    assert!(matches!(key, Key::P256Public(_)));
+    assert!(!key.is_secret_key());
+    parse_and_verify::<json::OwnedValue>(&key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert!(matches!(sign(&key, &header, &claims()), Err(Error::InvalidKey)));
+}
+
+fn sign_ed25519(secret_key: &ed25519::SecretKey, header: &Header, claims: &json::OwnedValue) -> String {
+    let header_base64 = base64::encode(json::to_string(header).as_bytes(), base64::Alphabet::UrlNoPadding);
+    let claims_base64 = base64::encode(json::to_string(claims).as_bytes(), base64::Alphabet::UrlNoPadding);
+    let signing_input = format!("{header_base64}.{claims_base64}");
+    let signature = secret_key.sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", base64::encode(signature, base64::Alphabet::UrlNoPadding))
+}
+
+#[test]
+fn ed25519_verification_only() {
+    let secret_key = ed25519::SecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
+    let header = Header {
+        alg: Algorithm::EdDSA,
+        ..Default::default()
+    };
+
+    // Ed25519 signing is no longer exposed by JWT, but externally produced
+    // Ed25519 tokens must still verify.
+    let token = sign_ed25519(&secret_key, &header, &claims());
+    let parsed_header = parse_header(&token).unwrap();
+    let verified: json::OwnedValue =
+        parse_and_verify(&public_key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    // A JWK containing private Ed25519 material still decodes as a public key
+    // and can verify, but cannot sign.
+    let mut jwk = Jwk::from(&public_key);
+    if let JwkCrypto::Okp {
+        d, ..
+    } = &mut jwk.crypto
+    {
+        *d = Some(secret_key.to_bytes().into());
+    }
+    let key = Key::try_from(&jwk).unwrap();
+    assert!(matches!(key, Key::Ed25519Public(_)));
+    assert!(!key.is_secret_key());
+    parse_and_verify::<json::OwnedValue>(&key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert!(matches!(sign(&key, &header, &claims()), Err(Error::InvalidKey)));
 }
 
 #[test]
@@ -65,7 +142,7 @@ fn p384_public_verify() {
         alg: Algorithm::ES384,
         ..Default::default()
     };
-    let token = sign_es384(&secret_key, &header, &claims());
+    let token = sign(&secret_key, &header, &claims()).unwrap();
 
     let parsed_header = parse_header(&token).unwrap();
     assert_eq!(parsed_header.alg, Algorithm::ES384);
@@ -83,7 +160,7 @@ fn p384_tampered_token_is_rejected() {
         alg: Algorithm::ES384,
         ..Default::default()
     };
-    let token = sign_es384(&secret_key, &header, &claims());
+    let token = sign(&secret_key, &header, &claims()).unwrap();
 
     let mut tampered = token.clone();
     let last = tampered.pop().unwrap();
@@ -93,13 +170,6 @@ fn p384_tampered_token_is_rejected() {
     let result: Result<json::OwnedValue, _> =
         parse_and_verify(&public_key, &parsed_header, &tampered, &VerifyOptions::default());
     assert!(result.is_err());
-}
-
-#[test]
-fn blake3_roundtrip() {
-    let key = [7u8; 32];
-    let signing_key = SecretKey::new(Algorithm::BLAKE3, &key);
-    assert_sign_verify(&signing_key, &signing_key, Algorithm::BLAKE3);
 }
 
 #[test]
@@ -133,20 +203,6 @@ fn hmac_short_key_is_rejected() {
 
     assert!(matches!(
         sign(&SecretKey::new(Algorithm::HS256, &key), &header, &claims()),
-        Err(Error::InvalidKey)
-    ));
-}
-
-#[test]
-fn blake3_short_key_is_rejected() {
-    let key = [7u8; 16];
-    let header = Header {
-        alg: Algorithm::BLAKE3,
-        ..Default::default()
-    };
-
-    assert!(matches!(
-        sign(&SecretKey::new(Algorithm::BLAKE3, &key), &header, &claims()),
         Err(Error::InvalidKey)
     ));
 }
@@ -187,11 +243,32 @@ fn mldsa87_roundtrip() {
 }
 
 #[test]
+fn mldsa44_ed25519_roundtrip() {
+    let secret_key = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+    let public_key = secret_key.public_key();
+    assert_sign_verify(&secret_key, &public_key, Algorithm::MlDsa44Ed25519);
+}
+
+#[test]
+fn mldsa65_ed25519_roundtrip() {
+    let secret_key = MlDsa65Ed25519Sha512SecretKey::new(&[5u8; 64]);
+    let public_key = secret_key.public_key();
+    assert_sign_verify(&secret_key, &public_key, Algorithm::MlDsa65Ed25519);
+}
+
+#[test]
+fn mldsa87_ed448_roundtrip() {
+    let secret_key = MlDsa87Ed448Shake256SecretKey::new(&[6u8; 89]);
+    let public_key = secret_key.public_key();
+    assert_sign_verify(&secret_key, &public_key, Algorithm::MlDsa87Ed448);
+}
+
+#[test]
 fn tampered_token_is_rejected() {
-    let secret_key = ed25519::SecretKey::generate().unwrap();
+    let secret_key = ed448::SecretKey::generate().unwrap();
     let public_key = secret_key.public_key();
     let header = Header {
-        alg: Algorithm::EdDSA,
+        alg: Algorithm::Ed448,
         ..Default::default()
     };
     let token = sign(&secret_key, &header, &claims()).unwrap();
@@ -211,11 +288,37 @@ fn jwk_roundtrip_ed25519() {
     let secret_key = ed25519::SecretKey::generate().unwrap();
 
     let public_jwk = Jwk::from(&secret_key.public_key());
+    assert_eq!(public_jwk.algorithm, Algorithm::EdDSA);
+    let json = json::to_string(&public_jwk);
+    assert!(json.contains(r#""crv":"Ed25519""#), "{json}");
+
     let public_key = ed25519::PublicKey::try_from(&public_jwk).unwrap();
     assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
 
+    let decoded: Jwk = json::from_str(&json).unwrap();
+    let public_key = ed25519::PublicKey::try_from(&decoded).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+}
+
+#[test]
+fn jwk_roundtrip_ed448() {
+    let secret_key = ed448::SecretKey::generate().unwrap();
+
+    let public_jwk = Jwk::from(&secret_key.public_key());
+    assert_eq!(public_jwk.algorithm, Algorithm::Ed448);
+    let json = json::to_string(&public_jwk);
+    assert!(json.contains(r#""crv":"Ed448""#), "{json}");
+
+    let public_key = ed448::PublicKey::try_from(&public_jwk).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
+    let decoded: Jwk = json::from_str(&json).unwrap();
+    assert_eq!(decoded.algorithm, Algorithm::Ed448);
+    let public_key = ed448::PublicKey::try_from(&decoded).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
     let secret_jwk = Jwk::from(&secret_key);
-    let secret_key2 = ed25519::SecretKey::try_from(&secret_jwk).unwrap();
+    let secret_key2 = ed448::SecretKey::try_from(&secret_jwk).unwrap();
     assert_eq!(secret_key2.to_bytes(), secret_key.to_bytes());
 }
 
@@ -224,16 +327,20 @@ fn jwk_roundtrip_p256() {
     let secret_key = p256::SecretKey::generate().unwrap();
 
     let public_jwk = Jwk::from(&secret_key.public_key());
+    assert_eq!(public_jwk.algorithm, Algorithm::ES256);
+    let json = json::to_string(&public_jwk);
+    assert!(json.contains(r#""crv":"P-256""#), "{json}");
+
     let public_key = p256::PublicKey::try_from(&public_jwk).unwrap();
     assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
 
-    let secret_jwk = Jwk::from(&secret_key);
-    let secret_key2 = p256::SecretKey::try_from(&secret_jwk).unwrap();
-    assert_eq!(secret_key2.to_bytes(), secret_key.to_bytes());
+    let decoded: Jwk = json::from_str(&json).unwrap();
+    let public_key = p256::PublicKey::try_from(&decoded).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
 }
 
 #[test]
-fn jwk_roundtrip_p384_public() {
+fn jwk_roundtrip_p384() {
     let secret_key = p384::SecretKey::generate().unwrap();
 
     let public_jwk = Jwk::from(&secret_key.public_key());
@@ -241,9 +348,22 @@ fn jwk_roundtrip_p384_public() {
 
     let json = json::to_string(&public_jwk);
     assert!(json.contains(r#""crv":"P-384""#), "{json}");
+    assert!(!json.contains(r#""d":"#), "{json}");
 
     let public_key = p384::PublicKey::try_from(&public_jwk).unwrap();
     assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
+    let secret_jwk = Jwk::from(&secret_key);
+    let secret_json = json::to_string(&secret_jwk);
+    assert!(secret_json.contains(r#""crv":"P-384""#), "{secret_json}");
+    assert!(secret_json.contains(r#""d":"#), "{secret_json}");
+
+    let secret_key2 = p384::SecretKey::try_from(&secret_jwk).unwrap();
+    assert_eq!(secret_key2.to_bytes(), secret_key.to_bytes());
+
+    let decoded: Jwk = json::from_str(&secret_json).unwrap();
+    let secret_key3 = p384::SecretKey::try_from(&decoded).unwrap();
+    assert_eq!(secret_key3.to_bytes(), secret_key.to_bytes());
 }
 
 #[test]
@@ -269,7 +389,7 @@ fn jwk_roundtrip_oct() {
     let key = [7u8; 32];
     let message = b"message";
 
-    for algorithm in [Algorithm::BLAKE3, Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+    for algorithm in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
         let jwk = Jwk::from(&SecretKey::new(algorithm, &key));
         assert_eq!(jwk.algorithm, algorithm);
 
@@ -335,6 +455,64 @@ fn jwk_roundtrip_mldsa87() {
 }
 
 #[test]
+fn jwk_roundtrip_mldsa44_ed25519() {
+    let secret_key = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+
+    let public_jwk = Jwk::from(&secret_key.public_key());
+    let public_key = MlDsa44Ed25519Sha512PublicKey::try_from(&public_jwk).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
+    let secret_jwk = Jwk::from(&secret_key);
+    let secret_key2 = MlDsa44Ed25519Sha512SecretKey::try_from(&secret_jwk).unwrap();
+    assert_eq!(secret_key2.public_key().to_bytes(), secret_key.public_key().to_bytes());
+
+    let json = json::to_string(&secret_jwk);
+    assert!(json.contains(r#""kty":"AKP""#), "{json}");
+    assert!(json.contains(r#""alg":"ML-DSA-44-Ed25519""#), "{json}");
+    assert!(json.contains(r#""pub":"#), "{json}");
+    assert!(json.contains(r#""priv":"#), "{json}");
+
+    let decoded: Jwk = json::from_str(&json).unwrap();
+    assert_eq!(decoded.algorithm, Algorithm::MlDsa44Ed25519);
+    let decoded_key = MlDsa44Ed25519Sha512SecretKey::try_from(&decoded).unwrap();
+    assert_eq!(decoded_key.public_key().to_bytes(), secret_key.public_key().to_bytes());
+}
+
+#[test]
+fn jwk_roundtrip_mldsa65_ed25519() {
+    let secret_key = MlDsa65Ed25519Sha512SecretKey::new(&[5u8; 64]);
+
+    let public_jwk = Jwk::from(&secret_key.public_key());
+    let public_key = MlDsa65Ed25519Sha512PublicKey::try_from(&public_jwk).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
+    let secret_jwk = Jwk::from(&secret_key);
+    let secret_key2 = MlDsa65Ed25519Sha512SecretKey::try_from(&secret_jwk).unwrap();
+    assert_eq!(secret_key2.public_key().to_bytes(), secret_key.public_key().to_bytes());
+
+    let json = json::to_string(&secret_jwk);
+    assert!(json.contains(r#""alg":"ML-DSA-65-Ed25519""#), "{json}");
+}
+
+#[test]
+fn jwk_roundtrip_mldsa87_ed448() {
+    let secret_key = MlDsa87Ed448Shake256SecretKey::new(&[6u8; 89]);
+
+    let public_jwk = Jwk::from(&secret_key.public_key());
+    let public_key = MlDsa87Ed448Shake256PublicKey::try_from(&public_jwk).unwrap();
+    assert_eq!(public_key.to_bytes(), secret_key.public_key().to_bytes());
+
+    let secret_jwk = Jwk::from(&secret_key);
+    let secret_key2 = MlDsa87Ed448Shake256SecretKey::try_from(&secret_jwk).unwrap();
+    assert_eq!(secret_key2.public_key().to_bytes(), secret_key.public_key().to_bytes());
+
+    let json = json::to_string(&secret_jwk);
+    assert!(json.contains(r#""alg":"ML-DSA-87-Ed448""#), "{json}");
+    assert!(json.contains(r#""pub":"#), "{json}");
+    assert!(json.contains(r#""priv":"#), "{json}");
+}
+
+#[test]
 fn jwk_wrong_algorithm_is_rejected() {
     let secret_key = ed25519::SecretKey::generate().unwrap();
     let jwk = Jwk::from(&secret_key.public_key());
@@ -345,17 +523,20 @@ fn jwk_wrong_algorithm_is_rejected() {
 #[test]
 fn algorithm_display_roundtrips() {
     for alg in [
-        Algorithm::BLAKE3,
         Algorithm::HS256,
         Algorithm::HS384,
         Algorithm::HS512,
         Algorithm::EdDSA,
+        Algorithm::Ed448,
         Algorithm::ES256,
         Algorithm::ES384,
         Algorithm::ES512,
         Algorithm::MlDsa44,
         Algorithm::MlDsa65,
         Algorithm::MlDsa87,
+        Algorithm::MlDsa44Ed25519,
+        Algorithm::MlDsa65Ed25519,
+        Algorithm::MlDsa87Ed448,
         Algorithm::RS256,
         Algorithm::RS384,
         Algorithm::RS512,
@@ -385,49 +566,134 @@ fn assert_key_roundtrip(signing_key: &dyn Signer, jwk: &Jwk, alg: Algorithm) {
 #[test]
 fn key_decodes_ed25519() {
     let secret_key = ed25519::SecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
 
-    assert!(matches!(Key::try_from(&Jwk::from(&secret_key)).unwrap(), Key::Ed25519Secret(_)));
+    let public_jwk = Jwk::from(&public_key);
+    let key = Key::try_from(&public_jwk).unwrap();
+    assert!(matches!(key, Key::Ed25519Public(_)));
+    assert_eq!(Verifier::algorithm(&key), Algorithm::EdDSA);
+    assert!(!key.is_secret_key());
+
+    let header = Header {
+        alg: Algorithm::EdDSA,
+        ..Default::default()
+    };
+    let token = sign_ed25519(&secret_key, &header, &claims());
+    let parsed_header = parse_header(&token).unwrap();
+    let verified: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    // Private Ed25519 material is ignored for signing but does not prevent
+    // the public key from being recovered.
+    let mut jwk = Jwk::from(&public_key);
+    if let JwkCrypto::Okp {
+        d, ..
+    } = &mut jwk.crypto
+    {
+        *d = Some(secret_key.to_bytes().into());
+    }
+    assert!(matches!(Key::try_from(&jwk).unwrap(), Key::Ed25519Public(_)));
+}
+
+#[test]
+fn key_decodes_ed448() {
+    let secret_key = ed448::SecretKey::generate().unwrap();
+
+    assert!(matches!(Key::try_from(&Jwk::from(&secret_key)).unwrap(), Key::Ed448Secret(_)));
     assert!(matches!(
         Key::try_from(&Jwk::from(&secret_key.public_key())).unwrap(),
-        Key::Ed25519Public(_)
+        Key::Ed448Public(_)
     ));
 
-    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::EdDSA);
-    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::EdDSA);
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::Ed448);
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::Ed448);
 }
 
 #[test]
 fn key_decodes_p256() {
     let secret_key = p256::SecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
 
-    assert!(matches!(Key::try_from(&Jwk::from(&secret_key)).unwrap(), Key::P256Secret(_)));
-    assert!(matches!(
-        Key::try_from(&Jwk::from(&secret_key.public_key())).unwrap(),
-        Key::P256Public(_)
-    ));
+    let public_jwk = Jwk::from(&public_key);
+    let key = Key::try_from(&public_jwk).unwrap();
+    assert!(matches!(key, Key::P256Public(_)));
+    assert_eq!(Verifier::algorithm(&key), Algorithm::ES256);
+    assert!(!key.is_secret_key());
 
-    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::ES256);
-    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::ES256);
+    let header = Header {
+        alg: Algorithm::ES256,
+        ..Default::default()
+    };
+    let token = sign_p256(&secret_key, &header, &claims());
+    let parsed_header = parse_header(&token).unwrap();
+    let verified: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    // Private P-256 material is ignored for signing but does not prevent the
+    // public key from being recovered.
+    let mut jwk = Jwk::from(&public_key);
+    if let JwkCrypto::Ec {
+        d, ..
+    } = &mut jwk.crypto
+    {
+        *d = Some(secret_key.to_bytes().into());
+    }
+    assert!(matches!(Key::try_from(&jwk).unwrap(), Key::P256Public(_)));
 }
 
 #[test]
 fn key_decodes_p384() {
     let secret_key = p384::SecretKey::generate().unwrap();
-    let jwk = Jwk::from(&secret_key.public_key());
 
-    let key = Key::try_from(&jwk).unwrap();
-    assert!(matches!(key, Key::P384Public(_)));
+    let public_jwk = Jwk::from(&secret_key.public_key());
+    let public_key = Key::try_from(&public_jwk).unwrap();
+    assert!(matches!(public_key, Key::P384Public(_)));
+    assert_eq!(Verifier::algorithm(&public_key), Algorithm::ES384);
+    assert!(!public_key.is_secret_key());
+
+    let secret_jwk = Jwk::from(&secret_key);
+    let key = Key::try_from(&secret_jwk).unwrap();
+    assert!(matches!(key, Key::P384Secret(_)));
     assert_eq!(Verifier::algorithm(&key), Algorithm::ES384);
-    assert!(!key.is_secret_key());
+    assert_eq!(Signer::algorithm(&key), Algorithm::ES384);
+    assert!(key.is_secret_key());
 
     let header = Header {
         alg: Algorithm::ES384,
         ..Default::default()
     };
-    let token = sign_es384(&secret_key, &header, &claims());
+    let token = sign(&key, &header, &claims()).unwrap();
     let parsed_header = parse_header(&token).unwrap();
     let verified: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
     assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    let verified: json::OwnedValue =
+        parse_and_verify(&public_key, &parsed_header, &token, &VerifyOptions::default()).unwrap();
+    assert_eq!(verified["sub"].as_str(), Some("user123"));
+
+    let wrong_header = Header {
+        alg: Algorithm::ES512,
+        ..Default::default()
+    };
+    assert!(matches!(sign(&key, &wrong_header, &claims()), Err(Error::InvalidKey)));
+}
+
+#[test]
+fn key_malformed_p384_secret_is_rejected() {
+    let jwk = Jwk {
+        kid: Default::default(),
+        r#use: KeyUse::Sign,
+        algorithm: Algorithm::ES384,
+        crypto: JwkCrypto::Ec {
+            curve: EcCurve::P384,
+            x: small_collections::SmallVec::from_slice(&[0u8; 48]),
+            y: small_collections::SmallVec::from_slice(&[0u8; 48]),
+            d: Some(small_collections::SmallVec::from_slice(&[0u8; 32])),
+        },
+    };
+
+    assert!(matches!(Key::try_from(&jwk), Err(Error::InvalidKey)));
+    assert!(p384::SecretKey::try_from(&jwk).is_err());
 }
 
 #[test]
@@ -448,7 +714,7 @@ fn key_decodes_p521() {
 fn key_decodes_oct() {
     let key_bytes = [7u8; 32];
 
-    for algorithm in [Algorithm::BLAKE3, Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+    for algorithm in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
         let secret_key = SecretKey::new(algorithm, &key_bytes);
         let jwk = Jwk::from(&secret_key);
 
@@ -500,6 +766,57 @@ fn key_decodes_mldsa87() {
 }
 
 #[test]
+fn key_decodes_mldsa44_ed25519() {
+    let secret_key = MlDsa44Ed25519Sha512SecretKey::new(&[4u8; 64]);
+
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key)).unwrap(),
+        Key::MlDsa44Ed25519Secret(_)
+    ));
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key.public_key())).unwrap(),
+        Key::MlDsa44Ed25519Public(_)
+    ));
+
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::MlDsa44Ed25519);
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::MlDsa44Ed25519);
+}
+
+#[test]
+fn key_decodes_mldsa65_ed25519() {
+    let secret_key = MlDsa65Ed25519Sha512SecretKey::new(&[5u8; 64]);
+
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key)).unwrap(),
+        Key::MlDsa65Ed25519Secret(_)
+    ));
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key.public_key())).unwrap(),
+        Key::MlDsa65Ed25519Public(_)
+    ));
+
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::MlDsa65Ed25519);
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::MlDsa65Ed25519);
+}
+
+#[test]
+fn key_decodes_mldsa87_ed448() {
+    let secret_key = MlDsa87Ed448Shake256SecretKey::new(&[6u8; 89]);
+
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key)).unwrap(),
+        Key::MlDsa87Ed448Secret(_)
+    ));
+    assert!(matches!(
+        Key::try_from(&Jwk::from(&secret_key.public_key())).unwrap(),
+        Key::MlDsa87Ed448Public(_)
+    ));
+
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key), Algorithm::MlDsa87Ed448);
+    assert_key_roundtrip(&secret_key, &Jwk::from(&secret_key.public_key()), Algorithm::MlDsa87Ed448);
+}
+
+#[test]
 fn key_enum_size_is_bounded() {
     assert!(
         core::mem::size_of::<Key<'_>>() < 32 * 1024,
@@ -510,12 +827,12 @@ fn key_enum_size_is_bounded() {
 
 #[test]
 fn key_secret_signs_and_verifies() {
-    let secret_key = ed25519::SecretKey::generate().unwrap();
+    let secret_key = ed448::SecretKey::generate().unwrap();
     let jwk = Jwk::from(&secret_key);
     let key = Key::try_from(&jwk).unwrap();
 
     let header = Header {
-        alg: Algorithm::EdDSA,
+        alg: Algorithm::Ed448,
         ..Default::default()
     };
     let token = sign(&key, &header, &claims()).unwrap();
@@ -554,6 +871,40 @@ fn key_malformed_ec_key_is_rejected() {
     };
 
     assert!(matches!(Key::try_from(&jwk), Err(Error::InvalidKey)));
+}
+
+#[test]
+fn key_malformed_ed448_key_is_rejected() {
+    // An Ed448 JWK whose public key is Ed25519-sized must not be truncated.
+    let jwk = Jwk {
+        kid: Default::default(),
+        r#use: KeyUse::Sign,
+        algorithm: Algorithm::Ed448,
+        crypto: JwkCrypto::Okp {
+            curve: OkpCurve::Ed448,
+            x: small_collections::SmallVec::from_slice(&[0u8; 32]),
+            d: None,
+        },
+    };
+
+    assert!(matches!(Key::try_from(&jwk), Err(Error::InvalidKey)));
+    assert!(ed448::PublicKey::try_from(&jwk).is_err());
+}
+
+#[test]
+fn key_malformed_composite_key_is_rejected() {
+    let jwk = Jwk {
+        kid: Default::default(),
+        r#use: KeyUse::Sign,
+        algorithm: Algorithm::MlDsa65Ed25519,
+        crypto: JwkCrypto::Akp {
+            pub_key: small_collections::SmallVec::from_slice(&[0u8; 4]),
+            private_key: None,
+        },
+    };
+
+    assert!(matches!(Key::try_from(&jwk), Err(Error::InvalidKey)));
+    assert!(MlDsa65Ed25519Sha512PublicKey::try_from(&jwk).is_err());
 }
 
 #[test]

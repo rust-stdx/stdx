@@ -32,3 +32,6 @@ constant_time_eq = { path = "../constant_time_eq", default-features = false }
 crypto = { path = "../crypto", default-features = false, features = ["alloc"] }
 json = { path = "../json", default-features = false, features = ["alloc", "derive", "small_collections"] }
 small_collections = { path = "../small_collections", default-features = false }
+
+[dev-dependencies]
+hex = { path = "../hex" }

@@ -1,9 +1,12 @@
 use alloc::{borrow::Cow, string::ToString};
 
 use crypto::{
+    curve448::ed448,
     curve25519::ed25519,
     mldsa::{
-        MlDsa44PublicKey, MlDsa44SecretKey, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa87PublicKey, MlDsa87SecretKey,
+        MlDsa44Ed25519Sha512PublicKey, MlDsa44Ed25519Sha512SecretKey, MlDsa44PublicKey, MlDsa44SecretKey,
+        MlDsa65Ed25519Sha512PublicKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65PublicKey, MlDsa65SecretKey,
+        MlDsa87Ed448Shake256PublicKey, MlDsa87Ed448Shake256SecretKey, MlDsa87PublicKey, MlDsa87SecretKey,
     },
     p256, p384, p521,
 };
@@ -218,14 +221,17 @@ fn field_b64_opt<'a, 'v, const N: usize>(
 #[derive(Debug, Clone, json::Encode, json::Decode)]
 #[json(rename_all = "UPPERCASE", tag = "kty")]
 pub enum JwkCrypto {
-    /// EdDSA
+    /// OKP key material (Ed25519 or Ed448)
+    ///
+    /// Ed25519 is public-key-only; Ed448 supports public and private keys.
     Okp {
         #[json(rename = "crv")]
         curve: OkpCurve,
+        // 57 bytes holds either an Ed25519 (32-byte) or Ed448 (57-byte) key.
         #[json(with = "base64_url_no_padding")]
-        x: SmallVec<u8, 32>,
+        x: SmallVec<u8, 57>,
         #[json(with = "base64_url_no_padding::option", skip_serializing_if = "Option::is_none")]
-        d: Option<SmallVec<u8, 32>>,
+        d: Option<SmallVec<u8, 57>>,
     },
     /// ECDSA
     Ec {
@@ -254,10 +260,11 @@ pub enum JwkCrypto {
         #[json(with = "base64_url_no_padding")]
         e: SmallVec<u8, 4>,
     },
-    /// ML-DSA public key (draft "AKP" key type)
+    /// ML-DSA and composite ML-DSA key (RFC 9964 "AKP" key type)
     ///
-    /// `pub` holds the encoded public key and the optional `priv` holds the 32-byte seed the
-    /// signing key was generated from.
+    /// `pub` holds the encoded public key. For pure ML-DSA, the optional `priv` holds the
+    /// 32-byte seed the signing key was generated from; for composite ML-DSA it holds the
+    /// RFC 10073 private-key encoding (the ML-DSA seed followed by the Ed25519 or Ed448 seed).
     #[json(rename = "AKP")]
     Akp {
         #[json(rename = "pub", with = "base64_url_no_padding")]
@@ -285,6 +292,7 @@ pub enum KeyUse {
 #[derive(Copy, Clone, Debug, json::Decode, json::Encode, PartialEq, Eq)]
 pub enum OkpCurve {
     Ed25519,
+    Ed448,
 }
 
 impl core::str::FromStr for OkpCurve {
@@ -293,6 +301,7 @@ impl core::str::FromStr for OkpCurve {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "Ed25519" => Ok(OkpCurve::Ed25519),
+            "Ed448" => Ok(OkpCurve::Ed448),
             _ => Err(Error::InvalidCurve),
         }
     }
@@ -343,7 +352,7 @@ impl core::fmt::Display for EcCurve {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Secret key (BLAKE3 / HMAC)
+// Secret key (HMAC)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 impl From<&SecretKey<'_>> for Jwk {
@@ -365,10 +374,7 @@ impl<'a> TryFrom<&'a Jwk> for SecretKey<'a> {
 
     #[inline]
     fn try_from(jwk: &'a Jwk) -> Result<Self, Self::Error> {
-        if !matches!(
-            jwk.algorithm,
-            Algorithm::BLAKE3 | Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
-        ) {
+        if !matches!(jwk.algorithm, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
             return Err(Error::InvalidKey);
         }
 
@@ -382,24 +388,8 @@ impl<'a> TryFrom<&'a Jwk> for SecretKey<'a> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Ed25519
+// Ed25519 (verification only)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-
-impl From<&ed25519::SecretKey> for Jwk {
-    #[inline]
-    fn from(key: &ed25519::SecretKey) -> Self {
-        return Jwk {
-            kid: SmallString::new(),
-            r#use: KeyUse::Sign,
-            algorithm: Algorithm::EdDSA,
-            crypto: JwkCrypto::Okp {
-                curve: OkpCurve::Ed25519,
-                x: key.public_key().to_bytes().into(),
-                d: Some(key.to_bytes().into()),
-            },
-        };
-    }
-}
 
 impl From<&ed25519::PublicKey> for Jwk {
     #[inline]
@@ -414,24 +404,6 @@ impl From<&ed25519::PublicKey> for Jwk {
                 d: None,
             },
         };
-    }
-}
-
-impl TryFrom<&Jwk> for ed25519::SecretKey {
-    type Error = Error;
-
-    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
-        match &jwk.crypto {
-            JwkCrypto::Okp {
-                curve: OkpCurve::Ed25519,
-                d: Some(d_bytes),
-                ..
-            } => {
-                let seed: [u8; 32] = d_bytes.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
-                Ok(ed25519::SecretKey::from_bytes(&seed))
-            }
-            _ => Err(Error::InvalidKey),
-        }
     }
 }
 
@@ -454,26 +426,80 @@ impl TryFrom<&Jwk> for ed25519::PublicKey {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// P-256
+// Ed448
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<&p256::SecretKey> for Jwk {
+impl From<&ed448::SecretKey> for Jwk {
     #[inline]
-    fn from(key: &p256::SecretKey) -> Self {
-        let (x, y) = key.public_key().x_y();
+    fn from(key: &ed448::SecretKey) -> Self {
         return Jwk {
             kid: SmallString::new(),
             r#use: KeyUse::Sign,
-            algorithm: Algorithm::ES256,
-            crypto: JwkCrypto::Ec {
-                curve: EcCurve::P256,
-                x: x.into(),
-                y: y.into(),
+            algorithm: Algorithm::Ed448,
+            crypto: JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
+                x: key.public_key().to_bytes().into(),
                 d: Some(key.to_bytes().into()),
             },
         };
     }
 }
+
+impl From<&ed448::PublicKey> for Jwk {
+    #[inline]
+    fn from(key: &ed448::PublicKey) -> Self {
+        return Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::Ed448,
+            crypto: JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
+                x: key.to_bytes().into(),
+                d: None,
+            },
+        };
+    }
+}
+
+impl TryFrom<&Jwk> for ed448::SecretKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        match &jwk.crypto {
+            JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
+                d: Some(d_bytes),
+                ..
+            } => {
+                let seed: [u8; 57] = d_bytes.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
+                Ok(ed448::SecretKey::from_bytes(&seed))
+            }
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for ed448::PublicKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        match &jwk.crypto {
+            JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
+                x,
+                ..
+            } => {
+                let public_key: [u8; 57] = x.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
+                ed448::PublicKey::from_bytes(&public_key).map_err(|_| Error::InvalidKey)
+            }
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// P-256 (verification only)
+////////////////////////////////////////////////////////////////////////////////////////////////////
 
 impl From<&p256::PublicKey> for Jwk {
     #[inline]
@@ -490,24 +516,6 @@ impl From<&p256::PublicKey> for Jwk {
                 d: None,
             },
         };
-    }
-}
-
-impl TryFrom<&Jwk> for p256::SecretKey {
-    type Error = Error;
-
-    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
-        match &jwk.crypto {
-            JwkCrypto::Ec {
-                curve: EcCurve::P256,
-                d: Some(d_bytes),
-                ..
-            } => {
-                let key: [u8; 32] = d_bytes.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
-                p256::SecretKey::from_bytes(&key).map_err(|_| Error::InvalidKey)
-            }
-            _ => Err(Error::InvalidKey),
-        }
     }
 }
 
@@ -535,6 +543,24 @@ impl TryFrom<&Jwk> for p256::PublicKey {
 // P-384
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+impl From<&p384::SecretKey> for Jwk {
+    #[inline]
+    fn from(key: &p384::SecretKey) -> Self {
+        let (x, y) = key.public_key().x_y();
+        return Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::ES384,
+            crypto: JwkCrypto::Ec {
+                curve: EcCurve::P384,
+                x: x.into(),
+                y: y.into(),
+                d: Some(key.to_bytes().into()),
+            },
+        };
+    }
+}
+
 impl From<&p384::PublicKey> for Jwk {
     #[inline]
     fn from(key: &p384::PublicKey) -> Self {
@@ -550,6 +576,24 @@ impl From<&p384::PublicKey> for Jwk {
                 d: None,
             },
         };
+    }
+}
+
+impl TryFrom<&Jwk> for p384::SecretKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        match &jwk.crypto {
+            JwkCrypto::Ec {
+                curve: EcCurve::P384,
+                d: Some(d_bytes),
+                ..
+            } => {
+                let key: [u8; 48] = d_bytes.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
+                p384::SecretKey::from_bytes(&key).map_err(|_| Error::InvalidKey)
+            }
+            _ => Err(Error::InvalidKey),
+        }
     }
 }
 
@@ -888,6 +932,207 @@ impl TryFrom<&Jwk> for MlDsa87SecretKey {
                 let seed: [u8; 32] = seed.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
                 Ok(MlDsa87SecretKey::new(&seed))
             }
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-44 + Ed25519
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+impl From<&MlDsa44Ed25519Sha512PublicKey> for Jwk {
+    fn from(key: &MlDsa44Ed25519Sha512PublicKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa44Ed25519,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.to_bytes().as_slice().into(),
+                private_key: None,
+            },
+        }
+    }
+}
+
+impl From<&MlDsa44Ed25519Sha512SecretKey> for Jwk {
+    fn from(key: &MlDsa44Ed25519Sha512SecretKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa44Ed25519,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.public_key().to_bytes().as_slice().into(),
+                private_key: Some(key.to_bytes().as_slice().into()),
+            },
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa44Ed25519Sha512PublicKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa44Ed25519 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                pub_key, ..
+            } => MlDsa44Ed25519Sha512PublicKey::try_from(pub_key.as_slice()).map_err(|_| Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa44Ed25519Sha512SecretKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa44Ed25519 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                private_key: Some(private),
+                ..
+            } => MlDsa44Ed25519Sha512SecretKey::try_from(private.as_slice()).map_err(|_| Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-65 + Ed25519
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+impl From<&MlDsa65Ed25519Sha512PublicKey> for Jwk {
+    fn from(key: &MlDsa65Ed25519Sha512PublicKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa65Ed25519,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.to_bytes().as_slice().into(),
+                private_key: None,
+            },
+        }
+    }
+}
+
+impl From<&MlDsa65Ed25519Sha512SecretKey> for Jwk {
+    fn from(key: &MlDsa65Ed25519Sha512SecretKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa65Ed25519,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.public_key().to_bytes().as_slice().into(),
+                private_key: Some(key.to_bytes().as_slice().into()),
+            },
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa65Ed25519Sha512PublicKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa65Ed25519 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                pub_key, ..
+            } => MlDsa65Ed25519Sha512PublicKey::try_from(pub_key.as_slice()).map_err(|_| Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa65Ed25519Sha512SecretKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa65Ed25519 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                private_key: Some(private),
+                ..
+            } => MlDsa65Ed25519Sha512SecretKey::try_from(private.as_slice()).map_err(|_| Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-87 + Ed448
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+impl From<&MlDsa87Ed448Shake256PublicKey> for Jwk {
+    fn from(key: &MlDsa87Ed448Shake256PublicKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa87Ed448,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.to_bytes().as_slice().into(),
+                private_key: None,
+            },
+        }
+    }
+}
+
+impl From<&MlDsa87Ed448Shake256SecretKey> for Jwk {
+    fn from(key: &MlDsa87Ed448Shake256SecretKey) -> Self {
+        Jwk {
+            kid: SmallString::new(),
+            r#use: KeyUse::Sign,
+            algorithm: Algorithm::MlDsa87Ed448,
+            crypto: JwkCrypto::Akp {
+                pub_key: key.public_key().to_bytes().as_slice().into(),
+                private_key: Some(key.to_bytes().as_slice().into()),
+            },
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa87Ed448Shake256PublicKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa87Ed448 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                pub_key, ..
+            } => MlDsa87Ed448Shake256PublicKey::try_from(pub_key.as_slice()).map_err(|_| Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+}
+
+impl TryFrom<&Jwk> for MlDsa87Ed448Shake256SecretKey {
+    type Error = Error;
+
+    fn try_from(jwk: &Jwk) -> Result<Self, Self::Error> {
+        if jwk.algorithm != Algorithm::MlDsa87Ed448 {
+            return Err(Error::InvalidKey);
+        }
+
+        match &jwk.crypto {
+            JwkCrypto::Akp {
+                private_key: Some(private),
+                ..
+            } => MlDsa87Ed448Shake256SecretKey::try_from(private.as_slice()).map_err(|_| Error::InvalidKey),
             _ => Err(Error::InvalidKey),
         }
     }

@@ -1,5 +1,42 @@
 //! Sign, parse, and verify JSON Web Tokens (JWT).
 //!
+//! # Supported algorithms
+//!
+//! Sizes are those of the encoded key and signature material. RSA key and
+//! signature sizes depend on the modulus; the table shows the maximum this
+//! crate accepts. ML-DSA secret keys are expanded in memory and much larger
+//! than their JWK encoding (which stores only the seed).
+//!
+//! | `alg` | Key type | Public key | Signature |
+//! | --- | --- | --- | --- |
+//! | `HS256` | HMAC-SHA-256 | shared secret, at least 16 B | 32 B |
+//! | `HS384` | HMAC-SHA-384 | shared secret, at least 16 B | 48 B |
+//! | `HS512` | HMAC-SHA-512 | shared secret, at least 16 B | 64 B |
+//! | `EdDSA` | Ed25519 (verification only) | 32 B | 64 B |
+//! | `Ed448` | Ed448 | 57 B | 114 B |
+//! | `ES256` | ECDSA P-256 (verification only) | 64 B | 64 B |
+//! | `ES384` | ECDSA P-384 | 96 B | 96 B |
+//! | `ES512` | ECDSA P-521 | 132 B | 132 B |
+//! | `RS256` / `RS384` / `RS512` | RSA PKCS#1 v1.5 | modulus size | modulus size, at most 1024 B |
+//! | `PS256` / `PS384` / `PS512` | RSA-PSS | modulus size | modulus size, at most 1024 B |
+//! | `ML-DSA-44` | ML-DSA-44 | 1312 B | 2420 B |
+//! | `ML-DSA-65` | ML-DSA-65 | 1952 B | 3309 B |
+//! | `ML-DSA-87` | ML-DSA-87 | 2592 B | 4627 B |
+//! | `ML-DSA-44-Ed25519` | ML-DSA-44 + Ed25519 | 1344 B | 2484 B |
+//! | `ML-DSA-65-Ed25519` | ML-DSA-65 + Ed25519 | 1984 B | 3373 B |
+//! | `ML-DSA-87-Ed448` | ML-DSA-87 + Ed448 | 2649 B | 4741 B |
+//!
+//! The three composite ML-DSA algorithms implement the RFC 10073 schemes
+//! `id-MLDSA44-Ed25519-SHA512`, `id-MLDSA65-Ed25519-SHA512` and
+//! `id-MLDSA87-Ed448-SHAKE256`. Their `alg` names follow the naming convention
+//! of the JOSE composite-signature draft; those three combinations are not yet
+//! registered in the IANA JOSE algorithm registry.
+//!
+//! Standalone Ed25519 (`EdDSA`) and P-256 (`ES256`) are verification-only.
+//! This crate verifies existing Ed25519 and P-256 tokens but does not sign new
+//! ones. P-384 (`ES384`) and P-521 (`ES512`) signing are supported. The
+//! composite schemes that use Ed25519 as a component are unaffected.
+//!
 //! # Two-step verification flow
 //!
 //! [`parse_header`] and [`parse_and_verify`] are separate so that you can
@@ -11,25 +48,27 @@
 //! Disable default features (`default-features = false`) and provide your own
 //! [`Clock`] implementation for time-based claim verification (optional).
 //!
-//! `jwt` still requires `alloc`. ML-DSA signing additionally requires a random
-//! number generator: enable the `random` feature (implied by `std`), or provide
-//! a `getrandom` backend. Without `random`, the ML-DSA secret-key variants of
-//! [`Key`] and the ML-DSA [`Signer`] implementations are not compiled.
+//! `jwt` still requires `alloc`. ML-DSA and composite ML-DSA signing
+//! additionally require a random number generator: enable the `random` feature
+//! (implied by `std`), or provide a `getrandom` backend. Without `random`, the
+//! ML-DSA secret-key variants of [`Key`] and the ML-DSA and composite
+//! [`Signer`] implementations are not compiled. Ed448 signing does not need a
+//! random number generator.
 //!
 //! # Example
 //!
 //! ```
 //! # #[cfg(feature = "std")] {
 //! use jwt::*;
-//! use crypto::curve25519::ed25519;
+//! use crypto::curve448::ed448;
 //!
-//!     // 1. Generate an Ed25519 secret key.
-//!     let secret_key = ed25519::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
+//!     // 1. Generate an Ed448 secret key.
+//!     let secret_key = ed448::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
 //!
 //!     // 2. Build the header.
 //!     let header = Header {
 //!         typ: TokenType::JWT,
-//!         alg: Algorithm::EdDSA,
+//!         alg: Algorithm::Ed448,
 //!         kid: Some("my-key-id".into()),
 //!         cty: None,
 //!         jku: None,
@@ -71,25 +110,28 @@
 //! Keys can be exported to and imported from JSON Web Keys (JWK) for publishing or later re-use.
 //! Every supported key type implements `From<&KeyType> for Jwk`, and the reverse conversion is
 //! available through `TryFrom<&Jwk>`. Use it when the key is only known at runtime, for example
-//! after fetching a JWKS document. P-256, P-384 and P-521 public keys are all supported.
+//! after fetching a JWKS document. RSA, P-256, P-384, P-521, Ed25519, Ed448, ML-DSA and the
+//! composite ML-DSA key types are all supported. Ed25519 and P-256 JWK support is
+//! public-key-only because this crate does not sign with those keys. P-384 and
+//! P-521 secret JWKs round-trip and can be used for signing.
 //!
 //! ```
 //! # #[cfg(feature = "std")] {
 //! use jwt::*;
-//! use crypto::p256;
+//! use crypto::p521;
 //!
-//!     // Generate a P-256 key pair.
-//!     let secret_key = p256::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
+//!     // Generate a P-521 key pair.
+//!     let secret_key = p521::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
 //!     let public_key = secret_key.public_key();
 //!
 //!     // Convert to a JWK (e.g. for publishing in a JWKS endpoint).
 //!     let jwk = Jwk::from(&public_key);
-//!     assert_eq!(jwk.algorithm, Algorithm::ES256);
+//!     assert_eq!(jwk.algorithm, Algorithm::ES512);
 //!
 //!     // Parse the JWK back into a key (e.g. from a JWKS response).
-//!     let key = p256::PublicKey::try_from(&jwk)?;
+//!     let key = p521::PublicKey::try_from(&jwk)?;
 //!
-//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::ES256, ..Default::default() };
+//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::ES512, ..Default::default() };
 //!     let token = sign(&secret_key, &header, &json::json!({"exp": 9999999999_u64, "nbf": 0_u64 }))?;
 //!     let parsed_header = parse_header(&token)?;
 //!     let _claims: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default())?;
@@ -106,16 +148,16 @@
 //! ```
 //! # #[cfg(feature = "std")] {
 //! use jwt::*;
-//! use crypto::curve25519::ed25519;
+//! use crypto::curve448::ed448;
 //!
-//!     let secret_key = ed25519::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
+//!     let secret_key = ed448::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
 //!
 //!     // A JWKS entry whose key type is only known at runtime.
 //!     let jwk = Jwk::from(&secret_key.public_key());
 //!     let key = Key::try_from(&jwk)?;
-//!     assert!(matches!(key, Key::Ed25519Public(_)));
+//!     assert!(matches!(key, Key::Ed448Public(_)));
 //!
-//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::EdDSA, ..Default::default() };
+//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::Ed448, ..Default::default() };
 //!     let token = sign(&secret_key, &header, &json::json!({"exp": 9999999999_u64, "nbf": 0_u64 }))?;
 //!     let parsed_header = parse_header(&token)?;
 //!     let _claims: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default())?;
@@ -124,19 +166,20 @@
 //! ```
 //!
 //! When a JWK derived from a secret key is decoded, the secret variant is preferred, so the same
-//! [`Key`] can be used for signing:
+//! [`Key`] can be used for signing. Ed25519 and P-256 are the exceptions: they are
+//! verification-only and always decode as [`Key::Ed25519Public`] or [`Key::P256Public`].
 //!
 //! ```
 //! # #[cfg(feature = "std")] {
 //! use jwt::*;
-//! use crypto::curve25519::ed25519;
+//! use crypto::curve448::ed448;
 //!
-//!     let secret_key = ed25519::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
+//!     let secret_key = ed448::SecretKey::generate().map_err(|_| Error::InvalidKey)?;
 //!     let jwk = Jwk::from(&secret_key);
 //!     let key = Key::try_from(&jwk)?;
-//!     assert!(matches!(key, Key::Ed25519Secret(_)));
+//!     assert!(matches!(key, Key::Ed448Secret(_)));
 //!
-//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::EdDSA, ..Default::default() };
+//!     let header = Header { typ: TokenType::JWT, alg: Algorithm::Ed448, ..Default::default() };
 //!     let token = sign(&key, &header, &json::json!({"exp": 9999999999_u64, "nbf": 0_u64 }))?;
 //!     let parsed_header = parse_header(&token)?;
 //!     let _claims: json::OwnedValue = parse_and_verify(&key, &parsed_header, &token, &VerifyOptions::default())?;
@@ -290,13 +333,14 @@ pub enum Algorithm {
     /// HMAC using SHA-512
     HS512,
 
-    /// BLAKE3 in keyed mode
-    BLAKE3,
-
-    /// Edwards-curve Digital Signature Algorithm (EdDSA)
+    /// Edwards-curve Digital Signature Algorithm with Ed25519 (RFC 8037),
+    /// verification only
     EdDSA,
 
-    /// ECDSA using P-256 and SHA-256
+    /// EdDSA using the Ed448 parameter set (RFC 9864)
+    Ed448,
+
+    /// ECDSA using P-256 and SHA-256, verification only
     ES256,
 
     /// ECDSA using P-384 and SHA-384
@@ -316,6 +360,18 @@ pub enum Algorithm {
     /// ML-DSA-87
     #[json(rename = "ML-DSA-87")]
     MlDsa87,
+
+    /// Composite ML-DSA-44 + Ed25519 (RFC 10073 `id-MLDSA44-Ed25519-SHA512`)
+    #[json(rename = "ML-DSA-44-Ed25519")]
+    MlDsa44Ed25519,
+
+    /// Composite ML-DSA-65 + Ed25519 (RFC 10073 `id-MLDSA65-Ed25519-SHA512`)
+    #[json(rename = "ML-DSA-65-Ed25519")]
+    MlDsa65Ed25519,
+
+    /// Composite ML-DSA-87 + Ed448 (RFC 10073 `id-MLDSA87-Ed448-SHAKE256`)
+    #[json(rename = "ML-DSA-87-Ed448")]
+    MlDsa87Ed448,
 
     /// RSASSA-PKCS1-v1.5 with SHA-256
     RS256,
@@ -344,11 +400,11 @@ impl Algorithm {
     #[inline]
     pub(crate) fn signature_max_size(&self) -> usize {
         match self {
-            Algorithm::BLAKE3 => 32,
             Algorithm::HS256 => 32,
             Algorithm::HS384 => 48,
             Algorithm::HS512 => 64,
             Algorithm::EdDSA => 64,
+            Algorithm::Ed448 => 114,
             Algorithm::ES256 => 64,
             Algorithm::ES384 => 96,
             Algorithm::ES512 => 132,
@@ -361,6 +417,9 @@ impl Algorithm {
             Algorithm::MlDsa44 => 2420,
             Algorithm::MlDsa65 => 3309,
             Algorithm::MlDsa87 => 4627,
+            Algorithm::MlDsa44Ed25519 => 2484,
+            Algorithm::MlDsa65Ed25519 => 3373,
+            Algorithm::MlDsa87Ed448 => 4741,
         }
     }
 }
@@ -370,7 +429,6 @@ impl core::str::FromStr for Algorithm {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "BLAKE3" => Ok(Algorithm::BLAKE3),
             "HS256" => Ok(Algorithm::HS256),
             "HS384" => Ok(Algorithm::HS384),
             "HS512" => Ok(Algorithm::HS512),
@@ -378,9 +436,13 @@ impl core::str::FromStr for Algorithm {
             "ES384" => Ok(Algorithm::ES384),
             "ES512" => Ok(Algorithm::ES512),
             "EdDSA" => Ok(Algorithm::EdDSA),
+            "Ed448" => Ok(Algorithm::Ed448),
             "ML-DSA-44" => Ok(Algorithm::MlDsa44),
             "ML-DSA-65" => Ok(Algorithm::MlDsa65),
             "ML-DSA-87" => Ok(Algorithm::MlDsa87),
+            "ML-DSA-44-Ed25519" => Ok(Algorithm::MlDsa44Ed25519),
+            "ML-DSA-65-Ed25519" => Ok(Algorithm::MlDsa65Ed25519),
+            "ML-DSA-87-Ed448" => Ok(Algorithm::MlDsa87Ed448),
             "RS256" => Ok(Algorithm::RS256),
             "RS384" => Ok(Algorithm::RS384),
             "RS512" => Ok(Algorithm::RS512),
@@ -395,17 +457,20 @@ impl core::str::FromStr for Algorithm {
 impl core::fmt::Display for Algorithm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let name = match self {
-            Algorithm::BLAKE3 => "BLAKE3",
             Algorithm::HS256 => "HS256",
             Algorithm::HS384 => "HS384",
             Algorithm::HS512 => "HS512",
             Algorithm::EdDSA => "EdDSA",
+            Algorithm::Ed448 => "Ed448",
             Algorithm::ES256 => "ES256",
             Algorithm::ES384 => "ES384",
             Algorithm::ES512 => "ES512",
             Algorithm::MlDsa44 => "ML-DSA-44",
             Algorithm::MlDsa65 => "ML-DSA-65",
             Algorithm::MlDsa87 => "ML-DSA-87",
+            Algorithm::MlDsa44Ed25519 => "ML-DSA-44-Ed25519",
+            Algorithm::MlDsa65Ed25519 => "ML-DSA-65-Ed25519",
+            Algorithm::MlDsa87Ed448 => "ML-DSA-87-Ed448",
             Algorithm::RS256 => "RS256",
             Algorithm::RS384 => "RS384",
             Algorithm::RS512 => "RS512",

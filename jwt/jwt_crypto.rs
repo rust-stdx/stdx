@@ -3,15 +3,19 @@ use alloc::boxed::Box;
 
 use constant_time_eq::constant_time_eq;
 #[cfg(feature = "random")]
-use crypto::mldsa::{MlDsa44SecretKey, MlDsa65SecretKey, MlDsa87SecretKey};
+use crypto::mldsa::{
+    MlDsa44Ed25519Sha512SecretKey, MlDsa44SecretKey, MlDsa65Ed25519Sha512SecretKey, MlDsa65SecretKey,
+    MlDsa87Ed448Shake256SecretKey, MlDsa87SecretKey,
+};
 use crypto::{
     Hash, Hasher,
-    blake3::Blake3,
+    curve448::ed448,
     curve25519::ed25519,
     hmac::Hmac,
     mldsa::{
-        ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_SIGNATURE_SIZE, ML_DSA_87_SIGNATURE_SIZE, MlDsa44PublicKey,
-        MlDsa65PublicKey, MlDsa87PublicKey,
+        ML_DSA_44_SIGNATURE_SIZE, ML_DSA_65_SIGNATURE_SIZE, ML_DSA_87_SIGNATURE_SIZE, MlDsa44Ed25519Sha512PublicKey,
+        MlDsa44PublicKey, MlDsa65Ed25519Sha512PublicKey, MlDsa65PublicKey, MlDsa87Ed448Shake256PublicKey,
+        MlDsa87Ed448Shake256Signature, MlDsa87PublicKey,
     },
     p256, p384, p521, rsa,
     sha2::{Sha256, Sha384, Sha512},
@@ -19,7 +23,7 @@ use crypto::{
 
 use crate::{Algorithm, EcCurve, Error, Jwk, JwkCrypto, OkpCurve};
 
-pub(crate) const SIGNATURE_MAX_SIZE: usize = 4627; // ML-DSA-87
+pub(crate) const SIGNATURE_MAX_SIZE: usize = 4741; // ML-DSA-87-Ed448
 
 pub trait Signer {
     fn sign(&self, message: &[u8]) -> Result<Signature, Error>;
@@ -106,7 +110,10 @@ impl<const N: usize> TryFrom<&[u8; N]> for Signature {
 /// variant, so callers do not need to know in advance whether the key is RSA, EC, OKP, ...
 ///
 /// When a JWK carries both public and secret material (for example one produced from a secret
-/// key), the secret variant is preferred.
+/// key), the secret variant is preferred where one exists (P-384, P-521, Ed448 and the ML-DSA
+/// variants). Ed25519 and P-256 are verification-only: an Ed25519 or P-256 JWK always decodes
+/// to [`Key::Ed25519Public`] or [`Key::P256Public`], even when it also contains private key
+/// material.
 ///
 /// `Key` implements both [`Signer`] and [`Verifier`], so a decoded key can be passed directly to
 /// [`sign`] or [`parse_and_verify`]. Public-only keys return [`Error::InvalidKey`] when signing.
@@ -119,25 +126,32 @@ impl<const N: usize> TryFrom<&[u8; N]> for Signature {
 ///
 /// [`sign`]: crate::sign
 /// [`parse_and_verify`]: crate::parse_and_verify
-#[allow(clippy::large_enum_variant)] // ML-DSA-44 secret keys are large by nature; 65/87 are boxed to keep `Key` small
+#[allow(clippy::large_enum_variant)] // ML-DSA-44 secret keys are large by nature; larger ML-DSA and composite secrets are boxed
 pub enum Key<'a> {
-    /// Symmetric key for the `BLAKE3`, `HS256`, `HS384`, and `HS512` algorithms.
+    /// Symmetric key for the `HS256`, `HS384`, and `HS512` algorithms.
     Secret(SecretKey<'a>),
 
-    /// Ed25519 public key for `EdDSA`.
+    /// Ed25519 public key for `EdDSA` verification.
+    ///
+    /// Ed25519 signing is not supported by this crate.
     Ed25519Public(ed25519::PublicKey),
 
-    /// Ed25519 secret key for `EdDSA`.
-    Ed25519Secret(ed25519::SecretKey),
+    /// Ed448 public key for `Ed448`.
+    Ed448Public(ed448::PublicKey),
 
-    /// P-256 public key for `ES256`.
+    /// Ed448 secret key for `Ed448`.
+    Ed448Secret(ed448::SecretKey),
+
+    /// P-256 public key for `ES256` verification.
+    ///
+    /// P-256 signing is not supported by this crate.
     P256Public(p256::PublicKey),
-
-    /// P-256 secret key for `ES256`.
-    P256Secret(p256::SecretKey),
 
     /// P-384 public key for `ES384`.
     P384Public(p384::PublicKey),
+
+    /// P-384 secret key for `ES384`.
+    P384Secret(p384::SecretKey),
 
     /// P-521 public key for `ES512`.
     P521Public(p521::PublicKey),
@@ -180,6 +194,39 @@ pub enum Key<'a> {
     /// Only available with the `random` feature, because signing needs a random number generator.
     #[cfg(feature = "random")]
     MlDsa87Secret(Box<MlDsa87SecretKey>),
+
+    /// Composite ML-DSA-44 + Ed25519 public key for `ML-DSA-44-Ed25519`.
+    MlDsa44Ed25519Public(MlDsa44Ed25519Sha512PublicKey),
+
+    /// Composite ML-DSA-44 + Ed25519 secret key for `ML-DSA-44-Ed25519`.
+    ///
+    /// Boxed because the expanded secret key is roughly 31 KiB.
+    ///
+    /// Only available with the `random` feature, because signing needs a random number generator.
+    #[cfg(feature = "random")]
+    MlDsa44Ed25519Secret(Box<MlDsa44Ed25519Sha512SecretKey>),
+
+    /// Composite ML-DSA-65 + Ed25519 public key for `ML-DSA-65-Ed25519`.
+    MlDsa65Ed25519Public(MlDsa65Ed25519Sha512PublicKey),
+
+    /// Composite ML-DSA-65 + Ed25519 secret key for `ML-DSA-65-Ed25519`.
+    ///
+    /// Boxed because the expanded secret key is roughly 50 KiB.
+    ///
+    /// Only available with the `random` feature, because signing needs a random number generator.
+    #[cfg(feature = "random")]
+    MlDsa65Ed25519Secret(Box<MlDsa65Ed25519Sha512SecretKey>),
+
+    /// Composite ML-DSA-87 + Ed448 public key for `ML-DSA-87-Ed448`.
+    MlDsa87Ed448Public(MlDsa87Ed448Shake256PublicKey),
+
+    /// Composite ML-DSA-87 + Ed448 secret key for `ML-DSA-87-Ed448`.
+    ///
+    /// Boxed because the expanded secret key is roughly 82 KiB.
+    ///
+    /// Only available with the `random` feature, because signing needs a random number generator.
+    #[cfg(feature = "random")]
+    MlDsa87Ed448Secret(Box<MlDsa87Ed448Shake256SecretKey>),
 }
 
 impl<'a> TryFrom<&'a Jwk> for Key<'a> {
@@ -192,21 +239,25 @@ impl<'a> TryFrom<&'a Jwk> for Key<'a> {
             } => Ok(Key::Secret(SecretKey::try_from(jwk)?)),
             JwkCrypto::Okp {
                 curve: OkpCurve::Ed25519,
-                d: Some(_),
-                ..
-            } => Ok(Key::Ed25519Secret(ed25519::SecretKey::try_from(jwk)?)),
-            JwkCrypto::Okp {
-                curve: OkpCurve::Ed25519,
                 ..
             } => Ok(Key::Ed25519Public(ed25519::PublicKey::try_from(jwk)?)),
-            JwkCrypto::Ec {
-                curve: EcCurve::P256,
+            JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
                 d: Some(_),
                 ..
-            } => Ok(Key::P256Secret(p256::SecretKey::try_from(jwk)?)),
+            } => Ok(Key::Ed448Secret(ed448::SecretKey::try_from(jwk)?)),
+            JwkCrypto::Okp {
+                curve: OkpCurve::Ed448,
+                ..
+            } => Ok(Key::Ed448Public(ed448::PublicKey::try_from(jwk)?)),
             JwkCrypto::Ec {
                 curve: EcCurve::P256, ..
             } => Ok(Key::P256Public(p256::PublicKey::try_from(jwk)?)),
+            JwkCrypto::Ec {
+                curve: EcCurve::P384,
+                d: Some(_),
+                ..
+            } => Ok(Key::P384Secret(p384::SecretKey::try_from(jwk)?)),
             JwkCrypto::Ec {
                 curve: EcCurve::P384, ..
             } => Ok(Key::P384Public(p384::PublicKey::try_from(jwk)?)),
@@ -230,6 +281,18 @@ impl<'a> TryFrom<&'a Jwk> for Key<'a> {
                 Algorithm::MlDsa65 => Ok(Key::MlDsa65Secret(alloc::boxed::Box::new(MlDsa65SecretKey::try_from(jwk)?))),
                 #[cfg(feature = "random")]
                 Algorithm::MlDsa87 => Ok(Key::MlDsa87Secret(alloc::boxed::Box::new(MlDsa87SecretKey::try_from(jwk)?))),
+                #[cfg(feature = "random")]
+                Algorithm::MlDsa44Ed25519 => Ok(Key::MlDsa44Ed25519Secret(alloc::boxed::Box::new(
+                    MlDsa44Ed25519Sha512SecretKey::try_from(jwk)?,
+                ))),
+                #[cfg(feature = "random")]
+                Algorithm::MlDsa65Ed25519 => Ok(Key::MlDsa65Ed25519Secret(alloc::boxed::Box::new(
+                    MlDsa65Ed25519Sha512SecretKey::try_from(jwk)?,
+                ))),
+                #[cfg(feature = "random")]
+                Algorithm::MlDsa87Ed448 => Ok(Key::MlDsa87Ed448Secret(alloc::boxed::Box::new(
+                    MlDsa87Ed448Shake256SecretKey::try_from(jwk)?,
+                ))),
                 _ => Err(Error::InvalidKey),
             },
             JwkCrypto::Akp {
@@ -238,6 +301,13 @@ impl<'a> TryFrom<&'a Jwk> for Key<'a> {
                 Algorithm::MlDsa44 => Ok(Key::MlDsa44Public(MlDsa44PublicKey::try_from(jwk)?)),
                 Algorithm::MlDsa65 => Ok(Key::MlDsa65Public(MlDsa65PublicKey::try_from(jwk)?)),
                 Algorithm::MlDsa87 => Ok(Key::MlDsa87Public(MlDsa87PublicKey::try_from(jwk)?)),
+                Algorithm::MlDsa44Ed25519 => {
+                    Ok(Key::MlDsa44Ed25519Public(MlDsa44Ed25519Sha512PublicKey::try_from(jwk)?))
+                }
+                Algorithm::MlDsa65Ed25519 => {
+                    Ok(Key::MlDsa65Ed25519Public(MlDsa65Ed25519Sha512PublicKey::try_from(jwk)?))
+                }
+                Algorithm::MlDsa87Ed448 => Ok(Key::MlDsa87Ed448Public(MlDsa87Ed448Shake256PublicKey::try_from(jwk)?)),
                 _ => Err(Error::InvalidKey),
             },
         }
@@ -249,9 +319,10 @@ impl Key<'_> {
     fn jose_algorithm(&self) -> Algorithm {
         match self {
             Key::Secret(key) => Signer::algorithm(key),
-            Key::Ed25519Public(_) | Key::Ed25519Secret(_) => Algorithm::EdDSA,
-            Key::P256Public(_) | Key::P256Secret(_) => Algorithm::ES256,
-            Key::P384Public(_) => Algorithm::ES384,
+            Key::Ed25519Public(_) => Algorithm::EdDSA,
+            Key::Ed448Public(_) | Key::Ed448Secret(_) => Algorithm::Ed448,
+            Key::P256Public(_) => Algorithm::ES256,
+            Key::P384Public(_) | Key::P384Secret(_) => Algorithm::ES384,
             Key::P521Public(_) | Key::P521Secret(_) => Algorithm::ES512,
             Key::Rsa(key) => Verifier::algorithm(key),
             Key::MlDsa44Public(_) => Algorithm::MlDsa44,
@@ -263,15 +334,29 @@ impl Key<'_> {
             Key::MlDsa87Public(_) => Algorithm::MlDsa87,
             #[cfg(feature = "random")]
             Key::MlDsa87Secret(_) => Algorithm::MlDsa87,
+            Key::MlDsa44Ed25519Public(_) => Algorithm::MlDsa44Ed25519,
+            #[cfg(feature = "random")]
+            Key::MlDsa44Ed25519Secret(_) => Algorithm::MlDsa44Ed25519,
+            Key::MlDsa65Ed25519Public(_) => Algorithm::MlDsa65Ed25519,
+            #[cfg(feature = "random")]
+            Key::MlDsa65Ed25519Secret(_) => Algorithm::MlDsa65Ed25519,
+            Key::MlDsa87Ed448Public(_) => Algorithm::MlDsa87Ed448,
+            #[cfg(feature = "random")]
+            Key::MlDsa87Ed448Secret(_) => Algorithm::MlDsa87Ed448,
         }
     }
 
     /// Returns true if the Key is a secret key that can be used for signing.
     pub fn is_secret_key(&self) -> bool {
         match self {
-            Key::Secret(_) | Key::Ed25519Secret(_) | Key::P256Secret(_) | Key::P521Secret(_) => true,
+            Key::Secret(_) | Key::Ed448Secret(_) | Key::P384Secret(_) | Key::P521Secret(_) => true,
             #[cfg(feature = "random")]
-            Key::MlDsa44Secret(_) | Key::MlDsa65Secret(_) | Key::MlDsa87Secret(_) => true,
+            Key::MlDsa44Secret(_)
+            | Key::MlDsa65Secret(_)
+            | Key::MlDsa87Secret(_)
+            | Key::MlDsa44Ed25519Secret(_)
+            | Key::MlDsa65Ed25519Secret(_)
+            | Key::MlDsa87Ed448Secret(_) => true,
             _ => false,
         }
     }
@@ -281,8 +366,8 @@ impl Signer for Key<'_> {
     fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
         match self {
             Key::Secret(key) => Signer::sign(key, message),
-            Key::Ed25519Secret(key) => Signer::sign(key, message),
-            Key::P256Secret(key) => Signer::sign(key, message),
+            Key::Ed448Secret(key) => Signer::sign(key, message),
+            Key::P384Secret(key) => Signer::sign(key, message),
             Key::P521Secret(key) => Signer::sign(key, message),
             #[cfg(feature = "random")]
             Key::MlDsa44Secret(key) => Signer::sign(key, message),
@@ -290,6 +375,12 @@ impl Signer for Key<'_> {
             Key::MlDsa65Secret(key) => Signer::sign(key.as_ref(), message),
             #[cfg(feature = "random")]
             Key::MlDsa87Secret(key) => Signer::sign(key.as_ref(), message),
+            #[cfg(feature = "random")]
+            Key::MlDsa44Ed25519Secret(key) => Signer::sign(key.as_ref(), message),
+            #[cfg(feature = "random")]
+            Key::MlDsa65Ed25519Secret(key) => Signer::sign(key.as_ref(), message),
+            #[cfg(feature = "random")]
+            Key::MlDsa87Ed448Secret(key) => Signer::sign(key.as_ref(), message),
             _ => Err(Error::InvalidKey),
         }
     }
@@ -305,10 +396,11 @@ impl Verifier for Key<'_> {
         match self {
             Key::Secret(key) => Verifier::verify(key, message, signature),
             Key::Ed25519Public(key) => Verifier::verify(key, message, signature),
-            Key::Ed25519Secret(key) => Verifier::verify(&key.public_key(), message, signature),
+            Key::Ed448Public(key) => Verifier::verify(key, message, signature),
+            Key::Ed448Secret(key) => Verifier::verify(&key.public_key(), message, signature),
             Key::P256Public(key) => Verifier::verify(key, message, signature),
-            Key::P256Secret(key) => Verifier::verify(&key.public_key(), message, signature),
             Key::P384Public(key) => Verifier::verify(key, message, signature),
+            Key::P384Secret(key) => Verifier::verify(&key.public_key(), message, signature),
             Key::P521Public(key) => Verifier::verify(key, message, signature),
             Key::P521Secret(key) => Verifier::verify(&key.public_key(), message, signature),
             Key::Rsa(key) => Verifier::verify(key, message, signature),
@@ -321,6 +413,15 @@ impl Verifier for Key<'_> {
             Key::MlDsa87Public(key) => Verifier::verify(key, message, signature),
             #[cfg(feature = "random")]
             Key::MlDsa87Secret(key) => Verifier::verify(&key.public_key(), message, signature),
+            Key::MlDsa44Ed25519Public(key) => Verifier::verify(key, message, signature),
+            #[cfg(feature = "random")]
+            Key::MlDsa44Ed25519Secret(key) => Verifier::verify(&key.public_key(), message, signature),
+            Key::MlDsa65Ed25519Public(key) => Verifier::verify(key, message, signature),
+            #[cfg(feature = "random")]
+            Key::MlDsa65Ed25519Secret(key) => Verifier::verify(&key.public_key(), message, signature),
+            Key::MlDsa87Ed448Public(key) => Verifier::verify(key, message, signature),
+            #[cfg(feature = "random")]
+            Key::MlDsa87Ed448Secret(key) => Verifier::verify(&key.public_key(), message, signature),
         }
     }
 
@@ -335,10 +436,11 @@ impl core::fmt::Debug for Key<'_> {
         f.write_str(match self {
             Key::Secret(_) => "Key::Secret",
             Key::Ed25519Public(_) => "Key::Ed25519Public",
-            Key::Ed25519Secret(_) => "Key::Ed25519Secret",
+            Key::Ed448Public(_) => "Key::Ed448Public",
+            Key::Ed448Secret(_) => "Key::Ed448Secret",
             Key::P256Public(_) => "Key::P256Public",
-            Key::P256Secret(_) => "Key::P256Secret",
             Key::P384Public(_) => "Key::P384Public",
+            Key::P384Secret(_) => "Key::P384Secret",
             Key::P521Public(_) => "Key::P521Public",
             Key::P521Secret(_) => "Key::P521Secret",
             Key::Rsa(_) => "Key::Rsa",
@@ -351,21 +453,29 @@ impl core::fmt::Debug for Key<'_> {
             Key::MlDsa87Public(_) => "Key::MlDsa87Public",
             #[cfg(feature = "random")]
             Key::MlDsa87Secret(_) => "Key::MlDsa87Secret",
+            Key::MlDsa44Ed25519Public(_) => "Key::MlDsa44Ed25519Public",
+            #[cfg(feature = "random")]
+            Key::MlDsa44Ed25519Secret(_) => "Key::MlDsa44Ed25519Secret",
+            Key::MlDsa65Ed25519Public(_) => "Key::MlDsa65Ed25519Public",
+            #[cfg(feature = "random")]
+            Key::MlDsa65Ed25519Secret(_) => "Key::MlDsa65Ed25519Secret",
+            Key::MlDsa87Ed448Public(_) => "Key::MlDsa87Ed448Public",
+            #[cfg(feature = "random")]
+            Key::MlDsa87Ed448Secret(_) => "Key::MlDsa87Ed448Secret",
         })
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Secret key (BLAKE3 / HMAC)
+// Secret key (HMAC)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-/// A symmetric secret key used with the `BLAKE3`, `HS256`, `HS384`, and `HS512` algorithms.
+/// A symmetric secret key used with the `HS256`, `HS384`, and `HS512` algorithms.
 ///
 /// The key is borrowed, so it must outlive any signing or verification.
 ///
 /// Signing and verification fail with [`Error::InvalidKey`] if `algorithm` is not one of the
-/// supported MAC algorithms, if a `BLAKE3` key is not exactly 32 bytes long, or if an HMAC key is
-/// shorter than 16 bytes (128 bits).
+/// supported HMAC algorithms, or if the HMAC key is shorter than 16 bytes (128 bits).
 pub struct SecretKey<'a> {
     pub(crate) key: &'a [u8],
     pub(crate) algorithm: Algorithm,
@@ -384,10 +494,6 @@ impl<'a> SecretKey<'a> {
     /// Computes the message authentication code of `message`.
     fn mac(&self, message: &[u8]) -> Result<Hash, Error> {
         match self.algorithm {
-            Algorithm::BLAKE3 => {
-                let key: &[u8; 32] = self.key.try_into().map_err(|_| Error::InvalidKey)?;
-                Ok(Blake3::keyed_hash(key, message))
-            }
             Algorithm::HS256 => self.hmac::<Sha256>(message),
             Algorithm::HS384 => self.hmac::<Sha384>(message),
             Algorithm::HS512 => self.hmac::<Sha512>(message),
@@ -432,19 +538,8 @@ impl Verifier for SecretKey<'_> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Ed25519
+// Ed25519 (verification only)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-
-impl Signer for ed25519::SecretKey {
-    fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
-        return ed25519::SecretKey::sign(self, message).as_ref().try_into();
-    }
-
-    #[inline(always)]
-    fn algorithm(&self) -> Algorithm {
-        Algorithm::EdDSA
-    }
-}
 
 impl Verifier for ed25519::PublicKey {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
@@ -459,22 +554,35 @@ impl Verifier for ed25519::PublicKey {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// P-256
+// Ed448
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl Signer for p256::SecretKey {
+impl Signer for ed448::SecretKey {
     fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
-        return p256::SecretKey::sign(self, message)
-            .map_err(|err| Error::Unspecified(alloc::format!("error signing message: {err:?}")))?
-            .as_ref()
-            .try_into();
+        return ed448::SecretKey::sign(self, message).as_ref().try_into();
     }
 
     #[inline(always)]
     fn algorithm(&self) -> Algorithm {
-        Algorithm::ES256
+        Algorithm::Ed448
     }
 }
+
+impl Verifier for ed448::PublicKey {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        let signature = signature.try_into().map_err(|_| Error::InvalidSignature)?;
+        return ed448::PublicKey::verify(self, message, &signature).map_err(|_| Error::InvalidSignature);
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::Ed448
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// P-256 (verification only)
+////////////////////////////////////////////////////////////////////////////////////////////////////
 
 impl Verifier for p256::PublicKey {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
@@ -491,6 +599,20 @@ impl Verifier for p256::PublicKey {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // P-384
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+impl Signer for p384::SecretKey {
+    fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
+        return p384::SecretKey::sign(self, message)
+            .map_err(|err| Error::Unspecified(alloc::format!("error signing message: {err:?}")))?
+            .as_ref()
+            .try_into();
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::ES384
+    }
+}
 
 impl Verifier for p384::PublicKey {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
@@ -624,6 +746,107 @@ impl Verifier for MlDsa87PublicKey {
     #[inline(always)]
     fn algorithm(&self) -> Algorithm {
         Algorithm::MlDsa87
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-44 + Ed25519
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(feature = "random")]
+impl Signer for MlDsa44Ed25519Sha512SecretKey {
+    fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
+        return MlDsa44Ed25519Sha512SecretKey::sign(self, message, b"")
+            .map_err(|_| Error::InvalidSignature)?
+            .as_ref()
+            .try_into();
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa44Ed25519
+    }
+}
+
+impl Verifier for MlDsa44Ed25519Sha512PublicKey {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        let signature: &[u8; MlDsa44Ed25519Sha512PublicKey::SIGNATURE_SIZE] =
+            signature.try_into().map_err(|_| Error::InvalidSignature)?;
+        return MlDsa44Ed25519Sha512PublicKey::verify(self, message, signature, b"")
+            .map_err(|_| Error::InvalidSignature);
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa44Ed25519
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-65 + Ed25519
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(feature = "random")]
+impl Signer for MlDsa65Ed25519Sha512SecretKey {
+    fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
+        return MlDsa65Ed25519Sha512SecretKey::sign(self, message, b"")
+            .map_err(|_| Error::InvalidSignature)?
+            .as_ref()
+            .try_into();
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa65Ed25519
+    }
+}
+
+impl Verifier for MlDsa65Ed25519Sha512PublicKey {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        let signature: &[u8; MlDsa65Ed25519Sha512PublicKey::SIGNATURE_SIZE] =
+            signature.try_into().map_err(|_| Error::InvalidSignature)?;
+        return MlDsa65Ed25519Sha512PublicKey::verify(self, message, signature, b"")
+            .map_err(|_| Error::InvalidSignature);
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa65Ed25519
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Composite ML-DSA-87 + Ed448
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(feature = "random")]
+impl Signer for MlDsa87Ed448Shake256SecretKey {
+    fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
+        return MlDsa87Ed448Shake256SecretKey::sign(self, message, b"")
+            .map_err(|_| Error::InvalidSignature)?
+            .as_bytes()
+            .try_into();
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa87Ed448
+    }
+}
+
+impl Verifier for MlDsa87Ed448Shake256PublicKey {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        let signature: &[u8; MlDsa87Ed448Shake256PublicKey::SIGNATURE_SIZE] =
+            signature.try_into().map_err(|_| Error::InvalidSignature)?;
+        let signature =
+            MlDsa87Ed448Shake256Signature::try_from(signature.as_slice()).map_err(|_| Error::InvalidSignature)?;
+        return MlDsa87Ed448Shake256PublicKey::verify(self, message, &signature, b"")
+            .map_err(|_| Error::InvalidSignature);
+    }
+
+    #[inline(always)]
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::MlDsa87Ed448
     }
 }
 
