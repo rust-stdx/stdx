@@ -16,7 +16,8 @@
 //! single-stage KDF (KDF id `0x0011`) from `draft-ietf-hpke-pq-05`:
 //!
 //! - KEMs: [`kem::MLKEM768X25519`], [`kem::MLKEM1024P384`],
-//!   [`kem::MLKEM1024X448`], [`kem::P521HkdfSha512`]
+//!   [`kem::MLKEM1024X448`], [`kem::X448HkdfSha512`],
+//!   [`kem::P521HkdfSha512`]
 //! - KDFs: [`kdf::HkdfSha256`] (RFC 9180 default; prefer
 //!   [`kdf::Shake256`]), [`kdf::HkdfSha384`], [`kdf::HkdfSha512`],
 //!   [`kdf::Shake256`]

@@ -1,6 +1,6 @@
 //! Key encapsulation mechanisms (KEMs) for HPKE (`draft-ietf-hpke-hpke-05` Section 4 and Section 7.1).
 
-use crypto::{Hash, p521};
+use crypto::{Hash, curve448::x448, p521};
 #[cfg(feature = "random")]
 use random::TryRng;
 
@@ -848,6 +848,65 @@ impl DiffieHellmanGroup for P521Group {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct X448Group;
+
+impl DiffieHellmanGroup for X448Group {
+    const DIFFIE_HELLMAN_OUTPUT_SIZE: usize = x448::SHARED_SECRET_SIZE;
+    const PUBLIC_KEY_SIZE: usize = x448::KEY_SIZE;
+    const SECRET_KEY_SIZE: usize = x448::KEY_SIZE;
+    const BITMASK: u8 = 0xff;
+    const REJECTION_SAMPLING: bool = false;
+
+    type SecretKey = x448::SecretKey;
+    type PublicKey = x448::PublicKey;
+
+    fn diffie_hellman(secret_key: &Self::SecretKey, public_key: &Self::PublicKey, out: &mut [u8]) -> Result<(), ()> {
+        // `ecdh` rejects all-zero shared secrets, as draft-ietf-hpke-hpke-05
+        // Section 7.1.4 requires for X448.
+        let shared = secret_key.ecdh(public_key).map_err(|_| ())?;
+        out.copy_from_slice(&shared);
+        return Ok(());
+    }
+
+    fn derive_public_key(secret_key: &Self::SecretKey) -> Self::PublicKey {
+        return secret_key.public_key();
+    }
+
+    fn serialize_public_key(out: &mut [u8], public_key: &Self::PublicKey) -> Result<(), HpkeError> {
+        if out.len() != Self::PUBLIC_KEY_SIZE {
+            return Err(HpkeError::DeserializeError);
+        }
+        out.copy_from_slice(&public_key.to_bytes());
+        return Ok(());
+    }
+
+    fn deserialize_public_key(bytes: &[u8]) -> Result<Self::PublicKey, HpkeError> {
+        let bytes: &[u8; Self::PUBLIC_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        return Ok(x448::PublicKey::from_bytes(bytes));
+    }
+
+    fn serialize_secret_key(out: &mut [u8], secret_key: &Self::SecretKey) -> Result<(), HpkeError> {
+        if out.len() != Self::SECRET_KEY_SIZE {
+            return Err(HpkeError::DeserializeError);
+        }
+        // Unlike the NIST curves, X448 private keys are their raw byte string;
+        // clamping happens during scalar multiplication (RFC 7748).
+        out.copy_from_slice(&secret_key.to_bytes());
+        return Ok(());
+    }
+
+    fn deserialize_secret_key(bytes: &[u8]) -> Result<Self::SecretKey, HpkeError> {
+        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| HpkeError::DeserializeError)?;
+        return Ok(x448::SecretKey::from_bytes(bytes));
+    }
+
+    fn scalar_from_candidate(bytes: &[u8]) -> Result<Self::SecretKey, ()> {
+        let bytes: &[u8; Self::SECRET_KEY_SIZE] = bytes.try_into().map_err(|_| ())?;
+        return Ok(x448::SecretKey::from_bytes(bytes));
+    }
+}
+
 /// `draft-ietf-hpke-hpke-05` Section 4.5 `ExtractAndExpand_TwoStage`.
 fn extract_and_expand<K: Kdf>(kem_id: u16, diffie_hellman: &[u8], kem_context: &[u8]) -> Result<Hash, HpkeError> {
     const { assert!(K::OUTPUT_SIZE <= crypto::MAX_HASH_OUTPUT_SIZE) };
@@ -1067,4 +1126,18 @@ diffie_hellman_kem!(
     0x0012,
     p521::SecretKey,
     p521::PublicKey
+);
+
+diffie_hellman_kem!(
+    /// Diffie-Hellman KEM(X448, HKDF-SHA512) (KEM id `0x0021`).
+    ///
+    /// Provided for interoperability with existing RFC 9180 deployments. It is
+    /// not post-quantum; new deployments SHOULD prefer the hybrid post-quantum
+    /// [`MLKEM1024X448`] KEM.
+    X448HkdfSha512,
+    X448Group,
+    HkdfSha512,
+    0x0021,
+    x448::SecretKey,
+    x448::PublicKey
 );

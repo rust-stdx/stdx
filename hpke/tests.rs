@@ -7,7 +7,7 @@ use crate::{
     HpkeError, Mode,
     aead::{Aead, Aegis256, Aegis256X2, Aegis256X4, Aes256Gcm, ChaCha20Poly1305, ExportOnly},
     kdf::{HkdfSha256, HkdfSha384, HkdfSha512, Kdf, Shake256},
-    kem::{Kem, MLKEM768X25519, MLKEM1024P384, MLKEM1024X448, P521HkdfSha512},
+    kem::{Kem, MLKEM768X25519, MLKEM1024P384, MLKEM1024X448, P521HkdfSha512, X448HkdfSha512},
 };
 
 /// Decodes a hex field, treating a missing field as empty.
@@ -287,15 +287,17 @@ fn hpke_vectors() {
 
         match kem_id {
             0x0012 => check_aead!(P521HkdfSha512, vector),
-            // P-256 (0x0010), X25519 (0x0020), P-384 (0x0011) and X448 (0x0021)
-            // are not implemented after the classical KEMs were removed.
-            0x0010 | 0x0020 | 0x0011 | 0x0021 => continue,
+            0x0021 => check_aead!(X448HkdfSha512, vector),
+            // P-256 (0x0010), P-384 (0x0011) and X25519 (0x0020) are not part
+            // of the public KEM set; the MLS conformance suite implements
+            // P-256 and X25519 locally and covers them with these vectors.
+            0x0010 | 0x0011 | 0x0020 => continue,
             _ => panic!("unexpected kem_id {kem_id:#06x}"),
         }
         tested += 1;
     }
 
-    assert_eq!(tested, 16, "expected 16 supported draft-ietf-hpke-hpke-05 vectors");
+    assert_eq!(tested, 32, "expected 32 supported draft-ietf-hpke-hpke-05 vectors");
 }
 
 #[test]
@@ -318,6 +320,9 @@ fn roundtrip_all_suites() {
 
     roundtrip::<P521HkdfSha512, HkdfSha512, Aes256Gcm>();
     roundtrip::<P521HkdfSha512, HkdfSha512, ChaCha20Poly1305>();
+    roundtrip::<X448HkdfSha512, HkdfSha512, Aes256Gcm>();
+    roundtrip::<X448HkdfSha512, HkdfSha512, ChaCha20Poly1305>();
+    roundtrip::<X448HkdfSha512, HkdfSha512, TestAes128Gcm>();
     roundtrip::<MLKEM768X25519, HkdfSha512, Aes256Gcm>();
     roundtrip::<MLKEM768X25519, HkdfSha512, ChaCha20Poly1305>();
     roundtrip::<MLKEM768X25519, Shake256, Aes256Gcm>();
@@ -890,9 +895,50 @@ fn key_serialization_roundtrips() {
     }
 
     roundtrip::<P521HkdfSha512>();
+    roundtrip::<X448HkdfSha512>();
     roundtrip::<MLKEM768X25519>();
     roundtrip::<MLKEM1024P384>();
     roundtrip::<MLKEM1024X448>();
+}
+
+#[test]
+fn x448_kem_parameters_and_edge_cases() {
+    assert_eq!(X448HkdfSha512::HPKE_KEM_ID, 0x0021);
+    assert_eq!(X448HkdfSha512::SECRET_KEY_SIZE, 56);
+    assert_eq!(X448HkdfSha512::PUBLIC_KEY_SIZE, 56);
+    assert_eq!(X448HkdfSha512::ENCAPPED_KEY_SIZE, 56);
+    assert_eq!(X448HkdfSha512::SHARED_SECRET_SIZE, 64);
+
+    // DeriveKeyPair is deterministic: same IKM, same key pair.
+    let ikm = [0x42u8; 56];
+    let (first_secret, first_public) = X448HkdfSha512::derive_keypair(&ikm).unwrap();
+    let (second_secret, second_public) = X448HkdfSha512::derive_keypair(&ikm).unwrap();
+    assert_eq!(
+        secret_key_hex::<X448HkdfSha512>(&first_secret),
+        secret_key_hex::<X448HkdfSha512>(&second_secret)
+    );
+    assert_eq!(
+        public_key_hex::<X448HkdfSha512>(&first_public),
+        public_key_hex::<X448HkdfSha512>(&second_public)
+    );
+
+    // Wrong-length encodings are rejected rather than silently truncated.
+    assert!(X448HkdfSha512::public_key_from_bytes(&[0u8; 55]).is_err());
+    assert!(X448HkdfSha512::public_key_from_bytes(&[0u8; 57]).is_err());
+    assert!(X448HkdfSha512::secret_key_from_bytes(&[0u8; 55]).is_err());
+    assert!(X448HkdfSha512::encapped_key_from_bytes(&[0u8; 57]).is_err());
+
+    // The all-zero u-coordinate is a low-order point: the Diffie-Hellman
+    // output is all zeros and must be rejected in both directions.
+    let low_order = X448HkdfSha512::public_key_from_bytes(&[0u8; 56]).unwrap();
+    assert!(matches!(
+        X448HkdfSha512::encap_with_ephemeral(&first_secret, &low_order),
+        Err(HpkeError::EncapError)
+    ));
+    assert!(matches!(
+        X448HkdfSha512::decap(&low_order, &first_secret),
+        Err(HpkeError::DecapError)
+    ));
 }
 
 #[test]
