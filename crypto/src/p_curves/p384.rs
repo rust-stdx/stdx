@@ -216,6 +216,28 @@ const N_MU: [u64; 7] = [
     0x0000000000000001,
 ];
 
+/// `R^2 mod n` with `R = 2^384`, used to enter Montgomery form.
+const MONT_R2: CurveUint = CurveUint::from_limbs([
+    0x2d319b2419b409a9,
+    0xff3d81e5df1aa419,
+    0xbc3e483afcb82947,
+    0xd40d49174aab1cc5,
+    0x3fb05b7a28266895,
+    0x0c84ee012b39bf21,
+]);
+
+/// `-n^-1 mod 2^64` for the P-384 group order.
+const MONT_N0INV: u64 = 0x6ed46089e88fdc45;
+
+/// Montgomery product `a * b * R^-1 mod n` for `R = 2^384`.
+fn p384_mont_mul(a: &CurveUint, b: &CurveUint) -> CurveUint {
+    let (words, extra) = p_curves::mont_mul_cios(&a.limbs, &b.limbs, &MODULUS_N.limbs, MONT_N0INV);
+    let result = CurveUint::from_limbs(words);
+    let needs_reduce = (extra != 0) | result.ct_ge(&MODULUS_N);
+    let (reduced, _) = result.sub_raw(&MODULUS_N);
+    CurveUint::ct_select(&reduced, &result, needs_reduce)
+}
+
 // floor(n / 2). A signature scalar `s` is "high" when `s > N_HALF`, in which
 // case it is normalized to `n - s` so that signatures are non-malleable.
 const N_HALF: CurveUint = CurveUint::from_limbs([
@@ -570,6 +592,21 @@ impl Curve for P384 {
     #[inline]
     fn scalar_mul(a: &Self::U, b: &Self::U) -> Self::U {
         a.mul_mod_barrett_w::<14>(b, &MODULUS_N, &N_MU)
+    }
+
+    #[inline]
+    fn scalar_mont_mul(a: &Self::U, b: &Self::U) -> Self::U {
+        p384_mont_mul(a, b)
+    }
+
+    #[inline]
+    fn scalar_to_mont(a: Self::U) -> Self::U {
+        p384_mont_mul(&a, &MONT_R2)
+    }
+
+    #[inline]
+    fn scalar_from_mont(a: Self::U) -> Self::U {
+        p384_mont_mul(&a, &CurveUint::ONE)
     }
 
     #[inline]
@@ -1794,5 +1831,6 @@ mod tests {
         p_curves::test_support::comb_matches_windowed::<P384>();
         p_curves::test_support::identity_is_additive_neutral::<P384>();
         p_curves::test_support::zero_has_no_inverse::<P384>();
+        p_curves::test_support::mont_round_trip::<P384>();
     }
 }

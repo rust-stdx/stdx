@@ -18,9 +18,16 @@
 //! derived from the signature. The generator comb table is public curve data;
 //! every per-scalar table lookup is constant time.
 //!
+//! Scalar inversion (needed by ECDSA signing) is a public-exponent
+//! exponentiation. Curves that provide a Montgomery multiplication keep the
+//! base and accumulator in Montgomery form, which removes one reduction per
+//! multiplication; the other curves fall back to Barrett.
+//!
 //! Fixed-size byte buffers are associated *types* (`Curve::FieldBytes`, …)
 //! rather than array lengths derived from associated constants: the latter is
 //! a generic const expression and is not stable.
+
+use big_number::{adc, mac};
 
 use crate::{EllipticCurveError, RandomError};
 
@@ -290,6 +297,30 @@ pub(crate) trait Curve: Copy + Clone + core::fmt::Debug + PartialEq + Eq {
     }
     /// Multiplies two scalars modulo `n`.
     fn scalar_mul(a: &Self::U, b: &Self::U) -> Self::U;
+
+    /// Montgomery product `a * b * R^-1 mod n`, where `R = 2^(64 * LIMBS)`.
+    ///
+    /// The default forwards to [`Self::scalar_mul`]; curves that implement
+    /// Montgomery arithmetic must also override [`Self::scalar_to_mont`] and
+    /// [`Self::scalar_from_mont`] consistently. Used only by public-exponent
+    /// exponentiation (inversion), where keeping the base in Montgomery form
+    /// removes one reduction per multiplication.
+    #[inline]
+    fn scalar_mont_mul(a: &Self::U, b: &Self::U) -> Self::U {
+        Self::scalar_mul(a, b)
+    }
+
+    /// Converts a scalar to Montgomery form (`a * R mod n`).
+    #[inline]
+    fn scalar_to_mont(a: Self::U) -> Self::U {
+        a
+    }
+
+    /// Converts a scalar out of Montgomery form (`a * R^-1 mod n`).
+    #[inline]
+    fn scalar_from_mont(a: Self::U) -> Self::U {
+        a
+    }
     /// Returns a square root of `a` modulo `p`, or `None` if `a` is a
     /// quadratic non-residue.
     fn field_sqrt(a: Self::U) -> Option<Self::U>;
@@ -376,6 +407,59 @@ fn pow_window(exponent: &impl UintOps, window: usize) -> usize {
         j += 1;
     }
     digit
+}
+
+/// Coarsely integrated operand scanning (CIOS) Montgomery multiplication.
+///
+/// Computes `a * b * R^-1 mod n` for `R = 2^(64 * K)` where `n` is the
+/// `K`-limb modulus (which must be odd) and `n0inv = -n^-1 mod 2^64`. Returns
+/// the `K`-limb result and the possible extra carry limb (`0` or `1`); the
+/// caller performs the final conditional subtraction. Every loop has a fixed
+/// bound, so the execution time does not depend on the operand values.
+#[inline]
+pub(crate) fn mont_mul_cios<const K: usize>(a: &[u64; K], b: &[u64; K], n: &[u64; K], n0inv: u64) -> ([u64; K], u64) {
+    assert!(K <= 9, "CIOS Montgomery scratch space supports at most 9 limbs");
+    let mut t = [0u64; 11];
+    let mut i = 0;
+    while i < K {
+        let mut carry = 0u64;
+        let mut j = 0;
+        while j < K {
+            let (word, next) = mac(t[j], a[i], b[j], carry);
+            t[j] = word;
+            carry = next;
+            j += 1;
+        }
+        let (word, next) = adc(t[K], carry, 0);
+        t[K] = word;
+        t[K + 1] = next;
+
+        let m = t[0].wrapping_mul(n0inv);
+        carry = 0;
+        j = 0;
+        while j < K {
+            let (word, next) = mac(t[j], m, n[j], carry);
+            t[j] = word;
+            carry = next;
+            j += 1;
+        }
+        let (word, next) = adc(t[K], carry, 0);
+        t[K] = word;
+        t[K + 1] = t[K + 1].wrapping_add(next);
+
+        // Shift the accumulator right by one 64-bit limb.
+        j = 0;
+        while j <= K {
+            t[j] = t[j + 1];
+            j += 1;
+        }
+        t[K + 1] = 0;
+        i += 1;
+    }
+
+    let mut out = [0u64; K];
+    out.copy_from_slice(&t[..K]);
+    (out, t[K])
 }
 
 /// Raises a field element to `exponent` using the curve's modular
@@ -663,27 +747,32 @@ impl<C: Curve> Scalar<C> {
     /// access pattern.
     #[inline]
     pub(crate) fn scalar_pow(self, exponent: &C::U) -> C::U {
-        let mut table = [C::U::ONE; POW_TABLE_SIZE];
-        table[1] = self.0;
+        // Keep the base and accumulator in Montgomery form. For curves without
+        // a Montgomery implementation the conversion methods are identity and
+        // this is exactly the previous Barrett-based exponentiation.
+        let base = C::scalar_to_mont(self.0);
+        let one = C::scalar_to_mont(C::U::ONE);
+        let mut table = [one; POW_TABLE_SIZE];
+        table[1] = base;
         let mut i = 2;
         while i < POW_TABLE_SIZE {
-            table[i] = C::scalar_mul(&table[i - 1], &self.0);
+            table[i] = C::scalar_mont_mul(&table[i - 1], &base);
             i += 1;
         }
 
         let windows = C::FIELD_BITS.div_ceil(POW_WINDOW);
-        let mut result = C::U::ONE;
+        let mut result = one;
         let mut window = windows;
         while window > 0 {
             window -= 1;
             let mut s = 0;
             while s < POW_WINDOW {
-                result = C::scalar_mul(&result, &result);
+                result = C::scalar_mont_mul(&result, &result);
                 s += 1;
             }
-            result = C::scalar_mul(&result, &table[pow_window(exponent, window)]);
+            result = C::scalar_mont_mul(&result, &table[pow_window(exponent, window)]);
         }
-        result
+        C::scalar_from_mont(result)
     }
 
     #[inline]
@@ -954,12 +1043,13 @@ const SCALAR_WINDOW_SIZE: usize = 1 << SCALAR_WINDOW;
 ///
 /// Every entry is read and combined with [`ProjectivePoint::select`], so the
 /// memory-access pattern and the number of operations do not depend on the
-/// secret digit.
+/// secret digit. `N` is the window table size (16 for the comb, 32 for the
+/// generic 5-bit window).
 #[inline]
-fn ct_select_point<C: Curve>(table: &[ProjectivePoint<C>; SCALAR_WINDOW_SIZE], index: usize) -> ProjectivePoint<C> {
+fn ct_select_point<C: Curve, const N: usize>(table: &[ProjectivePoint<C>; N], index: usize) -> ProjectivePoint<C> {
     let mut out = ProjectivePoint::<C>::IDENTITY;
     let mut i = 0;
-    while i < SCALAR_WINDOW_SIZE {
+    while i < N {
         // `diff == 0` only for the selected entry; the shift turns that into a
         // 0/1 mask without a branch.
         let diff = (i ^ index) as u16;
@@ -1717,6 +1807,22 @@ pub(crate) mod test_support {
         assert!(Scalar::<C>::ZERO.invert().is_none());
         assert!(FieldElement::<C>::ONE.invert().is_some());
         assert!(Scalar::<C>::ONE.invert().is_some());
+    }
+
+    /// Montgomery conversion and multiplication must implement ordinary
+    /// modular multiplication when composed with the conversions.
+    #[cfg(feature = "random")]
+    pub(crate) fn mont_round_trip<C: Curve>() {
+        for _ in 0..64 {
+            let a = Scalar::<C>::from_bytes(&C::random_secret_key().unwrap()).unwrap();
+            let b = Scalar::<C>::from_bytes(&C::random_secret_key().unwrap()).unwrap();
+            let a_mont = C::scalar_to_mont(a.0);
+            let b_mont = C::scalar_to_mont(b.0);
+            assert_eq!(C::scalar_from_mont(a_mont), a.0);
+            let product = C::scalar_mont_mul(&a_mont, &b_mont);
+            let expected = C::scalar_to_mont(C::scalar_mul(&a.0, &b.0));
+            assert_eq!(product, expected);
+        }
     }
 
     /// The fixed-base comb must agree with the generic windowed ladder.

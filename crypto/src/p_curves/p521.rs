@@ -225,6 +225,36 @@ const N_MU: [u64; 10] = [
     0x0080000000000000,
 ];
 
+/// `R^2 mod n` with `R = 2^576`, used to enter Montgomery form.
+const MONT_R2: CurveUint = CurveUint::from_limbs([
+    0x137cd04dcf15dd04,
+    0xf707badce5547ea3,
+    0x12a78d38794573ff,
+    0xd3721ef557f75e06,
+    0xdd6e23d82e49c7db,
+    0xcff3d142b7756e3e,
+    0x5bcc6d61a8e567bc,
+    0x2d8e03d1492d0d45,
+    0x000000000000003d,
+]);
+
+/// `-n^-1 mod 2^64` for the P-521 group order.
+const MONT_N0INV: u64 = 0x1d2f5ccd79a995c7;
+
+/// Montgomery product `a * b * R^-1 mod n` for `R = 2^576`.
+///
+/// The CIOS core is shared; this wrapper performs the final conditional
+/// subtraction for the P-521 group order.
+fn p521_mont_mul(a: &CurveUint, b: &CurveUint) -> CurveUint {
+    let (words, extra) = p_curves::mont_mul_cios(&a.limbs, &b.limbs, &MODULUS_N.limbs, MONT_N0INV);
+    let mut result = CurveUint::from_limbs(words);
+    // Use bitwise `|` so the comparison is not short-circuited.
+    let needs_reduce = (extra != 0) | result.ct_ge(&MODULUS_N);
+    let (reduced, _) = result.sub_raw(&MODULUS_N);
+    result = CurveUint::ct_select(&reduced, &result, needs_reduce);
+    result
+}
+
 // floor(n / 2). A signature scalar `s` is "high" when `s > N_HALF`, in which
 // case it is normalized to `n - s` so that signatures are non-malleable.
 const N_HALF: CurveUint = CurveUint::from_limbs([
@@ -463,6 +493,21 @@ impl Curve for P521 {
     #[inline]
     fn scalar_mul(a: &Self::U, b: &Self::U) -> Self::U {
         a.mul_mod_barrett_w::<20>(b, &MODULUS_N, &N_MU)
+    }
+
+    #[inline]
+    fn scalar_mont_mul(a: &Self::U, b: &Self::U) -> Self::U {
+        p521_mont_mul(a, b)
+    }
+
+    #[inline]
+    fn scalar_to_mont(a: Self::U) -> Self::U {
+        p521_mont_mul(&a, &MONT_R2)
+    }
+
+    #[inline]
+    fn scalar_from_mont(a: Self::U) -> Self::U {
+        p521_mont_mul(&a, &CurveUint::ONE)
     }
 
     #[inline]
@@ -1582,5 +1627,65 @@ mod tests {
         p_curves::test_support::comb_matches_windowed::<P521>();
         p_curves::test_support::identity_is_additive_neutral::<P521>();
         p_curves::test_support::zero_has_no_inverse::<P521>();
+        p_curves::test_support::mont_round_trip::<P521>();
+    }
+
+    #[test]
+    fn p521_mont_mul_round_trip() {
+        let one = U521::ONE;
+        let n_minus_1 = MODULUS_N.sub_raw(&one).0;
+        let n_minus_2 = n_minus_1.sub_raw(&one).0;
+        let edges = [
+            U521::ZERO,
+            one,
+            U521::from_u64(2),
+            U521::from_limbs([
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1,
+            ]),
+            n_minus_1,
+            n_minus_2,
+        ];
+
+        for &a in &edges {
+            let am = p521_mont_mul(&a, &MONT_R2);
+            assert_eq!(p521_mont_mul(&am, &one), a, "from(to(a)) mismatch");
+            for &b in &edges {
+                let bm = p521_mont_mul(&b, &MONT_R2);
+                let product = p521_mont_mul(&am, &bm);
+                let expected = a.mul_mod(&b, &MODULUS_N);
+                assert_eq!(
+                    product,
+                    p521_mont_mul(&expected, &MONT_R2),
+                    "Montgomery edge mismatch {a:?} * {b:?}"
+                );
+            }
+        }
+
+        let mut rng = random::thread_rng();
+        for _ in 0..20_000 {
+            let a_bytes: [u8; 66] = rng.random();
+            let b_bytes: [u8; 66] = rng.random();
+            let (Some(a), Some(b)) = (Scalar::from_bytes(&a_bytes), Scalar::from_bytes(&b_bytes)) else {
+                continue;
+            };
+            let am = p521_mont_mul(&a.0, &MONT_R2);
+            let bm = p521_mont_mul(&b.0, &MONT_R2);
+            let product = p521_mont_mul(&am, &bm);
+            let expected = a.0.mul_mod(&b.0, &MODULUS_N);
+            assert_eq!(product, p521_mont_mul(&expected, &MONT_R2), "Montgomery random mismatch");
+            assert_eq!(
+                p521_mont_mul(&p521_mont_mul(&a.0, &MONT_R2), &one),
+                a.0,
+                "Montgomery round-trip mismatch"
+            );
+        }
     }
 }
