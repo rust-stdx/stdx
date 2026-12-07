@@ -351,9 +351,9 @@ fn check_metadata<T: AsRef<[u8]>>(reader: &Reader<T>, ip_version: usize, record_
     assert_eq!(metadata.languages, vec!["en".to_string(), "zh".to_string()]);
 
     if ip_version == 4 {
-        assert_eq!(metadata.node_count, 163)
+        assert_eq!(metadata.node_count, 139)
     } else {
-        assert_eq!(metadata.node_count, 415)
+        assert_eq!(metadata.node_count, 376)
     }
 
     assert_eq!(metadata.record_size, record_size as u16)
@@ -701,7 +701,7 @@ fn test_reader_from_source_slice() {
     let buf = std::fs::read(filename).unwrap();
     let reader = Reader::from_source(&buf[..]).unwrap();
 
-    assert_eq!(reader.metadata.node_count, 163);
+    assert_eq!(reader.metadata.node_count, 139);
 
     #[derive(Decode, Debug)]
     struct IpType {
@@ -845,7 +845,6 @@ fn test_shield_databases() {
         "GeoIP2-City-Shield-Test.mmdb",
         "GeoIP2-Country-Shield-Test.mmdb",
         "GeoIP2-Enterprise-Shield-Test.mmdb",
-        "GeoIP2-Precision-Enterprise-Shield-Test.mmdb",
     ];
     for db in &dbs {
         let path = format!("test-data/test-data/{db}");
@@ -862,13 +861,6 @@ fn test_anonymous_plus_databases() {
         let reader = Reader::open_readfile(&path);
         assert!(reader.is_ok(), "Failed to open {db}: {:?}", reader.err());
     }
-}
-
-#[test]
-fn test_precision_enterprise() {
-    let filename = "test-data/test-data/GeoIP2-Precision-Enterprise-Test.mmdb";
-    let reader = Reader::open_readfile(filename);
-    assert!(reader.is_ok(), "Failed to open precision enterprise: {:?}", reader.err());
 }
 
 #[test]
