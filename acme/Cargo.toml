@@ -10,18 +10,25 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["time"]
+# Expose ACME Renewal Information (ARI) types and methods.
+time = []
+# Add `CertificateIdentifier::try_from(&CertificateDer)`.
+x509-parser = []
+
 [lib]
 path = "./acme.rs"
 
 [dependencies]
 base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
+httpx = { path = "../httpx" }
 json = { path = "../json", features = ["derive"] }
 thiserror = { path = "../thiserror" }
+time = { path = "../time", features = ["json"] }
 
-reqwest = { workspace = true, features = ["http2", "rustls-no-provider"] }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-crypto_rustls = { path = "../crypto_rustls" }
-
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
