@@ -136,12 +136,17 @@ impl core::error::Error for Error {}
 impl Uuid {
     /// Generate a new version 4 (random) UUID.
     ///
+    /// The random bits come from the stdx `random` thread-local generator. That
+    /// generator is not reseeded automatically after `fork()` or after a
+    /// virtual-machine snapshot/restore, so clones may produce the same UUIDs
+    /// until it is reseeded. Reseed `random::thread_rng()` after `fork()` and
+    /// after restoring from a snapshot, or generate the bytes from
+    /// `random::SystemRng` where UUIDs must remain unique across clones.
+    ///
     /// # Panics
     ///
     /// Panics if the thread-local random number generator cannot be seeded from
-    /// the operating system's entropy source. The generator is seeded once per
-    /// thread and reused afterwards, so this can only happen on the first
-    /// generation on a thread (or after seeding fails).
+    /// the operating system's entropy source.
     ///
     /// # Examples
     ///
@@ -205,6 +210,13 @@ impl Uuid {
     ///
     /// The counter sits immediately after the timestamp/version/variant fields
     /// and above all random bits, so the 128-bit value sorts by creation order.
+    ///
+    /// The random bits come from the stdx `random` thread-local generator. That
+    /// generator is not reseeded automatically after `fork()` or after a
+    /// virtual-machine snapshot/restore, so clones may produce the same UUIDs
+    /// until it is reseeded. Reseed `random::thread_rng()` after `fork()` and
+    /// after restoring from a snapshot, or generate the bytes from
+    /// `random::SystemRng` where UUIDs must remain unique across clones.
     ///
     /// # Panics
     ///

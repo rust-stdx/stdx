@@ -122,6 +122,14 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// For high-throughput use, prefer [`thread_rng`](crate::thread_rng), which
 /// batches entropy from `SystemRng` and re-seeds a ChaCha12 generator.
 ///
+/// Unlike [`thread_rng`](crate::thread_rng), `SystemRng` keeps no userspace
+/// generator state. Use it for secrets and for uniqueness-critical values
+/// (such as identifiers) in processes that may be cloned from a virtual-machine
+/// snapshot, restored from a checkpoint, or resumed from hibernation. The
+/// operating-system or kernel entropy source must itself be reseeded after
+/// such an event; on Linux 5.18 and later the kernel handles VMGenID
+/// notifications automatically.
+///
 /// # Examples
 ///
 /// ```

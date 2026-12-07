@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["std"]
-# Enables the thread-local generator and the `random` / `random_range` helpers.
+# Enables the thread-local generator (`thread_rng`).
 std = ["system", "crypto/std", "getrandom?/std"]
 # Enables `SystemRng`, backed by the operating system's entropy source.
 system = ["dep:getrandom"]
@@ -30,3 +30,6 @@ getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 getrandom = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }

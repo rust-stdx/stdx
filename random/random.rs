@@ -49,15 +49,39 @@
 //! # Security
 //!
 //! [`ChaChaRng`] and [`thread_rng`] use the ChaCha stream cipher with 12 rounds.
-//! [`thread_rng`] preiodically re-seeds from the operating system, so its
-//! output provides forward secrecy and is suitable for generating UUIDs, nonce
-//! seeds and other cryptographic material. [`ChaChaRng`] is deterministic and
+//! [`thread_rng`] periodically re-seeds from the operating system, so its
+//! output provides forward secrecy and is suitable for generating nonces and
+//! other cryptographic material. [`ChaChaRng`] is deterministic and
 //! never re-seeds; use it for tests, simulations and reproducible workloads,
 //! not as a long-running cryptographic generator.
 //!
 //! [`SystemRng`] is a direct, fallible view of the operating system entropy
 //! source. Prefer [`thread_rng`] when generating more than a few dozen bytes,
 //! because it amortizes the cost of system calls.
+//!
+//! # Fork and snapshot safety
+//!
+//! [`thread_rng`] keeps its state in thread-local storage and is **not**
+//! reseeded automatically. After `fork()`, the parent and child inherit the
+//! same state and produce the same bytes until they reseed. Call
+//! [`ThreadRng::reseed`] in both the parent and the child before generating
+//! more output. The same applies to raw `fork`/`clone` syscalls that bypass
+//! the C library.
+//!
+//! Virtual-machine snapshots, VM clones, checkpoint/restore (for example
+//! CRIU), and hibernation resume copy process memory without running any
+//! application code, so they cannot be detected from userspace. After any of
+//! these events, call [`ThreadRng::reseed`] or use [`SystemRng`]. `reseed`
+//! only affects the current thread; when restoring a multithreaded process,
+//! either reseed every thread or use [`SystemRng`] for secrets and
+//! uniqueness-critical values.
+//!
+//! On Linux, the kernel reseeds its CRNG when the hypervisor reports a VM
+//! generation change (VMGenID, Linux 5.18 and later), and Linux 6.8 and later
+//! emit a uevent. Neither reaches userspace generator state: applications
+//! should reseed on their own restore notification. [`SystemRng`] benefits
+//! from the kernel reseed and is the recommended source for secrets and
+//! identifiers in snapshot-capable environments.
 //!
 //! # `no_std`
 //!
@@ -89,7 +113,7 @@
 //!
 //! | Feature | Enables |
 //! | --- | --- |
-//! | `std` | Thread-local storage and the global helpers (implies `system`) |
+//! | `std` | Thread-local storage and [`thread_rng`] (implies `system`) |
 //! | `system` | [`SystemRng`], backed by `getrandom` |
 //!
 //! On `wasm32-unknown-unknown`, the `getrandom` JavaScript backend is selected
@@ -117,33 +141,4 @@ pub use rngs::SystemRng;
 mod thread;
 
 #[cfg(feature = "std")]
-pub use thread::thread_rng;
-
-/// Produces a random value from the thread-local generator.
-///
-/// This is a convenience wrapper around
-/// [`thread_rng`] and [`RngExt::random`]. Use [`thread_rng`] directly when
-/// producing several values in a row.
-///
-/// # Panics
-///
-/// Panics if the operating system cannot provide entropy on the first use in
-/// the current thread.
-#[cfg(feature = "std")]
-#[inline]
-pub fn random<T: Random>() -> T {
-    thread_rng().random()
-}
-
-/// Produces a random value uniformly distributed in `range` from the
-/// thread-local generator.
-///
-/// # Panics
-///
-/// Panics if `range` is empty, or if the operating system cannot provide
-/// entropy on the first use in the current thread.
-#[cfg(feature = "std")]
-#[inline]
-pub fn random_range<T, R: SampleRange<T>>(range: R) -> T {
-    thread_rng().random_range(range)
-}
+pub use thread::{ThreadRng, thread_rng};

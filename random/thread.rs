@@ -93,16 +93,53 @@ thread_local! {
 /// Each thread has its own generator, seeded independently. The returned value
 /// is a cheap, zero-sized handle; obtaining it repeatedly is free.
 ///
+/// The generator is **not** automatically reseeded after `fork()` or after a
+/// virtual-machine snapshot, checkpoint, or hibernation restore. Call
+/// [`ThreadRng::reseed`] in both the parent and the child after `fork()`, and
+/// after every restore event. Reseeding only affects the current thread; in a
+/// multithreaded restored process, reseed every thread or use
+/// [`SystemRng`](crate::SystemRng).
+///
 /// # Panics
 ///
 /// The first call on a thread panics if the operating system cannot provide
 /// entropy. Use [`SystemRng`](crate::SystemRng) directly if you need to handle
 /// that failure.
-pub fn thread_rng() -> impl Rng {
+pub fn thread_rng() -> ThreadRng {
     ThreadRng
 }
 
-struct ThreadRng;
+/// A handle to the current thread's random number generator.
+///
+/// Obtained from [`thread_rng`]. The handle is zero-sized and `Copy`; all
+/// handles for a given thread share the same underlying generator state.
+///
+/// `ThreadRng` implements both [`Rng`] (panicking on entropy failure) and
+/// [`TryRng`] (fallible), so the same handle can be used in either style.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThreadRng;
+
+impl ThreadRng {
+    /// Reseeds the current thread's generator, discarding buffered bytes.
+    ///
+    /// Call this immediately after `fork()` in both the parent and the child,
+    /// after a raw `fork`/`clone` syscall, and after any virtual-machine
+    /// snapshot, checkpoint, or hibernation restore. [`thread_rng`] is not
+    /// reseeded automatically.
+    ///
+    /// This only affects the current thread. After restoring a multithreaded
+    /// process, call it on every thread or use [`SystemRng`](crate::SystemRng)
+    /// for secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot provide entropy. On
+    /// error the generator state is left unchanged and a reseed is attempted
+    /// again on the next use.
+    pub fn reseed(&mut self) -> Result<(), getrandom::Error> {
+        THREAD_RNG.with(|cell| cell.borrow_mut().reseed())
+    }
+}
 
 impl Rng for ThreadRng {
     fn next_u32(&mut self) -> u32 {
@@ -115,6 +152,26 @@ impl Rng for ThreadRng {
 
     fn fill_bytes(&mut self, dst: &mut [u8]) {
         THREAD_RNG.with(|cell| cell.borrow_mut().fill_bytes(dst))
+    }
+}
+
+impl TryRng for ThreadRng {
+    type Error = getrandom::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        THREAD_RNG.with(|cell| cell.borrow_mut().try_fill_bytes(dst))
     }
 }
 
@@ -304,5 +361,29 @@ mod tests {
         let mut bytes = vec![0u8; RESEED_INTERVAL + 1];
         rng.fill_bytes(&mut bytes);
         assert!(bytes.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn thread_rng_reseed_changes_the_stream() {
+        let mut rng = thread_rng();
+        let mut first = [0u8; 32];
+        rng.fill_bytes(&mut first);
+
+        rng.reseed().expect("OS entropy is unavailable");
+
+        let mut second = [0u8; 32];
+        rng.fill_bytes(&mut second);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn thread_rng_try_fill_bytes_succeeds() {
+        let mut rng = thread_rng();
+        let mut bytes = [0u8; 32];
+        rng.try_fill_bytes(&mut bytes).expect("OS entropy is unavailable");
+        assert!(bytes.iter().any(|&byte| byte != 0));
+
+        let _: u32 = rng.try_next_u32().expect("OS entropy is unavailable");
+        let _: u64 = rng.try_next_u64().expect("OS entropy is unavailable");
     }
 }
