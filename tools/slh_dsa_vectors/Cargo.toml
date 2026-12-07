@@ -1,0 +1,21 @@
+[package]
+name = "slh_dsa_vectors"
+version = "0.1.0"
+description = "Generate compact ACVP SLH-DSA test vectors for the crypto crate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "slh_dsa_vectors"
+path = "slh_dsa_vectors.rs"
+
+[dependencies]
+cbor = { path = "../../cbor", features = ["derive"] }
+getopts = { path = "../../getopts" }
+hex = { path = "../../hex" }
+json = { path = "../../json", features = ["derive"] }
