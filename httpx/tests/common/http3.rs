@@ -492,18 +492,14 @@ pub fn echo_handler() -> H3Handler {
 #[derive(Clone)]
 struct TestServerConfig {
     inner: Arc<rustls::ServerConfig>,
-    initial: Suite,
 }
 
 impl TestServerConfig {
     fn new() -> Self {
         let mut config = super::server_config(&[b"h3"]);
         config.max_early_data_size = 0;
-        let inner = Arc::new(config);
-        let initial = crypto_rustls::quic_initial_suite();
         TestServerConfig {
-            inner,
-            initial,
+            inner: Arc::new(config),
         }
     }
 }
@@ -511,7 +507,8 @@ impl TestServerConfig {
 impl CryptoServerConfig for TestServerConfig {
     fn initial_keys(&self, version: u32, dst_cid: &ConnectionId) -> Result<Keys, UnsupportedVersion> {
         let version = interpret_version(version)?;
-        Ok(initial_keys(version, *dst_cid, Side::Server, &self.initial))
+        let suite = self.inner.quic_initial_suite().map_err(|_| UnsupportedVersion)?;
+        Ok(initial_keys(version, *dst_cid, Side::Server, &suite))
     }
 
     fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
@@ -536,12 +533,16 @@ impl CryptoServerConfig for TestServerConfig {
         let version = interpret_version(version).unwrap();
         let mut bytes = Vec::new();
         params.write(&mut bytes);
+        let suite = self
+            .inner
+            .quic_initial_suite()
+            .expect("QUIC-capable test server configuration");
         Box::new(TestSession {
             version,
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Server(rustls::quic::ServerConnection::new(self.inner.clone(), version, bytes).unwrap()),
-            suite: self.initial,
+            suite,
         })
     }
 }

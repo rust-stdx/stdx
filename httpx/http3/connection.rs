@@ -705,7 +705,8 @@ impl Http3Pool {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.enable_early_data = false;
 
-        let crypto = tls::QuicClientConfig::new(Arc::new(tls));
+        let crypto = tls::QuicClientConfig::new(Arc::new(tls))
+            .map_err(|error| Error::Http3(Http3Error::Connect(error.to_string())))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
 
         let idle = IdleTimeout::try_from(self.inner.config.idle_timeout)

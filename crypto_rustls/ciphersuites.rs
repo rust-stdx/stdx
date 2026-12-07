@@ -98,12 +98,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quic_initial_suite_is_aes_128() {
-        let suite = crate::quic_initial_suite();
-        assert_eq!(suite.suite.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
-    }
-
     /// Rustls refuses to create QUIC connections unless the provider contains
     /// a QUIC-compatible AES-128-GCM suite. This guards the provider list
     /// against a regression that would break HTTP/3.
@@ -115,6 +109,9 @@ mod tests {
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         config.alpn_protocols = vec![b"h3".to_vec()];
+
+        let suite = config.check_quic().expect("default provider supports QUIC");
+        assert_eq!(suite.suite.common.suite, CipherSuite::TLS13_AES_128_GCM_SHA256);
 
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let connection = rustls::quic::ClientConnection::new(

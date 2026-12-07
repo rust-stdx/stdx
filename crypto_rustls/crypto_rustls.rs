@@ -139,7 +139,9 @@ use rustls::crypto::CryptoProvider;
 /// `TLS_CHACHA20_POLY1305_SHA256`, and `TLS_AES_128_GCM_SHA256`, in that
 /// order. AES-128-GCM is last because rustls requires a QUIC-compatible
 /// AES-128-GCM suite to create QUIC connections and derive Initial keys
-/// (RFC 9001); see [`quic_initial_suite`].
+/// (RFC 9001). QUIC callers obtain that suite from
+/// `rustls::ClientConfig::check_quic()` or
+/// `rustls::ServerConfig::quic_initial_suite()`.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: ciphersuites::ALL_CIPHER_SUITES.to_vec(),
@@ -148,20 +150,6 @@ pub fn default_provider() -> CryptoProvider {
         secure_random: &rng_provider::RngProvider,
         key_provider: &sign::Provider,
     }
-}
-
-/// The QUIC Initial packet-protection suite.
-///
-/// RFC 9001 section 5.2 fixes Initial keys to AES-128-GCM, independently of the
-/// negotiated TLS cipher suite. QUIC users must use this suite for Initial
-/// keys. `TLS_AES_128_GCM_SHA256` is also the last suite offered by
-/// [`default_provider`], which is what rustls requires before it will create a
-/// QUIC connection.
-pub fn quic_initial_suite() -> rustls::quic::Suite {
-    ciphersuites::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|suite| suite.quic_suite())
-        .expect("AES-128-GCM is available for QUIC Initial keys")
 }
 
 /// Installs [`default_provider`] as the process-default rustls
