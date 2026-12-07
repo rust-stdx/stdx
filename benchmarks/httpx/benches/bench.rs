@@ -1,0 +1,203 @@
+use std::hint::black_box;
+
+use bytes::{Bytes, BytesMut};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use http::Method;
+use httpx::{
+    http1::{
+        ChunkedDecoder, ChunkedLimits, HeadParser, Limits, RequestFraming, encode_request_head, parse_response_head,
+    },
+    http2::{FrameDecoder, HpackDecoder, HpackEncoder},
+    http3::qpack::{QpackDecoder, QpackEncoder},
+};
+
+fn head(header_count: usize, value_len: usize) -> Vec<u8> {
+    let mut head = String::from("HTTP/1.1 200 OK\r\n");
+    let value = "a".repeat(value_len);
+    for index in 0..header_count {
+        head.push_str(&format!("x-header-{index:03}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+fn h1_head_parse(c: &mut Criterion) {
+    let bytes = head(100, 480);
+    let limits = Limits::default();
+    let mut group = c.benchmark_group("h1_head_parse");
+    group.throughput(Throughput::Bytes(bytes.len() as u64));
+    for step in [1usize, 64, 1024, 16 * 1024] {
+        group.bench_with_input(BenchmarkId::from_parameter(step), &step, |b, step| {
+            b.iter(|| {
+                let mut buf = Vec::with_capacity(bytes.len());
+                let mut parser = HeadParser::new();
+                let mut total = 0;
+                for chunk in bytes.chunks(*step) {
+                    buf.extend_from_slice(chunk);
+                    if let Ok(Some((_, _, consumed))) = parser.parse(&buf, &limits, true) {
+                        total = consumed;
+                    }
+                }
+                black_box(total);
+            });
+        });
+    }
+    group.finish();
+}
+
+fn h1_head_parse_one_shot(c: &mut Criterion) {
+    let bytes = head(100, 480);
+    let limits = Limits::default();
+    c.bench_function("h1_head_parse_one_shot", |b| {
+        b.iter(|| {
+            black_box(
+                parse_response_head(black_box(&bytes), &Method::GET, &limits)
+                    .unwrap()
+                    .unwrap()
+                    .1,
+            );
+        });
+    });
+}
+
+fn h1_chunked(c: &mut Criterion) {
+    let mut input = BytesMut::new();
+    for _ in 0..256 {
+        input.extend_from_slice(b"4000\r\n");
+        input.extend_from_slice(&[b'x'; 0x4000]);
+        input.extend_from_slice(b"\r\n");
+    }
+    input.extend_from_slice(b"0\r\n\r\n");
+    let bytes = input.freeze();
+    let mut group = c.benchmark_group("h1_chunked");
+    group.throughput(Throughput::Bytes(bytes.len() as u64));
+    group.bench_function("decode_4mib", |b| {
+        b.iter(|| {
+            let mut buf = BytesMut::from(&bytes[..]);
+            let mut decoder = ChunkedDecoder::new();
+            let limits = ChunkedLimits::default();
+            while decoder.decode(&mut buf, &limits).unwrap().is_some() {}
+        });
+    });
+    group.finish();
+}
+
+fn h1_encode_head(c: &mut Criterion) {
+    let mut request = http::Request::builder()
+        .method(Method::POST)
+        .uri("/upload?q=1")
+        .body(Bytes::from(vec![b'x'; 4 * 1024 * 1024]))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("content-type", "application/octet-stream".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer token".parse().unwrap());
+    c.bench_function("h1_encode_head_4mib_body", |b| {
+        b.iter(|| {
+            let mut out = BytesMut::with_capacity(1024);
+            encode_request_head(&request, "example.com", RequestFraming::Normalize, &mut out).unwrap();
+            black_box(out.len());
+        });
+    });
+}
+
+fn header_cases() -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>) {
+    let mut typical = vec![(b":status".to_vec(), b"200".to_vec())];
+    for (index, name) in [
+        "date",
+        "content-type",
+        "content-length",
+        "server",
+        "cache-control",
+        "etag",
+        "vary",
+        "x-request-id",
+        "strict-transport-security",
+        "set-cookie",
+    ]
+    .iter()
+    .enumerate()
+    {
+        typical.push((name.as_bytes().to_vec(), format!("value-{index}").into_bytes()));
+    }
+    let mut literals = vec![(b":status".to_vec(), b"200".to_vec())];
+    for index in 0..100 {
+        literals.push((
+            format!("x-custom-{index}").into_bytes(),
+            format!("some-value-{index}").into_bytes(),
+        ));
+    }
+    (typical, literals)
+}
+
+fn hpack(c: &mut Criterion) {
+    let (typical, literals) = header_cases();
+    let mut group = c.benchmark_group("hpack");
+    for (name, fields) in [("typical", &typical), ("literal_100", &literals)] {
+        let refs: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
+        let block = HpackEncoder::new().encode(&refs);
+        group.throughput(Throughput::Bytes(block.len() as u64));
+        group.bench_with_input(BenchmarkId::new("decode", name), &block, |b, block| {
+            b.iter(|| {
+                let mut decoder = HpackDecoder::default();
+                black_box(decoder.decode_response(block).unwrap());
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("encode", name), &refs, |b, refs| {
+            b.iter(|| black_box(HpackEncoder::new().encode(refs)));
+        });
+    }
+    group.finish();
+}
+
+fn qpack(c: &mut Criterion) {
+    let (typical, literals) = header_cases();
+    let mut group = c.benchmark_group("qpack");
+    for (name, fields) in [("typical", &typical), ("literal_100", &literals)] {
+        let refs: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
+        let block = QpackEncoder::new().encode(&refs);
+        group.throughput(Throughput::Bytes(block.len() as u64));
+        group.bench_with_input(BenchmarkId::new("decode", name), &block, |b, block| {
+            b.iter(|| {
+                let mut decoder = QpackDecoder::default();
+                black_box(decoder.decode_response(block).unwrap());
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("encode", name), &refs, |b, refs| {
+            b.iter(|| black_box(QpackEncoder::new().encode(refs)));
+        });
+    }
+    group.finish();
+}
+
+fn h2_frame(c: &mut Criterion) {
+    let mut group = c.benchmark_group("h2_frame");
+    let payload = vec![b'x'; 16 * 1024];
+    let frame = httpx::http2::frame::encode_data(1, true, &payload);
+    group.throughput(Throughput::Bytes(frame.len() as u64));
+    group.bench_function("decode_16k_data", |b| {
+        b.iter(|| {
+            let mut decoder = FrameDecoder::new(16 * 1024);
+            decoder.push(&frame);
+            black_box(decoder.next_frame().unwrap().unwrap());
+        });
+    });
+    group.bench_function("encode_16k_data", |b| {
+        b.iter(|| black_box(httpx::http2::frame::encode_data(1, true, &payload)));
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    h1_head_parse_one_shot,
+    h1_head_parse,
+    h1_chunked,
+    h1_encode_head,
+    hpack,
+    qpack,
+    h2_frame
+);
+criterion_main!(benches);

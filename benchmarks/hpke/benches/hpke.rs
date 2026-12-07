@@ -2,8 +2,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use hpke::{
     self, Mode,
     aead::Aes256Gcm,
-    kdf::HkdfSha256,
-    kem::{Kem, MLKEM768X25519, MLKEM1024X25519, P256HkdfSha256, X25519HkdfSha256},
+    kdf::{HkdfSha384, HkdfSha512, Shake256},
+    kem::{Kem, MLKEM768X25519, MLKEM1024P384, P521HkdfSha512},
 };
 
 const DATA_SIZES: &[usize] = &[64, 1024, 16 * 1024, 64 * 1024];
@@ -13,37 +13,27 @@ const INFO: &[u8] = b"HPKE benchmark";
 fn bench_setup(c: &mut Criterion) {
     let mut group = c.benchmark_group("hpke-setup");
 
-    let (_recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
-    group.bench_function(BenchmarkId::from_parameter("X25519-HKDF-SHA256-AES256GCM"), |b| {
+    let (_recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
+    group.bench_function(BenchmarkId::from_parameter("P-521-HKDF-SHA512-AES256GCM"), |b| {
         b.iter(|| {
-            let _ =
-                hpke::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
-                    .unwrap();
-        });
-    });
-
-    let (_recipient_secret_key, recipient_public_key) = P256HkdfSha256::generate_keypair().unwrap();
-    group.bench_function(BenchmarkId::from_parameter("P-256-HKDF-SHA256-AES256GCM"), |b| {
-        b.iter(|| {
-            let _ = hpke::new_sender::<P256HkdfSha256, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
+            let _ = hpke::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
                 .unwrap();
         });
     });
 
     let (_recipient_secret_key, recipient_public_key) = MLKEM768X25519::generate_keypair().unwrap();
-    group.bench_function(BenchmarkId::from_parameter("MLKEM768-X25519-HKDF-SHA256-AES256GCM"), |b| {
+    group.bench_function(BenchmarkId::from_parameter("MLKEM768-X25519-SHAKE256-AES256GCM"), |b| {
         b.iter(|| {
-            let _ = hpke::new_sender::<MLKEM768X25519, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
+            let _ = hpke::new_sender::<MLKEM768X25519, Shake256, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
                 .unwrap();
         });
     });
 
-    let (_recipient_secret_key, recipient_public_key) = MLKEM1024X25519::generate_keypair().unwrap();
-    group.bench_function(BenchmarkId::from_parameter("MLKEM1024-X25519-HKDF-SHA256-AES256GCM"), |b| {
+    let (_recipient_secret_key, recipient_public_key) = MLKEM1024P384::generate_keypair().unwrap();
+    group.bench_function(BenchmarkId::from_parameter("MLKEM1024-P384-HKDF-SHA384-AES256GCM"), |b| {
         b.iter(|| {
-            let _ =
-                hpke::new_sender::<MLKEM1024X25519, HkdfSha256, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
-                    .unwrap();
+            let _ = hpke::new_sender::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(&Mode::Base, &recipient_public_key, INFO)
+                .unwrap();
         });
     });
 
@@ -55,11 +45,11 @@ fn bench_seal(c: &mut Criterion) {
         let mut group = c.benchmark_group(format!("hpke-seal-{size}"));
         group.throughput(Throughput::Bytes(size as u64));
 
-        let (_recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
-        group.bench_function(BenchmarkId::from_parameter("X25519-HKDF-SHA256-AES256GCM"), |b| {
+        let (_recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
+        group.bench_function(BenchmarkId::from_parameter("P-521-HKDF-SHA512-AES256GCM"), |b| {
             b.iter_batched(
                 || {
-                    let (encapped_key, context) = hpke::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+                    let (encapped_key, context) = hpke::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
                         &Mode::Base,
                         &recipient_public_key,
                         INFO,
@@ -75,10 +65,10 @@ fn bench_seal(c: &mut Criterion) {
         });
 
         let (_recipient_secret_key, recipient_public_key) = MLKEM768X25519::generate_keypair().unwrap();
-        group.bench_function(BenchmarkId::from_parameter("MLKEM768-X25519-HKDF-SHA256-AES256GCM"), |b| {
+        group.bench_function(BenchmarkId::from_parameter("MLKEM768-X25519-SHAKE256-AES256GCM"), |b| {
             b.iter_batched(
                 || {
-                    let (encapped_key, context) = hpke::new_sender::<MLKEM768X25519, HkdfSha256, Aes256Gcm>(
+                    let (encapped_key, context) = hpke::new_sender::<MLKEM768X25519, Shake256, Aes256Gcm>(
                         &Mode::Base,
                         &recipient_public_key,
                         INFO,
@@ -93,11 +83,11 @@ fn bench_seal(c: &mut Criterion) {
             );
         });
 
-        let (_recipient_secret_key, recipient_public_key) = MLKEM1024X25519::generate_keypair().unwrap();
-        group.bench_function(BenchmarkId::from_parameter("MLKEM1024-X25519-HKDF-SHA256-AES256GCM"), |b| {
+        let (_recipient_secret_key, recipient_public_key) = MLKEM1024P384::generate_keypair().unwrap();
+        group.bench_function(BenchmarkId::from_parameter("MLKEM1024-P384-HKDF-SHA384-AES256GCM"), |b| {
             b.iter_batched(
                 || {
-                    let (encapped_key, context) = hpke::new_sender::<MLKEM1024X25519, HkdfSha256, Aes256Gcm>(
+                    let (encapped_key, context) = hpke::new_sender::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
                         &Mode::Base,
                         &recipient_public_key,
                         INFO,
@@ -121,11 +111,11 @@ fn bench_open(c: &mut Criterion) {
         let mut group = c.benchmark_group(format!("hpke-open-{size}"));
         group.throughput(Throughput::Bytes(size as u64));
 
-        let (recipient_secret_key, recipient_public_key) = X25519HkdfSha256::generate_keypair().unwrap();
-        group.bench_function(BenchmarkId::from_parameter("X25519-HKDF-SHA256-AES256GCM"), |b| {
+        let (recipient_secret_key, recipient_public_key) = P521HkdfSha512::generate_keypair().unwrap();
+        group.bench_function(BenchmarkId::from_parameter("P-521-HKDF-SHA512-AES256GCM"), |b| {
             b.iter_batched(
                 || {
-                    let (encapped_key, mut sender) = hpke::new_sender::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+                    let (encapped_key, mut sender) = hpke::new_sender::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
                         &Mode::Base,
                         &recipient_public_key,
                         INFO,
@@ -133,7 +123,67 @@ fn bench_open(c: &mut Criterion) {
                     .unwrap();
                     let mut data = vec![0xA5u8; size];
                     let tag = sender.seal_in_place(&mut data, b"associated data").unwrap();
-                    let recipient = hpke::new_recipient::<X25519HkdfSha256, HkdfSha256, Aes256Gcm>(
+                    let recipient = hpke::new_recipient::<P521HkdfSha512, HkdfSha512, Aes256Gcm>(
+                        &Mode::Base,
+                        &recipient_secret_key,
+                        &encapped_key,
+                        INFO,
+                    )
+                    .unwrap();
+                    (recipient, data, tag)
+                },
+                |(mut recipient, mut data, tag)| {
+                    recipient
+                        .open_in_place(&mut data, b"associated data", tag.as_ref())
+                        .unwrap();
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+
+        let (recipient_secret_key, recipient_public_key) = MLKEM768X25519::generate_keypair().unwrap();
+        group.bench_function(BenchmarkId::from_parameter("MLKEM768-X25519-SHAKE256-AES256GCM"), |b| {
+            b.iter_batched(
+                || {
+                    let (encapped_key, mut sender) = hpke::new_sender::<MLKEM768X25519, Shake256, Aes256Gcm>(
+                        &Mode::Base,
+                        &recipient_public_key,
+                        INFO,
+                    )
+                    .unwrap();
+                    let mut data = vec![0xA5u8; size];
+                    let tag = sender.seal_in_place(&mut data, b"associated data").unwrap();
+                    let recipient = hpke::new_recipient::<MLKEM768X25519, Shake256, Aes256Gcm>(
+                        &Mode::Base,
+                        &recipient_secret_key,
+                        &encapped_key,
+                        INFO,
+                    )
+                    .unwrap();
+                    (recipient, data, tag)
+                },
+                |(mut recipient, mut data, tag)| {
+                    recipient
+                        .open_in_place(&mut data, b"associated data", tag.as_ref())
+                        .unwrap();
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+
+        let (recipient_secret_key, recipient_public_key) = MLKEM1024P384::generate_keypair().unwrap();
+        group.bench_function(BenchmarkId::from_parameter("MLKEM1024-P384-HKDF-SHA384-AES256GCM"), |b| {
+            b.iter_batched(
+                || {
+                    let (encapped_key, mut sender) = hpke::new_sender::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
+                        &Mode::Base,
+                        &recipient_public_key,
+                        INFO,
+                    )
+                    .unwrap();
+                    let mut data = vec![0xA5u8; size];
+                    let tag = sender.seal_in_place(&mut data, b"associated data").unwrap();
+                    let recipient = hpke::new_recipient::<MLKEM1024P384, HkdfSha384, Aes256Gcm>(
                         &Mode::Base,
                         &recipient_secret_key,
                         &encapped_key,

@@ -13,11 +13,14 @@ members = [
     "crypto",
     "crypto_native",
     "crypto_wasm",
+    "dns",
     "hex",
     "hpke",
+    "httpx",
     "ipnetwork",
     "json",
     "postgresql",
+    "singleflight",
     "utf8",
     "uuid",
     "xxhash",
@@ -47,6 +50,8 @@ criterion = { version = "0.8", features = ["html_reports"] }
 rand = "0.10"
 ctr = "0.10"
 ed25519-dalek = "2"
+hickory-proto = "0.26.2"
+http = { version = "1", default-features = false }
 hmac = "0.13"
 inout = "0.2"
 mimalloc = { version = "0.1", default-features = false }
@@ -60,6 +65,7 @@ sha2 = "0.11"
 sha3 = "0.11"
 simd-json = "0.19"
 sonic-rs = "0.5"
+tokio = { version = "1", default-features = false }
 
 [workspace.lints.clippy]
 needless_return = "allow"

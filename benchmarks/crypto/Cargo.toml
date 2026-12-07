@@ -11,8 +11,14 @@ repository.workspace = true
 workspace = true
 
 [dev-dependencies]
-crypto = { path = "../../crypto" }
+# Zeroization is disabled in benchmarks so secret wiping does not perturb timings.
+crypto = { path = "../../crypto", default-features = false, features = ["std", "random"] }
+hex = { path = "../../hex" }
 criterion = { workspace = true }
+
+[[bench]]
+name = "curve448"
+harness = false
 
 [[bench]]
 name = "aead"
@@ -44,6 +50,10 @@ harness = false
 
 [[bench]]
 name = "signatures"
+harness = false
+
+[[bench]]
+name = "slh_dsa"
 harness = false
 
 [[bench]]
