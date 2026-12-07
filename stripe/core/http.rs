@@ -97,7 +97,7 @@ impl HttpResponseData {
 /// Performs HTTP requests on behalf of a [`Client`](crate::Client).
 ///
 /// Implement this trait to use the client with a transport other than the
-/// default `reqwest`-based one (for example a shared client, a mock, or an
+/// default `httpx`-based one (for example a shared client, a mock, or an
 /// in-house HTTP stack). Implementations must be usable from multiple tasks
 /// concurrently, which is why the trait requires `Send + Sync`.
 ///
@@ -133,49 +133,53 @@ impl<H: HttpClient> ErasedHttpClient for H {
     }
 }
 
-#[cfg(feature = "reqwest")]
-mod reqwest_client {
+#[cfg(feature = "httpx")]
+mod httpx_client {
     use futures_util::StreamExt as _;
 
     use super::{ByteStream, HttpClient, HttpRequest, HttpResponseData};
     use crate::error::HttpError;
 
-    /// The default [`HttpClient`], backed by [`reqwest`].
+    /// The default [`HttpClient`], backed by [`httpx`].
     ///
     /// Every clone shares the same connection pool, so a single instance should
     /// be built once and reused for the lifetime of the application.
     #[derive(Debug, Clone)]
-    pub struct ReqwestHttpClient {
-        inner: reqwest::Client,
+    pub struct HttpxHttpClient {
+        inner: httpx::Client,
     }
 
-    impl ReqwestHttpClient {
-        /// Builds a client from a pre-configured [`reqwest::Client`].
-        ///
-        /// Use this to set connection-pool size, proxies, TCP keepalive, or
-        /// redirect policy.
-        pub fn new(inner: reqwest::Client) -> Self {
+    impl HttpxHttpClient {
+        /// Builds a client from a pre-configured [`httpx::Client`].
+        pub fn new(inner: httpx::Client) -> Self {
             Self {
                 inner,
             }
         }
     }
 
-    impl HttpClient for ReqwestHttpClient {
+    impl HttpClient for HttpxHttpClient {
         async fn send(&self, request: HttpRequest) -> Result<HttpResponseData, HttpError> {
-            let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())?;
-            let mut builder = self.inner.request(method, &request.url);
-            for (name, value) in &request.headers {
-                builder = builder.header(name, value);
-            }
+            let method = match request.method {
+                super::HttpMethod::Get => httpx::Method::GET,
+                super::HttpMethod::Post => httpx::Method::POST,
+                super::HttpMethod::Delete => httpx::Method::DELETE,
+            };
+            let mut builder = httpx::Request::new(method, request.url)
+                .headers(request.headers)
+                .body(request.body)
+                // The API key is a bearer-style secret; do not forward it to a
+                // different origin through a redirect.
+                .redirect_policy(httpx::RedirectPolicy::none());
             if let Some(timeout) = request.timeout {
                 builder = builder.timeout(timeout);
             }
-            if !request.body.is_empty() {
-                builder = builder.body(request.body);
-            }
 
-            let response = builder.send().await?;
+            let response = self
+                .inner
+                .send(builder)
+                .await
+                .map_err(|error| -> HttpError { Box::new(error) })?;
             let status_code = response.status().as_u16();
             let headers = response
                 .headers()
@@ -190,8 +194,8 @@ mod reqwest_client {
 
             let body: ByteStream = Box::pin(
                 response
-                    .bytes_stream()
-                    .map(|result| result.map_err(|err| -> HttpError { Box::new(err) })),
+                    .into_stream()
+                    .map(|result| result.map_err(|error| -> HttpError { Box::new(error) })),
             );
 
             Ok(HttpResponseData {
@@ -203,5 +207,5 @@ mod reqwest_client {
     }
 }
 
-#[cfg(feature = "reqwest")]
-pub use reqwest_client::ReqwestHttpClient;
+#[cfg(feature = "httpx")]
+pub use httpx_client::HttpxHttpClient;

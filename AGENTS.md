@@ -1,8 +1,3 @@
-When working in this repository, read and follow the stdx project skill at
-`skills/stdx/SKILL.md`. It covers how to use stdx crates (import from git,
-never crates.io), the full crate catalog, and the zero-external-dependency
-policy.
-
 ## Contributor guidelines
 
 ### Writing and updating code

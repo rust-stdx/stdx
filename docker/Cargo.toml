@@ -20,11 +20,9 @@ path = "src/main.rs"
 
 [dependencies]
 form_urlencoded = { path = "../form_urlencoded" }
-hyper_utils = { path = "../hyper_utils" }
+httpx = { path = "../httpx" }
 json = { path = "../json", features = ["derive"] }
 thiserror = { path = "../thiserror" }
 
-bytes = { workspace = true }
-hyper = { workspace = true, features = ["client", "http1"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 tracing = { workspace = true, features = ["std"] }

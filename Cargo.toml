@@ -27,6 +27,7 @@ members = [
     "crypto_rustls",
     "csv",
     "csv/csv_derive",
+    "dns",
     "docker",
     "dotenv",
     "dotenv/dotenv_derive",
@@ -40,6 +41,7 @@ members = [
     "hostname",
     "hpke",
     "html_escape",
+    "httpx",
     "indexmap",
     "ipnetwork",
     "json",
@@ -106,6 +108,7 @@ members = [
     "tools/duplicates",
     "tools/energy_bench",
     "tools/shamir_secret_sharing",
+    "tools/slh_dsa_vectors",
     "unicode_width",
     "utf8",
     "uuid",
@@ -179,20 +182,25 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 heapless = { version = "0.9", default-features = false }
-hyper = { version = "1", default-features = false }
+hickory-proto = { version = "0.26.2", default-features = false }
+http = { version = "1", default-features = false }
 js-sys = { version = "0.3", default-features = false }
 libc = { version = "0.2", default-features = false }
 memchr = { version = "2", default-features = false }
+moka = { version = "0.12", default-features = false }
 nom = { version = "8", default-features = false }
 proc-macro2 = { version = "1", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
+quinn = { version = "0.11.12", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 quote = { version = "1", default-features = false }
 regex = { version = "1", default-features = false }
-reqwest = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false }
 syn = { version = "3", default-features = false }
 tokio = { version = "1", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }
 tracing = { version = "0.1", default-features = false }
 url = { version = "2", default-features = false }
+uuid = { version = "1", default-features = false }
 walkdir = { version = "2", default-features = false }
+webpki-roots = { version = "1", default-features = false }

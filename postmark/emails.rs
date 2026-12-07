@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use httpx::Method;
 use json::{Decode, DecodeOwned, Decoder, Encode, Encoder, ErrorKind, Result, Write};
-use reqwest::Method;
 
 use crate::{ApiError, Client, SendRequestInput};
 

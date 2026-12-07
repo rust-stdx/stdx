@@ -1,18 +1,9 @@
 use std::path::PathBuf;
 
-use bytes::Bytes;
-use hyper::{
-    Method, StatusCode, Uri,
-    client::conn::http1::SendRequest,
-    header::{CONTENT_TYPE, HOST},
-};
-use hyper_utils::{
-    http_body_util::{BodyExt, Full},
-    rt::TokioIo,
-};
+use httpx::{Client as HttpClient, Method, StatusCode};
 use json::{DecodeOwned, Encode};
-use tokio::{net::UnixStream, sync::Mutex};
-use tracing::{debug, error};
+use tokio::sync::Mutex;
+use tracing::debug;
 
 use crate::error::Error;
 
@@ -22,8 +13,7 @@ pub struct Client {
     // each time they want to send a request.
     // See here to learn more about the Interior Mutability Pattern
     // https://doc.rust-lang.org/book/ch15-05-interior-mutability.html
-    // socket: Arc<Mutex<RefCell<Option<SendRequest<Full<Bytes>>>>>>,
-    socket: Mutex<Option<SendRequest<Full<Bytes>>>>,
+    client: Mutex<Option<HttpClient>>,
 }
 
 impl Client {
@@ -33,7 +23,7 @@ impl Client {
 
         return Client {
             socket_path,
-            socket: Mutex::new(None),
+            client: Mutex::new(None),
         };
     }
 
@@ -41,28 +31,17 @@ impl Client {
     /// Note that you don't necessarily need to call `connect`. The client automatically connects
     /// to the Docker host on the first request if `connect` is not called before.
     pub async fn connect(&self) -> Result<(), Error> {
-        if self.socket.lock().await.is_some() {
+        if self.client.lock().await.is_some() {
             return Ok(());
         }
 
-        let unix_stream = UnixStream::connect(&self.socket_path)
-            .await
+        let client = HttpClient::new()
+            .base_url("http://docker")
+            .unix_socket(&self.socket_path)
+            .build()
             .map_err(|err| Error::Connecting(err.into()))?;
-        let stream = TokioIo::new(unix_stream);
-
-        let (sender, conn) = hyper::client::conn::http1::handshake(stream)
-            .await
-            .map_err(|err| Error::Connecting(err.into()))?;
-        debug!("connection established");
-
-        // spawn a task to poll the connection and drive the HTTP state
-        tokio::task::spawn(async move {
-            if let Err(err) = conn.await {
-                error!("connection error: {:?}", err);
-            }
-        });
-
-        self.socket.lock().await.replace(sender);
+        debug!("connection configured");
+        self.client.lock().await.replace(client);
 
         return Ok(());
     }
@@ -73,48 +52,35 @@ impl Client {
         query: Option<String>,
         body: Option<B>,
     ) -> Result<R, Error> {
-        if self.socket.lock().await.is_none() {
+        if self.client.lock().await.is_none() {
             self.connect().await?;
         }
 
-        // first we need to prepare the request for hyper
         let path_and_query = match query {
             Some(query) => format!("{path}?{query}"),
             None => path.to_string(),
         };
 
-        let hyper_uri = Uri::builder()
-            .scheme("unix")
-            .authority("docker")
-            .path_and_query(path_and_query)
-            .build()
-            .map_err(|err| Error::Unspecified(format!("building request's URL: {err}")))?;
-
         let body = body
             .map(|body_data| Ok::<_, core::convert::Infallible>(json::to_vec(&body_data)))
             .unwrap_or(Ok(Vec::new()))
             .map_err(|err| Error::Unspecified(format!("encoding body to JSON: {err}")))?;
-        let body_bytes = Bytes::from(body);
 
-        let hyper_request = hyper::Request::builder()
-            .method(Method::GET)
-            .uri(hyper_uri)
-            .header(HOST, "docker")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(body_bytes))
-            .map_err(|err| Error::Unspecified(format!("building request: {err}")))?;
+        let request = httpx::Request::new(Method::GET, path_and_query)
+            .header("content-type", "application/json")
+            .body(body);
 
-        let response = {
-            let mut socket = self.socket.lock().await;
-            // we can safely unwrap here as `connect` would have returned an error earlier if the connection
-            // failed
-            socket
-                .as_mut()
-                .unwrap()
-                .send_request(hyper_request)
-                .await
-                .map_err(|err| Error::Unspecified(format!("sending request: {err}")))?
+        let client = {
+            let guard = self.client.lock().await;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| Error::Unspecified("docker client is not connected".to_string()))?
         };
+        let response = client
+            .send(request)
+            .await
+            .map_err(|err| Error::Unspecified(format!("sending request: {err}")))?;
 
         if response.status() != StatusCode::OK {
             return Err(Error::Unspecified(format!(
@@ -123,19 +89,10 @@ impl Client {
             )));
         }
 
-        // let mut response_body = BytesMut::with_capacity(response.size_hint().upper().unwrap_or(500) as usize);
-        // while let Some(next) = response.frame().await {
-        //     let frame = next.map_err(|err| Error::Unspecified(format!("reading response: {err}")))?;
-        //     if let Some(chunk) = frame.data_ref() {
-        //         response_body.put(chunk.as_ref());
-        //     }
-        // }
-
         let response_body = response
-            .collect()
+            .bytes()
             .await
-            .map_err(|err| Error::Unspecified(format!("reading response: {err}")))?
-            .to_bytes();
+            .map_err(|err| Error::Unspecified(format!("reading response: {err}")))?;
         let res = json::from_slice_owned(&response_body)
             .map_err(|err| Error::Unspecified(format!("parsing response: {err}")))?;
 

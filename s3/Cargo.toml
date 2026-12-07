@@ -14,22 +14,19 @@ workspace = true
 path = "s3.rs"
 
 [features]
-default = ["reqwest"]
-reqwest = ["dep:reqwest"]
+default = ["httpx"]
+httpx = ["dep:httpx"]
 
 [dependencies]
 base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
 hex = { path = "../hex" }
+httpx = { path = "../httpx", optional = true }
 
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 quick-xml = { workspace = true }
-reqwest = { workspace = true, features = ["stream"], optional = true }
 url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-crypto_rustls = { path = "../crypto_rustls" }
-
-reqwest = { workspace = true, features = ["http2", "rustls-no-provider", "stream"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

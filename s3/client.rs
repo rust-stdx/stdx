@@ -166,44 +166,58 @@ pub trait HttpClient: Send + Sync {
     ) -> impl std::future::Future<Output = Result<HttpResponseData, HttpError>> + Send;
 }
 
-#[cfg(feature = "reqwest")]
+#[cfg(feature = "httpx")]
 #[derive(Debug, Clone)]
-pub struct ReqwestHttpClient {
-    inner: reqwest::Client,
+pub struct HttpxHttpClient {
+    inner: httpx::Client,
 }
 
-#[cfg(feature = "reqwest")]
-impl ReqwestHttpClient {
-    /// Builds an HTTP client backed by `reqwest`.
-    pub fn new(http_client: reqwest::Client) -> Self {
+#[cfg(feature = "httpx")]
+impl HttpxHttpClient {
+    /// Builds an HTTP client backed by [`httpx`].
+    pub fn new(http_client: httpx::Client) -> Self {
         Self {
             inner: http_client,
         }
     }
 }
 
-#[cfg(feature = "reqwest")]
-impl HttpClient for ReqwestHttpClient {
+#[cfg(feature = "httpx")]
+impl HttpClient for HttpxHttpClient {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponseData, HttpError> {
-        let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())?;
-        let mut req = self.inner.request(method, &request.url);
-        for (name, value) in request.headers {
-            req = req.header(&name, &value);
-        }
-        if !request.body.is_empty() {
-            req = req.body(request.body);
-        }
-        let response = req.send().await?;
+        let method = match request.method {
+            HttpMethod::Get => httpx::Method::GET,
+            HttpMethod::Put => httpx::Method::PUT,
+            HttpMethod::Post => httpx::Method::POST,
+            HttpMethod::Delete => httpx::Method::DELETE,
+            HttpMethod::Head => httpx::Method::HEAD,
+        };
+        let request = httpx::Request::new(method, request.url)
+            .headers(request.headers)
+            .body(request.body)
+            // S3 requests are signed for a specific host. Following a region
+            // redirect would produce an unsigned request.
+            .redirect_policy(httpx::RedirectPolicy::none());
+        let response = self
+            .inner
+            .send(request)
+            .await
+            .map_err(|error| -> HttpError { Box::new(error) })?;
         let status_code = response.status().as_u16();
         let headers = response
             .headers()
             .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str().to_string(), v.to_string())))
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_string(), value.to_string()))
+            })
             .collect();
         let body: ByteStream = Box::pin(
             response
-                .bytes_stream()
-                .map(|r| r.map_err(|e| -> HttpError { Box::new(e) })),
+                .into_stream()
+                .map(|result| result.map_err(|error| -> HttpError { Box::new(error) })),
         );
         Ok(HttpResponseData {
             status_code,
@@ -265,8 +279,8 @@ impl<H: HttpClient> Client<H> {
 
     /// Consuming variant of [`Client::set_max_response_bytes`].
     ///
-    /// Useful right after [`Client::new_reqwest`]:
-    /// `Client::new_reqwest(reqwest::Client::new(), &cfg)?.with_max_response_bytes(8 * 1024 * 1024)`.
+    /// Useful right after [`Client::new_httpx`]:
+    /// `Client::new_httpx(httpx::Client::default(), &cfg)?.with_max_response_bytes(8 * 1024 * 1024)`.
     pub fn with_max_response_bytes(mut self, max: usize) -> Self {
         self.max_response_bytes = max;
         self
@@ -426,10 +440,11 @@ impl<H: HttpClient> Client<H> {
     }
 }
 
-#[cfg(feature = "reqwest")]
-impl Client<ReqwestHttpClient> {
-    pub fn new_reqwest(http_client: reqwest::Client, config: &ClientConfig<'_>) -> Result<Self, Error> {
-        Self::with_http_client(config, ReqwestHttpClient::new(http_client))
+#[cfg(feature = "httpx")]
+impl Client<HttpxHttpClient> {
+    /// Builds a client using [`httpx`] as the transport.
+    pub fn new_httpx(http_client: httpx::Client, config: &ClientConfig<'_>) -> Result<Self, Error> {
+        Self::with_http_client(config, HttpxHttpClient::new(http_client))
     }
 }
 

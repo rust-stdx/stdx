@@ -14,8 +14,8 @@ pub use client::{
 };
 pub use error::{ApiErrorBody, ApiResponseMeta, Error, HttpError, WebhookError};
 pub use expandable::Expandable;
-#[cfg(feature = "reqwest")]
-pub use http::ReqwestHttpClient;
+#[cfg(feature = "httpx")]
+pub use http::HttpxHttpClient;
 pub use http::{ByteStream, HttpClient, HttpMethod, HttpRequest, HttpResponseData, byte_stream, chunk_stream};
 pub use pagination::{List, PagedItem, Pager};
 pub use params::{FormBuilder, FormEncode, encode, percent_encode_into};

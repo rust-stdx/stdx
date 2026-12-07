@@ -18,7 +18,7 @@
 //!     cargo test -p stripe --test integration -- --nocapture --test-threads=1
 //! ```
 
-#![cfg(all(feature = "reqwest", feature = "core"))]
+#![cfg(all(feature = "httpx", feature = "core"))]
 
 use std::{
     cell::RefCell,
@@ -70,8 +70,7 @@ fn integration_client() -> Option<Client> {
              (sk_test_… or rk_test_…)"
         );
     }
-    crypto_rustls::install_default_rustls_provider();
-    Some(Client::new_reqwest(reqwest::Client::new(), key).expect("build Stripe client"))
+    Some(Client::new_httpx(httpx::Client::default(), key).expect("build Stripe client"))
 }
 
 fn skip(test: &str) {

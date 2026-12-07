@@ -15,16 +15,16 @@ path = "lib.rs"
 
 [features]
 default = []
-reqwest = ["dep:reqwest", "dep:tokio"]
+httpx = ["dep:httpx", "dep:tokio"]
 
 [dependencies]
 constant_time_eq = { path = "../../constant_time_eq" }
 crypto = { path = "../../crypto" }
+httpx = { path = "../../httpx", optional = true }
 json = { path = "../../json", features = ["derive"] }
 uuid = { path = "../../uuid" }
 zeroize = { path = "../../zeroize" }
 
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
-reqwest = { workspace = true, optional = true, features = ["stream"] }
 tokio = { workspace = true, optional = true, features = ["time"] }

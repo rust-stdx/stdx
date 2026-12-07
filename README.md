@@ -54,7 +54,7 @@ base64 = { git = "https://git.[my-organization].com/[username]/stdx", branch = "
 Contrary to what the name may suggest, most packages also support `no_std` environments by disabling the default `std` feature, and some also work without `alloc` by disabling the `alloc` feature. Look at the documentation of individual packages to learn more.
 
 
-Other than crates in the [`beta`](https://github.com/rust-stdx/beta) repository, the `main` branch is considered stable. Minor breaking changes may happen from time to time, but we will do our best to reduce disruptions.
+The `main` branch is considered stable. Minor breaking changes may happen from time to time, but we will do our best to reduce disruptions.
 
 
 ## Documentation
@@ -120,6 +120,7 @@ Any contribution submitted for inclusion in this project shall be licensed as ab
 
 | Package | Forked from | Commit | Original License |
 | --- | --- | --- | --- |
+| `acme` | https://github.com/djc/instant-acme | ed66a878081102ce4dc3617fabedb45bbd6d3f10 | Apache 2.0 |
 | `bel` | https://github.com/cel-rust/cel-rust | 8287d04156a1b31efe0dd53db78e943fef15c59a | MIT |
 | `cron` | https://github.com/zslayton/cron | ?? | MIT |
 | `anyerr` | https://github.com/dtolnay/anyhow | 5a88bc48ca18c9720be292487dcdcbc93004d15a | MIT |

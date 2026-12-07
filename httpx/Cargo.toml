@@ -1,0 +1,65 @@
+[package]
+name = "httpx"
+version = "0.1.0"
+description = "A small async HTTP/1.1, HTTP/2, HTTP/3, and WebSocket client with in-tree protocol codecs, an optional DNS resolver, QUIC transport, and a connection pool."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./httpx.rs"
+
+[features]
+default = ["dns", "dns-system-config", "http2", "http3", "websocket"]
+dns = ["dep:dns"]
+dns-system-config = ["dns", "dns/system-config"]
+http2 = []
+http3 = ["dep:constant_time_eq", "dep:crypto", "dep:quinn", "dep:quinn-proto"]
+websocket = ["dep:base64", "dep:crypto", "dep:utf8"]
+
+[dependencies]
+base64 = { path = "../base64", optional = true }
+constant_time_eq = { path = "../constant_time_eq", optional = true }
+crypto = { path = "../crypto", optional = true }
+crypto_rustls = { path = "../crypto_rustls" }
+dns = { path = "../dns", optional = true, default-features = false }
+random = { path = "../random" }
+small_collections = { path = "../small_collections" }
+thiserror = { path = "../thiserror" }
+utf8 = { path = "../utf8", optional = true }
+
+bytes = { workspace = true }
+futures-util = { workspace = true, features = ["sink", "std"] }
+http = { workspace = true, features = ["std"] }
+rustls = { workspace = true, features = ["logging", "std"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["logging"] }
+url = { workspace = true, features = ["std"] }
+webpki-roots = { workspace = true }
+
+# QUIC uses a Unix/Windows UDP socket and is not available on wasm.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+quinn = { workspace = true, features = ["runtime-tokio"], optional = true }
+quinn-proto = { workspace = true, optional = true }
+
+[dev-dependencies]
+alloc_counter = { path = "../alloc_counter" }
+base64 = { path = "../base64" }
+constant_time_eq = { path = "../constant_time_eq" }
+crypto = { path = "../crypto" }
+random = { path = "../random" }
+
+bytes = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
+hickory-proto = { workspace = true, features = ["std"] }
+http = { workspace = true, features = ["std"] }
+rustls = { workspace = true, features = ["logging", "std"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+quinn = { workspace = true, features = ["runtime-tokio"] }
+quinn-proto = { workspace = true }

@@ -16,7 +16,7 @@ test = false
 
 [features]
 default = []
-reqwest = ["stripe_core/reqwest"]
+httpx = ["stripe_core/httpx"]
 core = ["billing", "billing_portal", "checkout", "prices", "products", "coupons", "promotion_codes", "subscription_items", "subscription_schedules", "subscriptions", "credit_notes", "invoiceitems", "invoices", "tax_codes", "tax_ids", "tax_rates", "charges", "confirmation_tokens", "customers", "disputes", "mandates", "payment_intents", "payment_methods", "refunds", "setup_intents", "common", "webhook_endpoints"]
 account = ["stripe_api/account", "stripe_types_00/account", "stripe_types_01/account", "stripe_types_02/account", "stripe_types_03/account", "stripe_types_04/account", "stripe_types_05/account", "stripe_types_06/account", "stripe_types_07/account", "stripe_types_08/account", "stripe_types_09/account", "stripe_types_10/account", "stripe_types_11/account", "stripe_types_12/account", "stripe_types_13/account", "stripe_types_14/account", "stripe_types_15/account"]
 account_links = ["stripe_api/account_links", "stripe_types_00/account_links", "stripe_types_01/account_links", "stripe_types_02/account_links", "stripe_types_03/account_links", "stripe_types_04/account_links", "stripe_types_05/account_links", "stripe_types_06/account_links", "stripe_types_07/account_links", "stripe_types_08/account_links", "stripe_types_09/account_links", "stripe_types_10/account_links", "stripe_types_11/account_links", "stripe_types_12/account_links", "stripe_types_13/account_links", "stripe_types_14/account_links", "stripe_types_15/account_links"]
@@ -121,13 +121,12 @@ stripe_types_15 = { path = "types_15" }
 [dev-dependencies]
 alloc_counter = { path = "../alloc_counter" }
 crypto = { path = "../crypto" }
-crypto_rustls = { path = "../crypto_rustls" }
+httpx = { path = "../httpx" }
 json = { path = "../json", features = ["derive"] }
 stripe_codegen = { path = "codegen" }
 
-reqwest = { workspace = true, features = ["http2", "rustls-no-provider", "stream"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [[test]]
 name = "integration"
-required-features = ["reqwest", "core", "balance"]
+required-features = ["httpx", "core", "balance"]

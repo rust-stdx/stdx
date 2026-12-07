@@ -476,16 +476,16 @@ fn now_nanos() -> u64 {
 
 /// Sleeps for `duration`.
 ///
-/// With the `reqwest` feature this uses the tokio timer, which is already
-/// present because `reqwest` requires a tokio runtime. Without it (a custom
+/// With the `httpx` feature this uses the tokio timer, which is already
+/// present because `httpx` requires a tokio runtime. Without it (a custom
 /// [`HttpClient`] on another runtime) the delay blocks, so configure
 /// [`Client::with_max_retries`] to `0` if blocking is unacceptable.
-#[cfg(feature = "reqwest")]
+#[cfg(feature = "httpx")]
 async fn sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
 }
 
-#[cfg(not(feature = "reqwest"))]
+#[cfg(not(feature = "httpx"))]
 async fn sleep(duration: Duration) {
     std::thread::sleep(duration);
 }

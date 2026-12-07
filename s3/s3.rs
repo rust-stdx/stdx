@@ -9,8 +9,8 @@
 //! # Example
 //!
 //! ```no_run
-//! # #[cfg(feature = "reqwest")] {
-//! use reqwest::Client as ReqwestClient;
+//! # #[cfg(feature = "httpx")] {
+//! use httpx::Client as HttpClient;
 //! use s3::{Client, ClientConfig, StaticCredentials};
 //!
 //! let cfg = ClientConfig {
@@ -24,7 +24,7 @@
 //!     virtual_hosted: false,
 //! };
 //!
-//! let client = Client::new_reqwest(ReqwestClient::new(), &cfg)?;
+//! let client = Client::new_httpx(HttpClient::default(), &cfg)?;
 //! # }
 //! # Ok::<(), s3::Error>(())
 //! ```
@@ -34,8 +34,8 @@ pub mod objects;
 mod xml;
 
 pub use buckets::{Bucket, GetBucketLocationOutput, ListBucketsOutput, ListObject, ListObjectsOutput};
-#[cfg(feature = "reqwest")]
-pub use client::ReqwestHttpClient;
+#[cfg(feature = "httpx")]
+pub use client::HttpxHttpClient;
 pub use client::{
     ByteStream, Client, ClientConfig, DEFAULT_MAX_RESPONSE_BYTES, Error, HttpClient, HttpError, HttpMethod,
     HttpRequest, HttpResponseData, StaticCredentials,

@@ -1,11 +1,8 @@
+use httpx::Method;
 use json::{DecodeOwned, Encode};
-use reqwest::{
-    Method,
-    header::{self, HeaderMap, HeaderValue},
-};
 
 pub struct Client {
-    pub http_client: reqwest::Client,
+    pub http_client: httpx::Client,
     pub api_base_url: &'static str,
     pub account_api_token: Option<String>,
 }
@@ -26,7 +23,7 @@ pub struct SendRequestInput<B: Encode> {
 
 impl Client {
     /// Builds a client for the Postmark API.
-    pub fn new(http_client: reqwest::Client, account_api_token: Option<String>) -> Client {
+    pub fn new(http_client: httpx::Client, account_api_token: Option<String>) -> Client {
         return Client {
             http_client,
             api_base_url: "https://api.postmarkapp.com",
@@ -38,28 +35,19 @@ impl Client {
         &self,
         input: SendRequestInput<B>,
     ) -> Result<R, ApiError> {
-        // it's okay to unwrap here because we are sure that the headers won't contain any invalid
-        // characters
-        let mut headers: HeaderMap<HeaderValue> = HeaderMap::new();
-        headers.insert(header::ACCEPT, HeaderValue::from_str("application/json").unwrap());
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_str("application/json").unwrap());
-
+        let url = format!("{}{}", self.api_base_url, input.url);
+        let mut request = httpx::Request::new(input.method, url)
+            .header("accept", "application/json")
+            .header("content-type", "application/json");
         if let Some(server_api_token) = input.server_token {
-            headers.insert("X-Postmark-Server-Token", HeaderValue::from_str(&server_api_token).unwrap());
+            request = request.header("x-postmark-server-token", server_api_token);
         } else if let Some(account_api_token) = &self.account_api_token {
-            headers.insert(
-                "X-Postmark-Account-Token",
-                HeaderValue::from_str(account_api_token.as_str()).unwrap(),
-            );
+            request = request.header("x-postmark-account-token", account_api_token.as_str());
         }
 
-        let url = format!("{}{}", self.api_base_url, input.url);
         let res = self
             .http_client
-            .request(input.method, url)
-            .headers(headers)
-            .body(json::to_vec(&input.body))
-            .send()
+            .send(request.body(json::to_vec(&input.body)))
             .await
             .map_err(|err| ApiError {
                 error_code: 0,

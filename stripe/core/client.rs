@@ -71,19 +71,19 @@ impl RequestOptions {
 /// An asynchronous Stripe API client.
 ///
 /// The client is cheap to share: it holds an [`HttpClient`] (whose default
-/// `reqwest` implementation pools connections) and immutable configuration.
+/// `httpx` implementation pools connections) and immutable configuration.
 /// Every method takes `&self`, so one `Client` can be shared across tasks and
 /// threads.
 ///
 /// # Default client
 ///
-/// With the `reqwest` feature enabled, [`Client::new_reqwest`] builds a client
-/// using the bundled HTTP transport, which pools connections and installs the
-/// stdx rustls provider. No feature is enabled by default, so opt in from Cargo:
+/// With the `httpx` feature enabled, [`Client::new_httpx`] builds a client
+/// using the bundled HTTP transport, which pools connections and uses the stdx
+/// rustls provider. No feature is enabled by default, so opt in from Cargo:
 ///
 /// ```toml
 /// [dependencies]
-/// stripe = { git = "https://github.com/rust-stdx/stdx", features = ["reqwest"] }
+/// stripe = { git = "https://github.com/rust-stdx/stdx", features = ["httpx"] }
 /// ```
 ///
 /// # Custom transport
@@ -271,15 +271,15 @@ impl Client {
     }
 }
 
-#[cfg(feature = "reqwest")]
+#[cfg(feature = "httpx")]
 impl Client {
-    /// Builds a client using the default `reqwest`-based [`HttpClient`].
+    /// Builds a client using the default `httpx`-based [`HttpClient`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Config`] if `api_key` is empty or contains control
     /// characters.
-    pub fn new_reqwest(http_client: reqwest::Client, api_key: impl Into<String>) -> Result<Self, Error> {
-        Self::with_http_client(api_key, crate::http::ReqwestHttpClient::new(http_client))
+    pub fn new_httpx(http_client: httpx::Client, api_key: impl Into<String>) -> Result<Self, Error> {
+        Self::with_http_client(api_key, crate::http::HttpxHttpClient::new(http_client))
     }
 }
