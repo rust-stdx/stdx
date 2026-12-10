@@ -343,6 +343,7 @@ pub trait Aead {
     }
 
     #[cfg(feature = "alloc")]
+    #[allow(clippy::question_mark)] // the explicit wipe must run before returning
     fn decrypt(&self, ciphertext: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Vec<u8>, AeadError> {
         if ciphertext.len() < Self::TAG_SIZE {
             return Err(AeadError::InvalidCiphertext);

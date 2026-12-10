@@ -160,6 +160,14 @@ impl PublicKey {
         self.0.verify_strict(message, signature)
     }
 
+    /// Verifies an ECDSA signature over an already-computed digest.
+    ///
+    /// The digest must be the raw hash output; it is not hashed again. This is
+    /// the form used by TPMs and other prehashed signature APIs.
+    pub fn verify_digest(&self, digest: &[u8; 32], signature: &[u8; SIGNATURE_SIZE]) -> Result<(), EllipticCurveError> {
+        self.0.verify_digest(digest, signature)
+    }
+
     /// Returns the 65-byte uncompressed SEC1 encoding (`0x04 || x || y`).
     #[inline]
     pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_UNCOMPRESSED_SIZE] {
@@ -1201,6 +1209,21 @@ mod tests {
             wrong_msg.push(0x42);
             assert!(pub_key.verify(&wrong_msg, &sig).is_err());
         }
+    }
+
+    #[test]
+    fn ecdsa_verify_digest_matches_message_verification() {
+        let key = SecretKey::generate().unwrap();
+        let public = key.public_key();
+        let message = b"prehashed verification";
+        let signature = key.sign(message).unwrap();
+        let digest = crate::sha2::Sha256::hash(message);
+        public
+            .verify_digest(digest.as_ref().try_into().unwrap(), &signature)
+            .unwrap();
+        let mut wrong = *digest.as_ref().first_chunk::<32>().unwrap();
+        wrong[0] ^= 1;
+        assert!(public.verify_digest(&wrong, &signature).is_err());
     }
 
     #[test]

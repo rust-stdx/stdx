@@ -1560,13 +1560,23 @@ pub(crate) fn ecdsa_verify_inner_with<C: Curve>(
     signature: &C::SignatureBytes,
     require_low_s: bool,
 ) -> Result<(), EllipticCurveError> {
+    let digest = C::hash(message);
+    ecdsa_verify_digest_inner_with(public_point, &digest, signature, require_low_s)
+}
+
+pub(crate) fn ecdsa_verify_digest_inner_with<C: Curve>(
+    public_point: &AffinePoint<C>,
+    digest: &C::DigestBytes,
+    signature: &C::SignatureBytes,
+    require_low_s: bool,
+) -> Result<(), EllipticCurveError> {
     let sig = signature.as_ref();
     let r = Scalar::<C>::from_slice(&sig[..C::FIELD_BYTES]).ok_or(EllipticCurveError::Unspecified)?;
     let s = Scalar::<C>::from_slice(&sig[C::FIELD_BYTES..]).ok_or(EllipticCurveError::Unspecified)?;
     if require_low_s && s.is_high() {
         return Err(EllipticCurveError::Unspecified);
     }
-    let z = Scalar::<C>::from_hash(&C::hash(message));
+    let z = Scalar::<C>::from_hash(digest);
 
     let w = s.invert().ok_or(EllipticCurveError::Unspecified)?;
     let u1 = z.mul(w);
@@ -1754,6 +1764,17 @@ impl<C: Curve> PublicKey<C> {
     /// this method will reject; [`Self::verify`] accepts both forms.
     pub fn verify_strict(&self, message: &[u8], signature: &C::SignatureBytes) -> Result<(), EllipticCurveError> {
         ecdsa_verify_inner_with(&self.point, message, signature, true)
+    }
+
+    /// Verifies an ECDSA signature over an already-computed digest.
+    ///
+    /// The digest is not hashed again.
+    pub fn verify_digest(
+        &self,
+        digest: &C::DigestBytes,
+        signature: &C::SignatureBytes,
+    ) -> Result<(), EllipticCurveError> {
+        ecdsa_verify_digest_inner_with(&self.point, digest, signature, false)
     }
 
     #[inline]

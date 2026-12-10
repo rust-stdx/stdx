@@ -368,3 +368,92 @@ fn p384_and_p521_ecdsa_ecdh_interop_with_openssl() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn rsa_oaep_encryption_is_accepted_by_openssl() {
+    let dir = std::env::temp_dir().join(format!("stdx-rsa-oaep-{}-{}", std::process::id(), line!()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let key_path = dir.join("key.pem");
+    let public_path = dir.join("public.der");
+    let ciphertext_path = dir.join("ciphertext.bin");
+    let plaintext_path = dir.join("plaintext.bin");
+
+    let generated = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+            &key_path.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !generated.is_ok_and(|status| status.success()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let exported = Command::new("openssl")
+        .args([
+            "rsa",
+            "-in",
+            &key_path.display().to_string(),
+            "-RSAPublicKey_out",
+            "-outform",
+            "DER",
+            "-out",
+            &public_path.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !exported.is_ok_and(|status| status.success()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let public_der = std::fs::read(&public_path).unwrap();
+    let public = crypto::rsa::PublicKey::from_pkcs1_der(&public_der).unwrap();
+    let ciphertext = public.encrypt_oaep::<crypto::sha2::Sha256>(b"secret", b"").unwrap();
+    std::fs::write(&ciphertext_path, &ciphertext).unwrap();
+
+    let decrypted = Command::new("openssl")
+        .args([
+            "pkeyutl",
+            "-decrypt",
+            "-inkey",
+            &key_path.display().to_string(),
+            "-in",
+            &ciphertext_path.display().to_string(),
+            "-out",
+            &plaintext_path.display().to_string(),
+            "-pkeyopt",
+            "rsa_padding_mode:oaep",
+            "-pkeyopt",
+            "rsa_oaep_md:sha256",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let plaintext = if decrypted.is_ok_and(|status| status.success()) {
+        std::fs::read(&plaintext_path).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(plaintext.as_deref(), Some(&b"secret"[..]));
+
+    // A second encryption must use a fresh seed.
+    let ciphertext2 = public.encrypt_oaep::<crypto::sha2::Sha256>(b"secret", b"").unwrap();
+    assert_ne!(ciphertext, ciphertext2);
+
+    // 2048-bit OAEP-SHA256 has a 190-byte message limit.
+    let too_long = [0u8; 191];
+    assert!(public.encrypt_oaep::<crypto::sha2::Sha256>(&too_long, b"").is_err());
+}

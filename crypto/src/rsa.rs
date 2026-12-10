@@ -221,6 +221,24 @@ impl PublicKey {
     /// not set: `emLen` can be one byte shorter than the modulus and the number
     /// of leftmost bits cleared from `DB` is `8·emLen - emBits`, not always 1.
     pub fn verify_pss<H: Hasher>(&self, signature: &[u8], message: &[u8], salt_len: usize) -> Result<(), RsaError> {
+        let digest = H::hash(message);
+        self.verify_pss_digest::<H>(signature, digest.as_ref(), salt_len)
+    }
+
+    /// Verify an RSA-PSS signature over an already-computed digest.
+    ///
+    /// `message_digest` must be exactly `H::OUTPUT_SIZE` bytes. The digest is
+    /// not hashed again. This is the form used by TPMs and other prehashed
+    /// signature APIs.
+    pub fn verify_pss_digest<H: Hasher>(
+        &self,
+        signature: &[u8],
+        message_digest: &[u8],
+        salt_len: usize,
+    ) -> Result<(), RsaError> {
+        if message_digest.len() != H::OUTPUT_SIZE {
+            return Err(RsaError::Unspecified);
+        }
         if signature.len() != self.n_len {
             return Err(RsaError::Unspecified);
         }
@@ -294,10 +312,9 @@ impl PublicKey {
 
         let salt = &db[ps_len + 1..ps_len + 1 + salt_len];
 
-        let m_hash = H::hash(message);
         let mut mp = [0u8; 8 + 64 + RSA_MAX_BYTES];
         let mp_len = 8 + hash_len + salt_len;
-        mp[8..8 + hash_len].copy_from_slice(m_hash.as_ref());
+        mp[8..8 + hash_len].copy_from_slice(message_digest);
         mp[8 + hash_len..mp_len].copy_from_slice(salt);
 
         let hp = H::hash(&mp[..mp_len]);
@@ -359,6 +376,61 @@ impl PublicKey {
     /// See [`Self::verify_pss_sha256`] for the salt-length contract.
     pub fn verify_pss_sha512(&self, signature: &[u8], message: &[u8]) -> Result<(), RsaError> {
         self.verify_pss::<crate::sha2::Sha512>(signature, message, 64)
+    }
+
+    /// Encrypt `message` with RSAES-OAEP (RFC 8017 §7.1.1) using `H` as the
+    /// hash and MGF1 hash.
+    ///
+    /// `label` is the OAEP label; pass an empty slice for the common case.
+    /// The function uses the operating system RNG for the OAEP seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RsaError::Unspecified`] when the message is too long for the
+    /// modulus, when the OS RNG fails, or when the encoded message is not
+    /// smaller than the modulus.
+    #[cfg(all(feature = "alloc", feature = "random"))]
+    pub fn encrypt_oaep<H: Hasher>(&self, message: &[u8], label: &[u8]) -> Result<alloc::vec::Vec<u8>, RsaError> {
+        let hash_len = H::OUTPUT_SIZE;
+        let k = self.n_len;
+        if k < 2 * hash_len + 2 || message.len() > k - 2 * hash_len - 2 {
+            return Err(RsaError::Unspecified);
+        }
+
+        let l_hash = H::hash(label);
+        let db_len = k - hash_len - 1;
+        let mut db = alloc::vec![0u8; db_len];
+        db[..hash_len].copy_from_slice(l_hash.as_ref());
+        db[db_len - message.len() - 1] = 0x01;
+        db[db_len - message.len()..].copy_from_slice(message);
+
+        let mut seed = alloc::vec![0u8; hash_len];
+        getrandom::fill(&mut seed).map_err(|_| RsaError::Unspecified)?;
+
+        let mut db_mask = alloc::vec![0u8; db_len];
+        mgf1::<H>(&seed, &mut db_mask);
+        for (byte, mask) in db.iter_mut().zip(db_mask.iter()) {
+            *byte ^= mask;
+        }
+
+        let mut seed_mask = alloc::vec![0u8; hash_len];
+        mgf1::<H>(&db, &mut seed_mask);
+        for (byte, mask) in seed.iter_mut().zip(seed_mask.iter()) {
+            *byte ^= mask;
+        }
+
+        let mut em = alloc::vec![0u8; k];
+        em[1..1 + hash_len].copy_from_slice(&seed);
+        em[1 + hash_len..].copy_from_slice(&db);
+
+        let m = uint_from_variable_be(&em)?;
+        if m.ct_ge(&self.n) {
+            return Err(RsaError::Unspecified);
+        }
+        let c = self.modpow_public(&m);
+        let mut out = alloc::vec![0u8; k];
+        write_uint_be(&c, &mut out, k);
+        Ok(out)
     }
 
     /// Number of bytes in the modulus `n`, trimmed of leading zeros
@@ -976,6 +1048,22 @@ mod tests {
         let mut tampered = msg.to_vec();
         tampered[0] ^= 0x01;
         assert!(key.verify_pss::<crate::sha2::Sha256>(&sig, &tampered, 32).is_err());
+
+        // The prehashed API accepts the digest of the same message and rejects
+        // a different digest.
+        let digest = crate::sha2::Sha256::hash(msg);
+        key.verify_pss_digest::<crate::sha2::Sha256>(&sig, digest.as_ref(), 32)
+            .unwrap();
+        let mut wrong_digest = *digest.as_ref().first_chunk::<32>().unwrap();
+        wrong_digest[0] ^= 1;
+        assert!(
+            key.verify_pss_digest::<crate::sha2::Sha256>(&sig, &wrong_digest, 32)
+                .is_err()
+        );
+        assert!(
+            key.verify_pss_digest::<crate::sha2::Sha256>(&sig, &digest.as_ref()[..31], 32)
+                .is_err()
+        );
 
         // Only the encoded salt length verifies; the boundaries around it and
         // lengths that cannot fit in `emLen` are rejected.
