@@ -1,0 +1,30 @@
+[package]
+name = "tpm"
+version = "0.1.0"
+description = "Simple and secure TPM 2.0 SDK for Linux."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+
+[lib]
+path = "./tpm.rs"
+
+[features]
+default = ["std"]
+std = ["constant_time_eq/std", "crypto/std", "zeroize/std"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+constant_time_eq = { path = "../constant_time_eq", default-features = false }
+crypto = { path = "../crypto", default-features = false, features = ["zeroize"] }
+zeroize = { path = "../zeroize", default-features = false }
+
+getrandom = { workspace = true }
+libc = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+hex = { path = "../hex" }
