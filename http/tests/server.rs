@@ -24,7 +24,7 @@ use http::{
     server::{Http1Config, HttpServer, HttpServerConfig, Next, Router},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::watch,
     task::JoinHandle,
@@ -757,6 +757,59 @@ async fn h2_tls_connect(address: SocketAddr) -> tokio_rustls::client::TlsStream<
         .unwrap()
 }
 
+/// Reads frames until a response header block is decoded, returning its status.
+///
+/// A single read is not enough: the server sends its `SETTINGS` and connection
+/// window update before the response, and TLS delivers records with no
+/// guarantee that they coalesce. Returns [`None`] on EOF or timeout.
+#[cfg(feature = "http2")]
+async fn h2_response_status<S>(stream: &mut S) -> Option<StatusCode>
+where
+    S: AsyncRead + Unpin,
+{
+    use http::http2::{Frame, FrameDecoder, hpack::HpackDecoder};
+
+    let mut decoder = FrameDecoder::new(1024 * 1024);
+    let mut hpack = HpackDecoder::new(64 * 1024, 128);
+    let mut buffer = [0u8; 4096];
+    let mut block = Vec::new();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            decoder.push(&buffer[..read]);
+            while let Ok(Some(frame)) = decoder.next_frame() {
+                let (fragment, end_headers) = match frame {
+                    Frame::Headers {
+                        fragment,
+                        end_headers,
+                        ..
+                    }
+                    | Frame::Continuation {
+                        fragment,
+                        end_headers,
+                        ..
+                    } => (fragment, end_headers),
+                    _ => continue,
+                };
+                block.extend_from_slice(&fragment);
+                if !end_headers {
+                    continue;
+                }
+                if let Ok((status, _)) = hpack.decode_response(&block) {
+                    return Some(status);
+                }
+                block.clear();
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(feature = "http2")]
 fn continuation_frame(stream_id: u32, end_headers: bool, payload: &[u8]) -> Vec<u8> {
     let length = payload.len();
@@ -858,10 +911,7 @@ async fn http2_reset_flood_is_closed() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn http2_rejects_authority_host_mismatch() {
-    use http::http2::{
-        PREFACE, frame,
-        hpack::{HpackDecoder, HpackEncoder},
-    };
+    use http::http2::{PREFACE, frame, hpack::HpackEncoder};
 
     let tls = Arc::new(server_config(&[b"h2"]));
     let server = HttpServer::new(
@@ -888,26 +938,7 @@ async fn http2_rejects_authority_host_mismatch() {
         stream.write_all(&headers).await.unwrap();
     }
 
-    let mut response = Vec::new();
-    let mut buffer = [0u8; 4096];
-    let _ = timeout(Duration::from_secs(2), stream.read(&mut buffer)).await;
-    response.extend_from_slice(&buffer[..]);
-    let mut decoder = frame::FrameDecoder::new(1024 * 1024);
-    decoder.push(&response);
-    let mut status = None;
-    while let Ok(Some(frame)) = decoder.next_frame() {
-        if let frame::Frame::Headers {
-            fragment, ..
-        } = frame
-        {
-            let mut hpack = HpackDecoder::new(64 * 1024, 128);
-            if let Ok((code, _)) = hpack.decode_response(&fragment) {
-                status = Some(code);
-                break;
-            }
-        }
-    }
-    assert_eq!(status, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(h2_response_status(&mut stream).await, Some(StatusCode::BAD_REQUEST));
     handle.shutdown().await;
 }
 
@@ -1123,10 +1154,7 @@ async fn serve_string_is_parse_only() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn http2_prior_knowledge_h2c() {
-    use http::http2::{
-        PREFACE, frame,
-        hpack::{HpackDecoder, HpackEncoder},
-    };
+    use http::http2::{PREFACE, frame, hpack::HpackEncoder};
 
     let server = HttpServer::new(
         Router::new().get("/", |_| async { Ok::<_, Response>(Response::from_text("h2c")) }),
@@ -1149,27 +1177,7 @@ async fn http2_prior_knowledge_h2c() {
     for headers in frame::encode_header_block(1, true, &block, 16 * 1024) {
         stream.write_all(&headers).await.unwrap();
     }
-    let mut response = [0u8; 4096];
-    let read = timeout(Duration::from_secs(2), stream.read(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let mut decoder = frame::FrameDecoder::new(1024 * 1024);
-    decoder.push(&response[..read]);
-    let mut status = None;
-    while let Ok(Some(frame)) = decoder.next_frame() {
-        if let frame::Frame::Headers {
-            fragment, ..
-        } = frame
-        {
-            let mut hpack = HpackDecoder::new(64 * 1024, 128);
-            if let Ok((code, _)) = hpack.decode_response(&fragment) {
-                status = Some(code);
-                break;
-            }
-        }
-    }
-    assert_eq!(status, Some(StatusCode::OK));
+    assert_eq!(h2_response_status(&mut stream).await, Some(StatusCode::OK));
     handle.shutdown().await;
 }
 
@@ -1194,10 +1202,7 @@ async fn h2c_server_still_serves_http1() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn default_config_serves_h2c() {
-    use http::http2::{
-        PREFACE, frame,
-        hpack::{HpackDecoder, HpackEncoder},
-    };
+    use http::http2::{PREFACE, frame, hpack::HpackEncoder};
 
     let server = HttpServer::new(
         Router::new().get("/", |_| async { Ok::<_, Response>(Response::from_text("default h2c")) }),
@@ -1217,27 +1222,7 @@ async fn default_config_serves_h2c() {
     for headers in frame::encode_header_block(1, true, &block, 16 * 1024) {
         stream.write_all(&headers).await.unwrap();
     }
-    let mut response = [0u8; 4096];
-    let read = timeout(Duration::from_secs(2), stream.read(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let mut decoder = frame::FrameDecoder::new(1024 * 1024);
-    decoder.push(&response[..read]);
-    let mut status = None;
-    while let Ok(Some(frame)) = decoder.next_frame() {
-        if let frame::Frame::Headers {
-            fragment, ..
-        } = frame
-        {
-            let mut hpack = HpackDecoder::new(64 * 1024, 128);
-            if let Ok((code, _)) = hpack.decode_response(&fragment) {
-                status = Some(code);
-                break;
-            }
-        }
-    }
-    assert_eq!(status, Some(StatusCode::OK));
+    assert_eq!(h2_response_status(&mut stream).await, Some(StatusCode::OK));
     handle.shutdown().await;
 }
 
