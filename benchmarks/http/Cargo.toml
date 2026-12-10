@@ -1,0 +1,21 @@
+[package]
+name = "http"
+version = "0.0.0"
+description = "Benchmarks for the http crate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+http = { path = "../../http" }
+
+bytes = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "bench"
+harness = false

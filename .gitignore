@@ -52,3 +52,8 @@ target/
 
 _dev/
 beta/
+
+
+**/fuzz/corpus/
+**/fuzz/artifacts/
+**/fuzz/coverage/

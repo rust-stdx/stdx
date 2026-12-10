@@ -61,6 +61,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc_counter"
+version = "0.1.0"
+
+[[package]]
 name = "alloca"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +302,24 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "cache"
+version = "0.0.0"
+dependencies = [
+ "alloc_counter",
+ "cache 0.1.0",
+ "criterion",
+ "moka",
+]
+
+[[package]]
+name = "cache"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.2",
+ "small_collections",
+]
 
 [[package]]
 name = "cast"
@@ -882,15 +904,14 @@ name = "dns"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "cache 0.1.0",
  "getrandom 0.4.4",
  "hickory-proto",
  "libc",
- "moka",
  "singleflight 0.1.0",
  "small_collections",
  "thiserror 2.0.21",
  "tokio",
- "uuid 1.29.3",
 ]
 
 [[package]]
@@ -1208,26 +1229,15 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
-dependencies = [
- "bytes",
- "itoa",
-]
-
-[[package]]
-name = "httpx"
 version = "0.0.0"
 dependencies = [
  "bytes",
  "criterion",
- "http",
- "httpx 0.1.0",
+ "http 0.1.0",
 ]
 
 [[package]]
-name = "httpx"
+name = "http"
 version = "0.1.0"
 dependencies = [
  "base64 0.1.0",
@@ -1237,7 +1247,7 @@ dependencies = [
  "crypto_rustls",
  "dns 0.1.0",
  "futures-util",
- "http",
+ "libc",
  "quinn",
  "quinn-proto",
  "random",

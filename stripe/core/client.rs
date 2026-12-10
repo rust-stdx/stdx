@@ -71,19 +71,19 @@ impl RequestOptions {
 /// An asynchronous Stripe API client.
 ///
 /// The client is cheap to share: it holds an [`HttpClient`] (whose default
-/// `httpx` implementation pools connections) and immutable configuration.
+/// `http` implementation pools connections) and immutable configuration.
 /// Every method takes `&self`, so one `Client` can be shared across tasks and
 /// threads.
 ///
 /// # Default client
 ///
-/// With the `httpx` feature enabled, [`Client::new_httpx`] builds a client
+/// With the `http` feature enabled, [`Client::new_http`] builds a client
 /// using the bundled HTTP transport, which pools connections and uses the stdx
 /// rustls provider. No feature is enabled by default, so opt in from Cargo:
 ///
 /// ```toml
 /// [dependencies]
-/// stripe = { git = "https://github.com/rust-stdx/stdx", features = ["httpx"] }
+/// stripe = { git = "https://github.com/rust-stdx/stdx", features = ["http"] }
 /// ```
 ///
 /// # Custom transport
@@ -271,15 +271,15 @@ impl Client {
     }
 }
 
-#[cfg(feature = "httpx")]
+#[cfg(feature = "http")]
 impl Client {
-    /// Builds a client using the default `httpx`-based [`HttpClient`].
+    /// Builds a client using the default `http`-based [`HttpClient`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Config`] if `api_key` is empty or contains control
     /// characters.
-    pub fn new_httpx(http_client: httpx::Client, api_key: impl Into<String>) -> Result<Self, Error> {
-        Self::with_http_client(api_key, crate::http::HttpxHttpClient::new(http_client))
+    pub fn new_http(http_client: http::Client, api_key: impl Into<String>) -> Result<Self, Error> {
+        Self::with_http_client(api_key, crate::http::DefaultHttpClient::new(http_client))
     }
 }

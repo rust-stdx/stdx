@@ -155,8 +155,8 @@ pub fn default_provider() -> CryptoProvider {
 /// Installs [`default_provider`] as the process-default rustls
 /// [`CryptoProvider`].
 ///
-/// This is the intended entry point when `rustls` (or `httpx`) is compiled
-/// without a built-in cryptography provider, such as when using httpx's
+/// This is the intended entry point when `rustls` (or `http`) is compiled
+/// without a built-in cryptography provider, such as when using http's
 /// `rustls-no-provider` feature. Call it once before building any rustls
 /// configuration.
 ///

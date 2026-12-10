@@ -14,14 +14,14 @@ workspace = true
 path = "s3.rs"
 
 [features]
-default = ["httpx"]
-httpx = ["dep:httpx"]
+default = ["http"]
+http = ["dep:http"]
 
 [dependencies]
 base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
 hex = { path = "../hex" }
-httpx = { path = "../httpx", optional = true }
+http = { path = "../http", optional = true }
 
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }

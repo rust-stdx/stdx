@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use httpx::{Client as HttpClient, Method, StatusCode};
+use http::{Client as HttpClient, Method, StatusCode};
 use json::{DecodeOwned, Encode};
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -66,9 +66,10 @@ impl Client {
             .unwrap_or(Ok(Vec::new()))
             .map_err(|err| Error::Unspecified(format!("encoding body to JSON: {err}")))?;
 
-        let request = httpx::Request::new(Method::GET, path_and_query)
+        let request = http::Request::new(Method::GET, path_and_query)
+            .map_err(|error| Error::Unspecified(format!("invalid docker request URL: {error}")))?
             .header("content-type", "application/json")
-            .body(body);
+            .with_body(body);
 
         let client = {
             let guard = self.client.lock().await;

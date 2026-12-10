@@ -9,8 +9,8 @@
 //! # Example
 //!
 //! ```no_run
-//! # #[cfg(feature = "httpx")] {
-//! use httpx::Client as HttpClient;
+//! # #[cfg(feature = "http")] {
+//! use http::Client as HttpClient;
 //! use s3::{Client, ClientConfig, StaticCredentials};
 //!
 //! let cfg = ClientConfig {
@@ -24,7 +24,7 @@
 //!     virtual_hosted: false,
 //! };
 //!
-//! let client = Client::new_httpx(HttpClient::default(), &cfg)?;
+//! let client = Client::new_http(HttpClient::default(), &cfg)?;
 //! # }
 //! # Ok::<(), s3::Error>(())
 //! ```
@@ -34,8 +34,8 @@ pub mod objects;
 mod xml;
 
 pub use buckets::{Bucket, GetBucketLocationOutput, ListBucketsOutput, ListObject, ListObjectsOutput};
-#[cfg(feature = "httpx")]
-pub use client::HttpxHttpClient;
+#[cfg(feature = "http")]
+pub use client::DefaultHttpClient;
 pub use client::{
     ByteStream, Client, ClientConfig, DEFAULT_MAX_RESPONSE_BYTES, Error, HttpClient, HttpError, HttpMethod,
     HttpRequest, HttpResponseData, StaticCredentials,

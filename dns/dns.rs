@@ -3,7 +3,7 @@
 //! The resolver owns DNS message handling, `/etc/hosts` lookups, system
 //! configuration parsing, UDP and TCP transports, TTL-aware caching, and
 //! CNAME/HTTPS alias chasing. DNS-over-HTTPS is supported through the
-//! [`DohTransport`] trait so that packages such as `httpx` can provide HTTP/2
+//! [`DohTransport`] trait so that packages such as `http` can provide HTTP/2
 //! or HTTP/3 transports without creating a dependency cycle.
 //!
 //! Concurrent lookups for the same question are deduplicated. On Unix and

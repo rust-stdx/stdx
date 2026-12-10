@@ -42,7 +42,7 @@ pub struct DohResponse {
     ///
     /// The body is buffered in memory before the resolver validates it, so the
     /// transport must cap it at 65,535 bytes (the DNS message limit). The
-    /// built-in `httpx` transport does this with
+    /// built-in `http` transport does this with
     /// `ClientBuilder::max_response_body_size(65_535)`.
     pub body: Bytes,
     /// The HTTP `Age` header, when present.

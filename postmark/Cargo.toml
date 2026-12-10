@@ -14,5 +14,5 @@ workspace = true
 path = "./postmark.rs"
 
 [dependencies]
-httpx = { path = "../httpx" }
+http = { path = "../http" }
 json = { path = "../json", features = ["derive"] }

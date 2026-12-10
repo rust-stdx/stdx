@@ -1,93 +1,68 @@
 //! TTL-aware DNS response cache.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use ::cache::Cache as ConcurrentCache;
 use hickory_proto::{
     op::{Message, Query},
     rr::Name,
 };
-use moka::{Expiry, sync::Cache as MokaCache};
 
 use crate::{config::CacheConfig, message::Lookup};
 
-/// Run a moka maintenance pass roughly every this many inserts so evictions
-/// keep up with a burst instead of waiting for the next cache operation.
-const MAINTENANCE_INTERVAL: usize = 64;
+/// How often an insert may trigger a full expired-entry sweep.
+///
+/// Reads reclaim expired entries on access, but a resolver that stops reading
+/// and stays below capacity would otherwise retain expired responses forever.
+/// The sweep is deliberately infrequent because it scans every entry.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// A cached response plus the metadata needed to build a [`Lookup`].
 #[derive(Clone)]
 struct CacheEntry {
     message: Arc<Message>,
     received: Instant,
-    valid_until: Instant,
     negative: bool,
     final_name: Name,
     found: bool,
     next: Option<Name>,
 }
 
-impl CacheEntry {
-    fn ttl(&self, now: Instant) -> Duration {
-        self.valid_until.saturating_duration_since(now)
-    }
-}
-
-struct EntryExpiry;
-
-impl Expiry<Query, CacheEntry> for EntryExpiry {
-    fn expire_after_create(&self, _key: &Query, value: &CacheEntry, created_at: Instant) -> Option<Duration> {
-        Some(value.ttl(created_at))
-    }
-
-    fn expire_after_update(
-        &self,
-        _key: &Query,
-        value: &CacheEntry,
-        updated_at: Instant,
-        _duration_until_expiry: Option<Duration>,
-    ) -> Option<Duration> {
-        Some(value.ttl(updated_at))
-    }
-}
-
 pub(crate) struct Cache {
-    inner: MokaCache<Query, CacheEntry>,
+    inner: ConcurrentCache<Query, CacheEntry>,
     config: CacheConfig,
-    inserts: AtomicUsize,
+    next_sweep: Mutex<Instant>,
 }
 
 impl Cache {
     pub(crate) fn new(config: CacheConfig) -> Self {
-        let inner = MokaCache::builder()
-            .max_capacity(config.capacity)
-            .expire_after(EntryExpiry)
-            .build();
+        let capacity = usize::try_from(config.capacity).unwrap_or(usize::MAX);
+        let now = Instant::now();
         Cache {
-            inner,
+            inner: ConcurrentCache::builder(capacity).build(),
             config,
-            inserts: AtomicUsize::new(0),
+            next_sweep: Mutex::new(now.checked_add(SWEEP_INTERVAL).unwrap_or(now)),
         }
     }
 
     pub(crate) fn get(&self, query: &Query) -> Option<Lookup> {
-        let entry = self.inner.get(query)?;
-        let now = Instant::now();
-        if now >= entry.valid_until {
-            return None;
+        if let Some(entry) = self.inner.get(query) {
+            return Some(Lookup {
+                message: entry.message,
+                negative: entry.negative,
+                received: entry.received,
+                final_name: entry.final_name,
+                found: entry.found,
+                next: entry.next,
+            });
         }
-        Some(Lookup {
-            message: entry.message,
-            negative: entry.negative,
-            received: entry.received,
-            final_name: entry.final_name,
-            found: entry.found,
-            next: entry.next,
-        })
+        // A read-only workload that only sees misses should also eventually
+        // release expired entries that are never looked up again.
+        self.sweep_if_due();
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -114,44 +89,49 @@ impl Cache {
         if ttl.is_zero() || estimate_message_bytes(&message) > self.config.max_entry_bytes {
             return;
         }
-        let now = Instant::now();
-        // `Instant + Duration` overflows for extreme configured TTLs. Skip the
-        // entry rather than panicking on a valid (if unusual) configuration.
-        let Some(valid_until) = now.checked_add(ttl) else {
-            return;
-        };
-        self.inner.insert(
+        self.inner.insert_with_ttl(
             query,
             CacheEntry {
                 message,
                 received,
-                valid_until,
                 negative,
                 final_name,
                 found,
                 next,
             },
+            ttl,
         );
+        self.sweep_if_due();
+    }
 
-        if self
-            .inserts
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(MAINTENANCE_INTERVAL)
+    /// Runs at most one expired-entry sweep per [`SWEEP_INTERVAL`].
+    ///
+    /// The timestamp is advanced before the sweep so concurrent inserts do not
+    /// all start one. The global cache lock is not held while scanning.
+    fn sweep_if_due(&self) {
+        let now = Instant::now();
         {
-            self.inner.run_pending_tasks();
+            let mut next = self
+                .next_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now < *next {
+                return;
+            }
+            *next = now.checked_add(SWEEP_INTERVAL).unwrap_or(now);
         }
+        self.inner.clear_expired();
     }
 
     pub(crate) fn clear(&self) {
-        self.inner.invalidate_all();
-        // moka performs removal lazily on a later cache operation. A caller
-        // asking to clear the cache expects the memory to be released.
-        self.inner.run_pending_tasks();
+        // Removal is eager: the cache releases entries and their memory before
+        // `clear` returns.
+        self.inner.clear();
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> u64 {
-        self.inner.entry_count()
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
     }
 }
 
@@ -302,5 +282,64 @@ mod tests {
         assert!(cache.len() > 0);
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn periodic_sweep_reclaims_unread_expired_entries() {
+        let cache = Cache::new(CacheConfig::default());
+        for i in 0..10u32 {
+            let key = Query::query(name(&format!("expired-{i}.test.")), RecordType::A);
+            cache.insert(
+                key,
+                response(1),
+                Duration::from_millis(1),
+                false,
+                Instant::now(),
+                name("example.test."),
+                true,
+                None,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Force the next insert to be due for a sweep without waiting 30s.
+        *cache
+            .next_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now() - Duration::from_secs(1);
+
+        cache.insert(
+            Query::query(name("live.test."), RecordType::A),
+            response(1),
+            Duration::from_secs(60),
+            false,
+            Instant::now(),
+            name("live.test."),
+            true,
+            None,
+        );
+        assert_eq!(cache.len(), 1, "expired entries were not swept");
+        assert!(cache.get(&Query::query(name("live.test."), RecordType::A)).is_some());
+
+        // A read-only workload also triggers a due sweep. Add an unread
+        // expired entry, then force the next `get` to sweep it.
+        cache.insert(
+            Query::query(name("expired-unread.test."), RecordType::A),
+            response(1),
+            Duration::from_millis(1),
+            false,
+            Instant::now(),
+            name("expired-unread.test."),
+            true,
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        *cache
+            .next_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now() - Duration::from_secs(1);
+        assert!(cache.get(&Query::query(name("missing.test."), RecordType::A)).is_none());
+        assert_eq!(cache.len(), 1, "get did not sweep the expired entry");
     }
 }

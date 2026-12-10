@@ -20,13 +20,13 @@ system-config = []
 fuzzing = []
 
 [dependencies]
+cache = { path = "../cache" }
 small_collections = { path = "../small_collections" }
 singleflight = { path = "../singleflight" }
 thiserror = { path = "../thiserror" }
 
 bytes = { workspace = true }
 hickory-proto = { workspace = true, features = ["std"] }
-moka = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 alloc_counter = { path = "../alloc_counter" }
@@ -40,15 +40,11 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
-# `moka` and `rand` (through `hickory-proto`) reach these crates transitively.
-# On `wasm32-unknown-unknown` they do not select a randomness backend on their
-# own: `uuid` needs an entropy source for the cache's invalidation predicate
-# IDs (the `js` feature uses WebCrypto) and `getrandom` needs its JavaScript
-# backend for `rand`. Both crates are declared here only to enable those
-# features.
+# `rand` (through `hickory-proto`) reaches the `getrandom` crate
+# transitively. On `wasm32-unknown-unknown` it does not select a randomness
+# backend on its own: `getrandom` needs its JavaScript backend for `rand`.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
-uuid = { workspace = true, features = ["js"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, features = ["std"] }

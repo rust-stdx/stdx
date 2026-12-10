@@ -19,7 +19,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use httpx::{Method, Response, StatusCode};
+use http::{Method, Response, StatusCode};
 use json::Encode;
 
 mod account;
@@ -46,16 +46,16 @@ const REPLAY_NONCE: &str = "Replay-Nonce";
 
 /// An HTTP client abstraction used by the ACME client.
 ///
-/// The default implementation is `httpx::Client`, which also implements this
+/// The default implementation is `http::Client`, which also implements this
 /// trait. Custom implementations can be supplied through
 /// [`Account::builder_with_http()`].
 pub trait HttpClient: Send + Sync + 'static {
     /// Send a request and return the response.
-    fn request(&self, request: httpx::Request) -> Pin<Box<dyn Future<Output = Result<httpx::Response, Error>> + Send>>;
+    fn request(&self, request: http::Request) -> Pin<Box<dyn Future<Output = Result<http::Response, Error>> + Send>>;
 }
 
-impl HttpClient for httpx::Client {
-    fn request(&self, request: httpx::Request) -> Pin<Box<dyn Future<Output = Result<httpx::Response, Error>> + Send>> {
+impl HttpClient for http::Client {
+    fn request(&self, request: http::Request) -> Pin<Box<dyn Future<Output = Result<http::Response, Error>> + Send>> {
         let client = self.clone();
         Box::pin(async move { client.send(request).await.map_err(Error::Http) })
     }
@@ -69,7 +69,7 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) async fn new(directory_url: String, http: Box<dyn HttpClient>) -> Result<Self, Error> {
-        let request = httpx::Request::new(Method::GET, &directory_url).header("user-agent", CRATE_USER_AGENT);
+        let request = http::Request::new(Method::GET, &directory_url)?.header("user-agent", CRATE_USER_AGENT);
         let rsp = http.request(request).await?;
         let body = rsp.bytes().await?;
         Ok(Self {
@@ -115,10 +115,10 @@ impl Client {
     ) -> Result<Response, Error> {
         let nonce = self.nonce(nonce).await?;
         let body = JoseJson::new(payload, signer.header(Some(&nonce), url), signer)?;
-        let request = httpx::Request::new(Method::POST, url)
+        let request = http::Request::new(Method::POST, url)?
             .header("content-type", JOSE_JSON)
             .header("user-agent", CRATE_USER_AGENT)
-            .body(json::to_vec(&body));
+            .with_body(json::to_vec(&body));
         self.http.request(request).await
     }
 
@@ -128,7 +128,7 @@ impl Client {
         }
 
         let request =
-            httpx::Request::new(Method::HEAD, &self.directory.new_nonce).header("user-agent", CRATE_USER_AGENT);
+            http::Request::new(Method::HEAD, &self.directory.new_nonce)?.header("user-agent", CRATE_USER_AGENT);
         let rsp = self.http.request(request).await?;
 
         if rsp.status() != StatusCode::OK {

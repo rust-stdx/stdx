@@ -1,10 +1,10 @@
-#![cfg(feature = "httpx")]
+#![cfg(feature = "http")]
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use s3::{Client, ClientConfig, CompletedPart, Error, HttpxHttpClient, StaticCredentials, Tag};
+use s3::{Client, ClientConfig, CompletedPart, DefaultHttpClient, Error, StaticCredentials, Tag};
 
 fn integration_enabled() -> bool {
     std::env::var("S3_RUN_INTEGRATION").ok().as_deref() == Some("1")
@@ -32,7 +32,7 @@ fn unique_bucket_name() -> String {
     name
 }
 
-fn test_client() -> Client<HttpxHttpClient> {
+fn test_client() -> Client<DefaultHttpClient> {
     let endpoint = env_or_default("S3_ENDPOINT", "http://127.0.0.1:9000");
     let region = env_or_default("S3_REGION", "auto");
     let access_key_id = env_or_default("S3_ACCESS_KEY_ID", "minioadmin");
@@ -50,7 +50,7 @@ fn test_client() -> Client<HttpxHttpClient> {
         virtual_hosted: false,
     };
 
-    Client::new_httpx(httpx::Client::default(), &cfg).expect("failed to build s3 client")
+    Client::new_http(http::Client::default(), &cfg).expect("failed to build s3 client")
 }
 
 async fn collect_stream(body: s3::ByteStream) -> Vec<u8> {
@@ -58,7 +58,7 @@ async fn collect_stream(body: s3::ByteStream) -> Vec<u8> {
     chunks.into_iter().flat_map(|b| b.into_iter()).collect()
 }
 
-async fn create_bucket_or_panic(client: &Client<HttpxHttpClient>, bucket: &str) {
+async fn create_bucket_or_panic(client: &Client<DefaultHttpClient>, bucket: &str) {
     match client.create_bucket(bucket, None).await {
         Ok(()) => {}
         Err(Error::Api {

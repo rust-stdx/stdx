@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 form_urlencoded = { path = "../form_urlencoded" }
-httpx = { path = "../httpx" }
+http = { path = "../http" }
 json = { path = "../json", features = ["derive"] }
 thiserror = { path = "../thiserror" }
 

@@ -89,10 +89,6 @@ No pull request will be accepted without a preliminary discussion. Please open a
 
 Commits need to be signed and squashed.
 
-Please keep the size of your Pull / Merge requests reasonable.
-
-Like all humans, our time is precious. Be succinct, precise and use your brain.
-
 
 ## Development
 

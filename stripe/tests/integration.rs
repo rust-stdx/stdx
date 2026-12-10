@@ -18,7 +18,7 @@
 //!     cargo test -p stripe --test integration -- --nocapture --test-threads=1
 //! ```
 
-#![cfg(all(feature = "httpx", feature = "core"))]
+#![cfg(all(feature = "http", feature = "core"))]
 
 use std::{
     cell::RefCell,
@@ -70,7 +70,7 @@ fn integration_client() -> Option<Client> {
              (sk_test_… or rk_test_…)"
         );
     }
-    Some(Client::new_httpx(httpx::Client::default(), key).expect("build Stripe client"))
+    Some(Client::new_http(http::Client::default(), key).expect("build Stripe client"))
 }
 
 fn skip(test: &str) {

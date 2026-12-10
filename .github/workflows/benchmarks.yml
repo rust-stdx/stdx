@@ -34,3 +34,5 @@ jobs:
         working-directory: benchmarks/xxhash
       - run: cargo bench --locked --bench columnar -- --noplot
         working-directory: benchmarks/columnar
+      - run: cargo bench --locked
+        working-directory: benchmarks/cache

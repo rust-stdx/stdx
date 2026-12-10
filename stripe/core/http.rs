@@ -97,7 +97,7 @@ impl HttpResponseData {
 /// Performs HTTP requests on behalf of a [`Client`](crate::Client).
 ///
 /// Implement this trait to use the client with a transport other than the
-/// default `httpx`-based one (for example a shared client, a mock, or an
+/// default `http`-based one (for example a shared client, a mock, or an
 /// in-house HTTP stack). Implementations must be usable from multiple tasks
 /// concurrently, which is why the trait requires `Send + Sync`.
 ///
@@ -133,44 +133,44 @@ impl<H: HttpClient> ErasedHttpClient for H {
     }
 }
 
-#[cfg(feature = "httpx")]
-mod httpx_client {
+#[cfg(feature = "http")]
+mod http_client {
     use futures_util::StreamExt as _;
 
     use super::{ByteStream, HttpClient, HttpRequest, HttpResponseData};
     use crate::error::HttpError;
 
-    /// The default [`HttpClient`], backed by [`httpx`].
+    /// The default [`HttpClient`], backed by [`http`].
     ///
     /// Every clone shares the same connection pool, so a single instance should
     /// be built once and reused for the lifetime of the application.
     #[derive(Debug, Clone)]
-    pub struct HttpxHttpClient {
-        inner: httpx::Client,
+    pub struct DefaultHttpClient {
+        inner: http::Client,
     }
 
-    impl HttpxHttpClient {
-        /// Builds a client from a pre-configured [`httpx::Client`].
-        pub fn new(inner: httpx::Client) -> Self {
+    impl DefaultHttpClient {
+        /// Builds a client from a pre-configured [`http::Client`].
+        pub fn new(inner: http::Client) -> Self {
             Self {
                 inner,
             }
         }
     }
 
-    impl HttpClient for HttpxHttpClient {
+    impl HttpClient for DefaultHttpClient {
         async fn send(&self, request: HttpRequest) -> Result<HttpResponseData, HttpError> {
             let method = match request.method {
-                super::HttpMethod::Get => httpx::Method::GET,
-                super::HttpMethod::Post => httpx::Method::POST,
-                super::HttpMethod::Delete => httpx::Method::DELETE,
+                super::HttpMethod::Get => http::Method::GET,
+                super::HttpMethod::Post => http::Method::POST,
+                super::HttpMethod::Delete => http::Method::DELETE,
             };
-            let mut builder = httpx::Request::new(method, request.url)
-                .headers(request.headers)
-                .body(request.body)
+            let mut builder = http::Request::new(method, request.url)?
+                .with_headers(request.headers)
+                .with_body(request.body)
                 // The API key is a bearer-style secret; do not forward it to a
                 // different origin through a redirect.
-                .redirect_policy(httpx::RedirectPolicy::none());
+                .redirect_policy(http::RedirectPolicy::none());
             if let Some(timeout) = request.timeout {
                 builder = builder.timeout(timeout);
             }
@@ -207,5 +207,5 @@ mod httpx_client {
     }
 }
 
-#[cfg(feature = "httpx")]
-pub use httpx_client::HttpxHttpClient;
+#[cfg(feature = "http")]
+pub use http_client::DefaultHttpClient;

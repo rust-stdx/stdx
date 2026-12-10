@@ -23,7 +23,7 @@ path = "./acme.rs"
 [dependencies]
 base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
-httpx = { path = "../httpx" }
+http = { path = "../http", default-features = false, features = ["dns", "dns-system-config"] }
 json = { path = "../json", features = ["derive"] }
 thiserror = { path = "../thiserror" }
 time = { path = "../time", features = ["json"] }

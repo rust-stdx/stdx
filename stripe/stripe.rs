@@ -35,7 +35,7 @@
 //! ```
 //!
 //! Examples are gated on the features they use; enable `core` (or individual
-//! modules) and, for the bundled transport, `httpx`. The crate enables
+//! modules) and, for the bundled transport, `http`. The crate enables
 //! nothing by default, so a build only contains the API areas it asks for.
 //!
 //! Methods are grouped by path, so sub-resources live with their parent:
@@ -101,7 +101,7 @@
 //!
 //! Each module has a cargo feature of the same name, and enables the request
 //! builders and methods in that module. No feature is enabled by default:
-//! enable `httpx` for the built-in HTTP transport and `core`, an umbrella over
+//! enable `http` for the built-in HTTP transport and `core`, an umbrella over
 //! the resources a SaaS or online store needs. `core` covers:
 //!
 //! * selling and the customer portal: [`checkout`], [`billing_portal`],
@@ -150,7 +150,7 @@
 //!
 //! # Default HTTP client
 //!
-//! With the `httpx` feature enabled, `Client::new_httpx(httpx::Client::default(),
+//! With the `http` feature enabled, `Client::new_http(http::Client::default(),
 //! "sk_test_…")` builds a client using the bundled transport (which pools
 //! connections and uses the stdx rustls provider). Pass any [`HttpClient`]
 //! implementation to [`Client::with_http_client`] to use a different transport:

@@ -5,7 +5,7 @@ use std::{
 };
 
 use crypto::{Hasher, p384::PublicKey, sha2::Sha256};
-use httpx::Response;
+use http::Response;
 use json::{DecodeOwned, Encode};
 use thiserror::Error;
 
@@ -26,7 +26,7 @@ pub enum Error {
     KeyRejected,
     /// HTTP request failure
     #[error("HTTP request failure: {0}")]
-    Http(#[from] httpx::Error),
+    Http(#[from] http::Error),
     /// Failed to (de)serialize a JSON object
     #[error("failed to (de)serialize JSON: {0}")]
     Json(#[from] json::Error),
@@ -892,10 +892,10 @@ impl<'a> json::Decode<'a> for CertificateIdentifier {
 }
 
 #[cfg(feature = "x509-parser")]
-impl TryFrom<&httpx::CertificateDer<'_>> for CertificateIdentifier {
+impl TryFrom<&http::CertificateDer<'_>> for CertificateIdentifier {
     type Error = String;
 
-    fn try_from(certificate: &httpx::CertificateDer<'_>) -> Result<Self, Self::Error> {
+    fn try_from(certificate: &http::CertificateDer<'_>) -> Result<Self, Self::Error> {
         use crypto::encoding::Reader;
 
         fn parse_extensions(content: &[u8]) -> Result<Option<&[u8]>, String> {
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn extracts_aki_and_serial_from_certificate() {
-        let certificate = httpx::CertificateDer::from(fixture("cert-with-aki.der"));
+        let certificate = http::CertificateDer::from(fixture("cert-with-aki.der"));
         let identifier = CertificateIdentifier::try_from(&certificate).unwrap();
 
         assert!(!identifier.authority_key_identifier.is_empty());
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn rejects_certificate_without_aki() {
-        let certificate = httpx::CertificateDer::from(fixture("cert-without-aki.der"));
+        let certificate = http::CertificateDer::from(fixture("cert-without-aki.der"));
         let error = CertificateIdentifier::try_from(&certificate).unwrap_err();
         assert!(error.contains("Authority Key Identifier"), "unexpected error: {error}");
     }

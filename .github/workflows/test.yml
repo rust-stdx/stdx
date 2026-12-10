@@ -122,6 +122,19 @@ jobs:
       - run: make test_wasm_simd
 
 
+  fuzz_cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - run: rustup update nightly
+      - run: cargo +nightly install cargo-fuzz
+      - run: cargo +nightly fuzz run state -- -max_total_time=180 -print_final_stats=1
+        working-directory: cache/fuzz
+
+
   # fuzz_columnar:
   #   # Time-boxed fuzzing of the columnar decoder. Runs on a schedule and on
   #   # demand so pull requests are not blocked by fuzzer runtime.

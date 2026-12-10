@@ -1,8 +1,8 @@
-use httpx::Method;
+use http::Method;
 use json::{DecodeOwned, Encode};
 
 pub struct Client {
-    pub http_client: httpx::Client,
+    pub http_client: http::Client,
     pub api_base_url: &'static str,
     pub account_api_token: Option<String>,
 }
@@ -23,7 +23,7 @@ pub struct SendRequestInput<B: Encode> {
 
 impl Client {
     /// Builds a client for the Postmark API.
-    pub fn new(http_client: httpx::Client, account_api_token: Option<String>) -> Client {
+    pub fn new(http_client: http::Client, account_api_token: Option<String>) -> Client {
         return Client {
             http_client,
             api_base_url: "https://api.postmarkapp.com",
@@ -36,7 +36,11 @@ impl Client {
         input: SendRequestInput<B>,
     ) -> Result<R, ApiError> {
         let url = format!("{}{}", self.api_base_url, input.url);
-        let mut request = httpx::Request::new(input.method, url)
+        let mut request = http::Request::new(input.method, url)
+            .map_err(|error| ApiError {
+                error_code: 0,
+                message: format!("postmark: invalid request URL: {error}"),
+            })?
             .header("accept", "application/json")
             .header("content-type", "application/json");
         if let Some(server_api_token) = input.server_token {
@@ -47,7 +51,7 @@ impl Client {
 
         let res = self
             .http_client
-            .send(request.body(json::to_vec(&input.body)))
+            .send(request.with_body(json::to_vec(&input.body)))
             .await
             .map_err(|err| ApiError {
                 error_code: 0,

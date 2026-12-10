@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use httpx::Method;
+use http::Method;
 use json::{Decode, DecodeOwned, Decoder, Encode, Encoder, ErrorKind, Result, Write};
 
 use crate::{ApiError, Client, SendRequestInput};

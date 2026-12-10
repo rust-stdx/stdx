@@ -27,6 +27,7 @@ host's SIMD backends.
 | `base32` | `base32` encoding/decoding |
 | `base64` | `base64` scalar vs SIMD encoding/decoding |
 | `bel` | `bel` runtime evaluation |
+| `cache` | `cache` against moka: throughput, synthetic and ARC trace hit ratios, scaling, tail latency, memory |
 | `cbor` | `cbor` against `ciborium`, `cbor2`, and `minicbor` |
 | `columnar` | `columnar` integer encodings and encoded sizes |
 | `constant_time_eq` | `constant_time_eq` and its generic implementation |

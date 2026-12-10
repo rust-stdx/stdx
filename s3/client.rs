@@ -166,38 +166,38 @@ pub trait HttpClient: Send + Sync {
     ) -> impl std::future::Future<Output = Result<HttpResponseData, HttpError>> + Send;
 }
 
-#[cfg(feature = "httpx")]
+#[cfg(feature = "http")]
 #[derive(Debug, Clone)]
-pub struct HttpxHttpClient {
-    inner: httpx::Client,
+pub struct DefaultHttpClient {
+    inner: http::Client,
 }
 
-#[cfg(feature = "httpx")]
-impl HttpxHttpClient {
-    /// Builds an HTTP client backed by [`httpx`].
-    pub fn new(http_client: httpx::Client) -> Self {
+#[cfg(feature = "http")]
+impl DefaultHttpClient {
+    /// Builds an HTTP client backed by [`http`].
+    pub fn new(http_client: http::Client) -> Self {
         Self {
             inner: http_client,
         }
     }
 }
 
-#[cfg(feature = "httpx")]
-impl HttpClient for HttpxHttpClient {
+#[cfg(feature = "http")]
+impl HttpClient for DefaultHttpClient {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponseData, HttpError> {
         let method = match request.method {
-            HttpMethod::Get => httpx::Method::GET,
-            HttpMethod::Put => httpx::Method::PUT,
-            HttpMethod::Post => httpx::Method::POST,
-            HttpMethod::Delete => httpx::Method::DELETE,
-            HttpMethod::Head => httpx::Method::HEAD,
+            HttpMethod::Get => http::Method::GET,
+            HttpMethod::Put => http::Method::PUT,
+            HttpMethod::Post => http::Method::POST,
+            HttpMethod::Delete => http::Method::DELETE,
+            HttpMethod::Head => http::Method::HEAD,
         };
-        let request = httpx::Request::new(method, request.url)
-            .headers(request.headers)
-            .body(request.body)
+        let request = http::Request::new(method, request.url)?
+            .with_headers(request.headers)
+            .with_body(request.body)
             // S3 requests are signed for a specific host. Following a region
             // redirect would produce an unsigned request.
-            .redirect_policy(httpx::RedirectPolicy::none());
+            .redirect_policy(http::RedirectPolicy::none());
         let response = self
             .inner
             .send(request)
@@ -279,8 +279,8 @@ impl<H: HttpClient> Client<H> {
 
     /// Consuming variant of [`Client::set_max_response_bytes`].
     ///
-    /// Useful right after [`Client::new_httpx`]:
-    /// `Client::new_httpx(httpx::Client::default(), &cfg)?.with_max_response_bytes(8 * 1024 * 1024)`.
+    /// Useful right after [`Client::new_http`]:
+    /// `Client::new_http(http::Client::default(), &cfg)?.with_max_response_bytes(8 * 1024 * 1024)`.
     pub fn with_max_response_bytes(mut self, max: usize) -> Self {
         self.max_response_bytes = max;
         self
@@ -440,11 +440,11 @@ impl<H: HttpClient> Client<H> {
     }
 }
 
-#[cfg(feature = "httpx")]
-impl Client<HttpxHttpClient> {
-    /// Builds a client using [`httpx`] as the transport.
-    pub fn new_httpx(http_client: httpx::Client, config: &ClientConfig<'_>) -> Result<Self, Error> {
-        Self::with_http_client(config, HttpxHttpClient::new(http_client))
+#[cfg(feature = "http")]
+impl Client<DefaultHttpClient> {
+    /// Builds a client using [`http`] as the transport.
+    pub fn new_http(http_client: http::Client, config: &ClientConfig<'_>) -> Result<Self, Error> {
+        Self::with_http_client(config, DefaultHttpClient::new(http_client))
     }
 }
 

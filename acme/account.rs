@@ -42,7 +42,7 @@ impl Account {
     /// Create an account builder with the default HTTP client.
     pub fn builder() -> Result<AccountBuilder, Error> {
         Ok(AccountBuilder {
-            http: Box::new(httpx::Client::default()),
+            http: Box::new(http::Client::default()),
         })
     }
 
@@ -60,11 +60,11 @@ impl Account {
                 error.to_string(),
             )))
         })?;
-        let mut builder = httpx::Client::new();
+        let mut builder = http::Client::new();
         let mut added = false;
         for block in blocks {
             if block.r#type == "CERTIFICATE" {
-                builder = builder.add_root_certificate(httpx::CertificateDer::from(block.contents.to_vec()));
+                builder = builder.add_root_certificate(http::CertificateDer::from(block.contents.to_vec()));
                 added = true;
             }
         }
@@ -156,7 +156,7 @@ impl Account {
             return Err(Error::Unsupported("ACME renewal information (ARI)"));
         };
 
-        let request = httpx::Request::new(httpx::Method::GET, format!("{renewal_info_url}/{certificate_id}"))
+        let request = http::Request::new(http::Method::GET, format!("{renewal_info_url}/{certificate_id}"))?
             .header("user-agent", crate::CRATE_USER_AGENT);
         let rsp = self.inner.client.http.request(request).await?;
         let Some(retry_after) = retry_after(&rsp) else {
@@ -313,7 +313,7 @@ impl AccountInner {
         payload: Option<&impl Encode>,
         nonce: Option<String>,
         url: &str,
-    ) -> Result<httpx::Response, Error> {
+    ) -> Result<http::Response, Error> {
         self.client.post(payload, nonce, self, url).await
     }
 }

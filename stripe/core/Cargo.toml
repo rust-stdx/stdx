@@ -15,12 +15,12 @@ path = "lib.rs"
 
 [features]
 default = []
-httpx = ["dep:httpx", "dep:tokio"]
+http = ["dep:http", "dep:tokio"]
 
 [dependencies]
 constant_time_eq = { path = "../../constant_time_eq" }
 crypto = { path = "../../crypto" }
-httpx = { path = "../../httpx", optional = true }
+http = { path = "../../http", optional = true }
 json = { path = "../../json", features = ["derive"] }
 uuid = { path = "../../uuid" }
 zeroize = { path = "../../zeroize" }

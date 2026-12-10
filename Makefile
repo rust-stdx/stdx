@@ -170,6 +170,8 @@ test_miri:
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p yaml --test audit_raw_emitter -- --exact loader_second_load_after_error_returns_fail
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p yaml --test audit_raw_emitter -- --exact parser_rejects_input_longer_than_c_int_range
 	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p yaml --test audit_parser_safe -- --exact every_truncation_of_representative_document
+	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p cache --lib
+	MIRIFLAGS="$(MIRIFLAGS)" cargo +$(NIGHTLY) miri test $(LOCKED) -p cache --test miri
 
 
 # Build the documentation warning-free and generate the landing page / index.
