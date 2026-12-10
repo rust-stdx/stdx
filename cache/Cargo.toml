@@ -1,0 +1,28 @@
+[package]
+name = "cache"
+version = "0.1.0"
+description = "A fast, concurrent, bounded in-memory cache with per-entry TTL."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./cache.rs"
+
+[features]
+default = []
+# Exposes hidden validation helpers for fuzz targets. Not part of the stable
+# API.
+fuzzing = []
+
+[dependencies]
+small_collections = { path = "../small_collections" }
+
+hashbrown = { workspace = true }
+
+[dev-dependencies]
+alloc_counter = { path = "../alloc_counter" }

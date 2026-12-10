@@ -1,0 +1,40 @@
+[package]
+name = "cache"
+version = "0.0.0"
+description = "Benchmarks for the cache crate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloc_counter = { path = "../../alloc_counter" }
+cache = { path = "../../cache" }
+
+moka = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "bench"
+harness = false
+
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+
+[[bin]]
+name = "scale"
+path = "src/bin/scale.rs"
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+
+[[bin]]
+name = "memory"
+path = "src/bin/memory.rs"
