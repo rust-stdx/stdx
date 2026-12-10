@@ -1,0 +1,28 @@
+[package]
+name = "ssh_agent"
+version = "0.1.0"
+description = "Async SSH agent protocol client for listing identities and requesting signatures."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./ssh_agent.rs"
+
+[dependencies]
+base64 = { path = "../base64", default-features = false, features = ["alloc"] }
+crypto = { path = "../crypto", default-features = false, features = ["std", "zeroize"] }
+thiserror = { path = "../thiserror" }
+zeroize = { path = "../zeroize", default-features = false, features = ["alloc"] }
+
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
