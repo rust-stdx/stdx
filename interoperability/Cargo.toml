@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+
+members = [
+    "quic",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/rust-stdx/stdx"
+
+[workspace.dependencies]
+bytes = { version = "1", default-features = false }
+quinn = { version = "0.11.12", features = ["rustls"] }
+quiche = { version = "0.30.1" }
+rustls = { version = "0.23", default-features = false }
+tokio = { version = "1", default-features = false }
+
+[workspace.lints.clippy]
+needless_return = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+new_without_default = "allow"
+needless_range_loop = "allow"
+manual_c_str_literals = "allow"

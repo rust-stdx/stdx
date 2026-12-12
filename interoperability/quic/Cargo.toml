@@ -1,0 +1,30 @@
+[package]
+name = "quic"
+version = "0.0.0"
+description = "Interoperability tests for the stdx quic transport against quinn and quiche."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "quic_interop"
+path = "./quic.rs"
+
+[features]
+quiche = ["dep:quiche"]
+
+[dependencies]
+quiche = { workspace = true, optional = true }
+
+[dev-dependencies]
+quic = { path = "../../quic", features = ["tokio"] }
+crypto_rustls = { path = "../../crypto_rustls" }
+
+bytes = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
