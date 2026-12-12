@@ -6,15 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hickory_proto::{
-    op::{Edns, Message, MessageType, OpCode, Query},
-    rr::{DNSClass, Name, RData, RecordType},
-};
 use small_collections::SmallVec;
 
 use crate::{
     Error,
     https::{HttpsRecord, parse_https_record},
+    wire::{A, AAAA, CNAME, DNSClass, Message, MessageType, Name, OpCode, Query, RData, RecordType, SOA},
 };
 
 const EDNS_PAYLOAD: u16 = 1232;
@@ -110,7 +107,7 @@ fn min_ttl(current: Option<Duration>, ttl: u32) -> Option<Duration> {
     Some(current.map_or(ttl, |current| current.min(ttl)))
 }
 
-fn owned_in<'a>(message: &'a Message, name: &'a Name) -> impl Iterator<Item = &'a hickory_proto::rr::Record> + 'a {
+fn owned_in<'a>(message: &'a Message, name: &'a Name) -> impl Iterator<Item = &'a crate::wire::Record> + 'a {
     message
         .answers
         .iter()
@@ -119,7 +116,7 @@ fn owned_in<'a>(message: &'a Message, name: &'a Name) -> impl Iterator<Item = &'
 
 fn find_cname(message: &Message, name: &Name) -> Option<(Name, u32)> {
     owned_in(message, name).find_map(|record| match &record.data {
-        RData::CNAME(target) => Some((target.0.clone(), record.ttl)),
+        RData::CNAME(CNAME(target)) => Some((target.clone(), record.ttl)),
         _ => None,
     })
 }
@@ -158,13 +155,20 @@ pub(crate) fn build_query(
     message.metadata.recursion_desired = options.recursion_desired;
     message.add_query(Query::query(name.clone(), record_type));
     if options.edns0 {
-        let mut edns = Edns::new();
+        let mut edns = crate::wire::Edns::new();
         edns.set_max_payload(EDNS_PAYLOAD);
         message.set_edns(edns);
     }
-    if zero_id {
-        message.metadata.id = 0;
-    }
+    message.metadata.id = if zero_id {
+        0
+    } else {
+        let mut bytes = [0u8; 2];
+        getrandom::fill(&mut bytes).map_err(|error| Error::Random(error.to_string()))?;
+        let id = u16::from_be_bytes(bytes);
+        // Zero is a valid ID, but avoiding it keeps the identifier space dense
+        // and makes accidental "unset ID" mistakes easier to spot.
+        if id == 0 { 1 } else { id }
+    };
     let id = message.metadata.id;
     let bytes = message.to_vec()?;
     Ok((id, bytes))
@@ -195,7 +199,7 @@ pub(crate) fn validate_response(
         return Err(Error::QuestionMismatch);
     }
     let query = &message.queries[0];
-    if query.query_type != record_type || query.query_class != DNSClass::IN || !query.name.eq_ignore_root(name) {
+    if query.query_type != record_type || query.query_class != DNSClass::IN || &query.name != name {
         return Err(Error::QuestionMismatch);
     }
     Ok(message)
@@ -217,8 +221,8 @@ pub(crate) fn addresses_for(message: &Message, name: &Name, record_type: RecordT
 pub(crate) fn addresses_for_into(message: &Message, name: &Name, record_type: RecordType, addresses: &mut Vec<IpAddr>) {
     for record in owned_in(message, name) {
         let address = match (&record.data, record_type) {
-            (RData::A(address), RecordType::A) => IpAddr::V4(address.0),
-            (RData::AAAA(address), RecordType::AAAA) => IpAddr::V6(address.0),
+            (RData::A(A(address)), RecordType::A) => IpAddr::V4(*address),
+            (RData::AAAA(AAAA(address)), RecordType::AAAA) => IpAddr::V6(*address),
             _ => continue,
         };
         if !addresses.contains(&address) {
@@ -234,7 +238,7 @@ pub(crate) fn addresses_for_into(message: &Message, name: &Name, record_type: Re
 pub(crate) fn https_records(message: &Message, name: &Name) -> (Option<Name>, Vec<HttpsRecord>) {
     // Alias mode wins over all service records, regardless of wire order.
     if let Some(alias) = owned_in(message, name).find_map(|record| match &record.data {
-        RData::HTTPS(https) if https.0.svc_priority == 0 => Some(https.0.target_name.clone()),
+        RData::HTTPS(https) if https.svc_priority == 0 => Some(https.target_name.clone()),
         _ => None,
     }) {
         return (Some(alias), Vec::new());
@@ -242,7 +246,7 @@ pub(crate) fn https_records(message: &Message, name: &Name) -> (Option<Name>, Ve
 
     let records = owned_in(message, name)
         .filter_map(|record| match &record.data {
-            RData::HTTPS(https) if https.0.svc_priority != 0 => parse_https_record(&https.0),
+            RData::HTTPS(https) if https.svc_priority != 0 => parse_https_record(https),
             _ => None,
         })
         .take(MAX_HTTPS_CANDIDATES)
@@ -262,13 +266,15 @@ pub(crate) fn adjust_ttls(message: &mut Message, elapsed: Duration) {
     }
 }
 
-pub(crate) fn negative_ttl(message: &Message) -> Option<Duration> {
+pub(crate) fn negative_ttl(message: &Message, name: &Name) -> Option<Duration> {
     message
         .authorities
         .iter()
         .filter_map(|record| match &record.data {
-            RData::SOA(soa) if record.dns_class == DNSClass::IN => {
-                Some(Duration::from_secs(u64::from(record.ttl.min(soa.minimum))))
+            RData::SOA(SOA {
+                minimum, ..
+            }) if record.dns_class == DNSClass::IN && record.name.is_subdomain_of(name) => {
+                Some(Duration::from_secs(u64::from(record.ttl.min(*minimum))))
             }
             _ => None,
         })
@@ -279,9 +285,8 @@ pub(crate) fn negative_ttl(message: &Message) -> Option<Duration> {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use hickory_proto::rr::{RData, Record, rdata::A};
-
     use super::*;
+    use crate::wire::{A, CNAME, Record, ResponseCode};
 
     fn name(value: &str) -> Name {
         let mut name = Name::from_utf8(value).unwrap();
@@ -313,11 +318,9 @@ mod tests {
 
     #[test]
     fn merges_edns_extended_rcode() {
-        use hickory_proto::op::ResponseCode;
-
         let mut message = Message::response(1, OpCode::Query);
         message.metadata.response_code = ResponseCode::BADVERS;
-        message.set_edns(Edns::new());
+        message.set_edns(crate::wire::Edns::new());
         let parsed = Message::from_vec(&message.to_vec().unwrap()).unwrap();
         assert_eq!(u16::from(parsed.metadata.response_code), 16);
     }
@@ -352,11 +355,7 @@ mod tests {
         let message = response_with_answers(vec![
             Record::from_rdata(name("example.test."), 60, RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))),
             Record::from_rdata(name("other.test."), 60, RData::A(A(Ipv4Addr::new(203, 0, 113, 9)))),
-            Record::from_rdata(
-                name("example.test."),
-                60,
-                RData::AAAA(hickory_proto::rr::rdata::AAAA(std::net::Ipv6Addr::LOCALHOST)),
-            ),
+            Record::from_rdata(name("example.test."), 60, RData::AAAA(AAAA(std::net::Ipv6Addr::LOCALHOST))),
         ]);
 
         assert_eq!(
@@ -372,11 +371,7 @@ mod tests {
     #[test]
     fn follows_only_owned_cnames() {
         let message = response_with_answers(vec![
-            Record::from_rdata(
-                name("example.test."),
-                60,
-                RData::CNAME(hickory_proto::rr::rdata::CNAME(name("alias.test."))),
-            ),
+            Record::from_rdata(name("example.test."), 60, RData::CNAME(CNAME(name("alias.test.")))),
             Record::from_rdata(name("alias.test."), 30, RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))),
             Record::from_rdata(name("unrelated.test."), 60, RData::A(A(Ipv4Addr::new(203, 0, 113, 9)))),
         ]);
@@ -396,7 +391,7 @@ mod tests {
         let message = response_with_answers(vec![Record::from_rdata(
             name("other.test."),
             60,
-            RData::CNAME(hickory_proto::rr::rdata::CNAME(name("attacker.test."))),
+            RData::CNAME(CNAME(name("attacker.test."))),
         )]);
         let chain = follow_chain(&message, &name("example.test."), RecordType::A);
         assert!(!chain.found);
@@ -408,11 +403,30 @@ mod tests {
         let message = response_with_answers(vec![Record::from_rdata(
             name("example.test."),
             60,
-            RData::CNAME(hickory_proto::rr::rdata::CNAME(name("example.test."))),
+            RData::CNAME(CNAME(name("example.test."))),
         )]);
         let chain = follow_chain(&message, &name("example.test."), RecordType::A);
         assert!(!chain.found);
         assert_eq!(chain.next, Some(name("example.test.")));
+    }
+
+    #[test]
+    fn negative_ttl_ignores_unrelated_soa() {
+        let mut message = Message::response(1, OpCode::Query);
+        message.add_authority(Record::from_rdata(
+            name("other.test."),
+            60,
+            RData::SOA(SOA {
+                mname: name("ns.other.test."),
+                rname: name("hostmaster.other.test."),
+                serial: 1,
+                refresh: 60,
+                retry: 60,
+                expire: 60,
+                minimum: 60,
+            }),
+        ));
+        assert_eq!(negative_ttl(&message, &name("example.test.")), None);
     }
 
     fn response_with_answers(answers: Vec<Record>) -> Message {

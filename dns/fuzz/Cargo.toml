@@ -31,5 +31,11 @@ path = "fuzz_targets/hosts.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "name"
+path = "fuzz_targets/name.rs"
+test = false
+doc = false
+
 [profile.release]
 debug = 1

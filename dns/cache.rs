@@ -6,12 +6,12 @@ use std::{
 };
 
 use ::cache::Cache as ConcurrentCache;
-use hickory_proto::{
-    op::{Message, Query},
-    rr::Name,
-};
 
-use crate::{config::CacheConfig, message::Lookup};
+use crate::{
+    config::CacheConfig,
+    message::Lookup,
+    wire::{Message, Name, Query},
+};
 
 /// How often an insert may trigger a full expired-entry sweep.
 ///
@@ -19,6 +19,17 @@ use crate::{config::CacheConfig, message::Lookup};
 /// and stays below capacity would otherwise retain expired responses forever.
 /// The sweep is deliberately infrequent because it scans every entry.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Cache key including the configuration generation.
+///
+/// Including the epoch prevents a lookup that started before a system
+/// configuration refresh from inserting a result produced with the old
+/// settings after the cache was cleared.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct CacheKey {
+    pub(crate) epoch: u64,
+    pub(crate) query: Query,
+}
 
 /// A cached response plus the metadata needed to build a [`Lookup`].
 #[derive(Clone)]
@@ -32,7 +43,7 @@ struct CacheEntry {
 }
 
 pub(crate) struct Cache {
-    inner: ConcurrentCache<Query, CacheEntry>,
+    inner: ConcurrentCache<CacheKey, Arc<CacheEntry>>,
     config: CacheConfig,
     next_sweep: Mutex<Instant>,
 }
@@ -48,15 +59,15 @@ impl Cache {
         }
     }
 
-    pub(crate) fn get(&self, query: &Query) -> Option<Lookup> {
-        if let Some(entry) = self.inner.get(query) {
+    pub(crate) fn get(&self, key: &CacheKey) -> Option<Lookup> {
+        if let Some(entry) = self.inner.get(key) {
             return Some(Lookup {
-                message: entry.message,
+                message: entry.message.clone(),
                 negative: entry.negative,
                 received: entry.received,
-                final_name: entry.final_name,
+                final_name: entry.final_name.clone(),
                 found: entry.found,
-                next: entry.next,
+                next: entry.next.clone(),
             });
         }
         // A read-only workload that only sees misses should also eventually
@@ -68,7 +79,7 @@ impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &self,
-        query: Query,
+        key: CacheKey,
         message: Arc<Message>,
         ttl: Duration,
         negative: bool,
@@ -86,19 +97,19 @@ impl Cache {
             return;
         }
         let ttl = ttl.clamp(min_ttl, max_ttl);
-        if ttl.is_zero() || estimate_message_bytes(&message) > self.config.max_entry_bytes {
+        if ttl.is_zero() || message.estimated_heap_bytes() > self.config.max_entry_bytes {
             return;
         }
         self.inner.insert_with_ttl(
-            query,
-            CacheEntry {
+            key,
+            Arc::new(CacheEntry {
                 message,
                 received,
                 negative,
                 final_name,
                 found,
                 next,
-            },
+            }),
             ttl,
         );
         self.sweep_if_due();
@@ -135,32 +146,12 @@ impl Cache {
     }
 }
 
-/// Estimates the heap retained by a parsed message.
-///
-/// hickory owns a `Name` and the RDATA for every record, so parsed messages are
-/// much larger than their wire form (about 17x for a maximum-size A response in
-/// our measurements). The estimate is deliberately conservative and only used
-/// to decide whether an entry is small enough to cache.
-fn estimate_message_bytes(message: &Message) -> usize {
-    // Serialize to account for large RDATA (TXT, unknown types, SVCB params),
-    // not just record count. Parsed messages retain roughly 8-17x their wire
-    // size in our measurements; 16x is a conservative budget.
-    match message.to_vec() {
-        Ok(bytes) => bytes.len().saturating_mul(16).saturating_add(512),
-        Err(_) => usize::MAX,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
-    use hickory_proto::{
-        op::{Message, OpCode, Query},
-        rr::{RData, Record, RecordType, rdata::A},
-    };
-
     use super::*;
+    use crate::wire::{A, MessageType, OpCode, RData, Record, RecordType};
 
     fn name(value: &str) -> Name {
         let mut name = Name::from_utf8(value).unwrap();
@@ -171,6 +162,7 @@ mod tests {
     fn response(answer_count: usize) -> Arc<Message> {
         let owner = name("example.test.");
         let mut message = Message::response(1, OpCode::Query);
+        message.metadata.message_type = MessageType::Response;
         message.add_query(Query::query(owner.clone(), RecordType::A));
         for i in 0..answer_count {
             message.add_answer(Record::from_rdata(
@@ -182,8 +174,11 @@ mod tests {
         Arc::new(message)
     }
 
-    fn key() -> Query {
-        Query::query(name("example.test."), RecordType::A)
+    fn key() -> CacheKey {
+        CacheKey {
+            epoch: 0,
+            query: Query::query(name("example.test."), RecordType::A),
+        }
     }
 
     #[test]
@@ -223,6 +218,40 @@ mod tests {
             None,
         );
         assert!(cache.get(&key()).is_none());
+    }
+
+    #[test]
+    fn different_config_epochs_do_not_share_entries() {
+        let cache = Cache::new(CacheConfig::default());
+        cache.insert(
+            CacheKey {
+                epoch: 0,
+                query: Query::query(name("example.test."), RecordType::A),
+            },
+            response(1),
+            Duration::from_secs(60),
+            false,
+            Instant::now(),
+            name("example.test."),
+            true,
+            None,
+        );
+        assert!(
+            cache
+                .get(&CacheKey {
+                    epoch: 0,
+                    query: Query::query(name("example.test."), RecordType::A)
+                })
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(&CacheKey {
+                    epoch: 1,
+                    query: Query::query(name("example.test."), RecordType::A)
+                })
+                .is_none()
+        );
     }
 
     #[test]
@@ -267,7 +296,10 @@ mod tests {
     fn clear_releases_entries() {
         let cache = Cache::new(CacheConfig::default());
         for i in 0..10u32 {
-            let key = Query::query(name(&format!("{i}.test.")), RecordType::A);
+            let key = CacheKey {
+                epoch: 0,
+                query: Query::query(name(&format!("{i}.test.")), RecordType::A),
+            };
             cache.insert(
                 key,
                 response(1),
@@ -289,7 +321,10 @@ mod tests {
     fn periodic_sweep_reclaims_unread_expired_entries() {
         let cache = Cache::new(CacheConfig::default());
         for i in 0..10u32 {
-            let key = Query::query(name(&format!("expired-{i}.test.")), RecordType::A);
+            let key = CacheKey {
+                epoch: 0,
+                query: Query::query(name(&format!("expired-{i}.test.")), RecordType::A),
+            };
             cache.insert(
                 key,
                 response(1),
@@ -310,7 +345,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now() - Duration::from_secs(1);
 
         cache.insert(
-            Query::query(name("live.test."), RecordType::A),
+            CacheKey {
+                epoch: 0,
+                query: Query::query(name("live.test."), RecordType::A),
+            },
             response(1),
             Duration::from_secs(60),
             false,
@@ -320,12 +358,22 @@ mod tests {
             None,
         );
         assert_eq!(cache.len(), 1, "expired entries were not swept");
-        assert!(cache.get(&Query::query(name("live.test."), RecordType::A)).is_some());
+        assert!(
+            cache
+                .get(&CacheKey {
+                    epoch: 0,
+                    query: Query::query(name("live.test."), RecordType::A)
+                })
+                .is_some()
+        );
 
         // A read-only workload also triggers a due sweep. Add an unread
         // expired entry, then force the next `get` to sweep it.
         cache.insert(
-            Query::query(name("expired-unread.test."), RecordType::A),
+            CacheKey {
+                epoch: 0,
+                query: Query::query(name("expired-unread.test."), RecordType::A),
+            },
             response(1),
             Duration::from_millis(1),
             false,
@@ -339,7 +387,14 @@ mod tests {
             .next_sweep
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now() - Duration::from_secs(1);
-        assert!(cache.get(&Query::query(name("missing.test."), RecordType::A)).is_none());
+        assert!(
+            cache
+                .get(&CacheKey {
+                    epoch: 0,
+                    query: Query::query(name("missing.test."), RecordType::A)
+                })
+                .is_none()
+        );
         assert_eq!(cache.len(), 1, "get did not sweep the expired entry");
     }
 }

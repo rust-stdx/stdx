@@ -4,6 +4,16 @@
 use std::str::FromStr;
 use std::{collections::HashMap, net::IpAddr};
 
+/// Maximum size of a hosts file that will be read.
+#[cfg(all(feature = "system-config", unix))]
+const MAX_HOSTS_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of names accepted from one hosts file.
+#[cfg(any(feature = "system-config", feature = "fuzzing", test))]
+const MAX_HOSTS_ENTRIES: usize = 100_000;
+/// Maximum length of one hosts line.
+#[cfg(any(feature = "system-config", feature = "fuzzing", test))]
+const MAX_HOSTS_LINE: usize = 4096;
+
 /// A parsed hosts file.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hosts {
@@ -17,9 +27,9 @@ impl Hosts {
     pub(crate) fn from_system() -> Self {
         #[cfg(all(feature = "system-config", unix))]
         {
-            match std::fs::read("/etc/hosts") {
-                Ok(data) => Hosts::parse(&data),
-                Err(_) => Hosts::default(),
+            match read_capped("/etc/hosts", MAX_HOSTS_BYTES) {
+                Some(data) => Hosts::parse(&data),
+                None => Hosts::default(),
             }
         }
         #[cfg(not(all(feature = "system-config", unix)))]
@@ -36,6 +46,9 @@ impl Hosts {
         let mut entries: HashMap<String, Vec<IpAddr>> = HashMap::new();
 
         for line in text.lines() {
+            if line.len() > MAX_HOSTS_LINE {
+                continue;
+            }
             let line = line.split('#').next().unwrap_or_default().trim();
             if line.is_empty() {
                 continue;
@@ -50,6 +63,9 @@ impl Hosts {
             for name in fields {
                 let name = normalize(name);
                 if name.is_empty() {
+                    continue;
+                }
+                if entries.len() >= MAX_HOSTS_ENTRIES && !entries.contains_key(&name) {
                     continue;
                 }
                 let addresses = entries.entry(name).or_default();
@@ -73,17 +89,46 @@ impl Hosts {
     ///
     /// Names are matched case-insensitively with an optional trailing dot. The
     /// common already-lowercase form does not allocate.
-    pub(crate) fn lookup(&self, name: &str) -> Option<Vec<IpAddr>> {
+    pub(crate) fn lookup_into(&self, name: &str, addresses: &mut small_collections::SmallVec<IpAddr, 8>) -> bool {
         if self.entries.is_empty() {
-            return None;
+            return false;
         }
         let name = name.strip_suffix('.').unwrap_or(name);
-        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            self.entries.get(&name.to_ascii_lowercase()).cloned()
+        let entry = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.entries.get(&name.to_ascii_lowercase())
         } else {
-            self.entries.get(name).cloned()
-        }
+            self.entries.get(name)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        addresses.clear();
+        addresses.extend_from_slice(entry);
+        true
     }
+
+    /// Returns the addresses for `name`, if present.
+    ///
+    /// This convenience wrapper allocates; the resolver uses
+    /// [`Hosts::lookup_into`] instead.
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, name: &str) -> Option<Vec<IpAddr>> {
+        let mut addresses = small_collections::SmallVec::new();
+        self.lookup_into(name, &mut addresses).then(|| addresses.to_vec())
+    }
+}
+
+#[cfg(all(feature = "system-config", unix))]
+fn read_capped(path: &str, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > limit as u64 {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= limit).then_some(data)
 }
 
 #[cfg_attr(any(target_arch = "wasm32", not(feature = "system-config")), allow(dead_code))]
@@ -119,6 +164,14 @@ mod tests {
         assert!(hosts.lookup("example.test").is_some());
         assert!(hosts.lookup("EXAMPLE.TEST.").is_some());
         assert!(hosts.lookup("example.test..").is_none());
+    }
+
+    #[test]
+    fn ignores_overlong_lines() {
+        let mut data = vec![b'a'; MAX_HOSTS_LINE + 1];
+        data.extend_from_slice(b"\n192.0.2.1 host\n");
+        let hosts = Hosts::parse(&data);
+        assert_eq!(hosts.lookup("host"), Some(vec![IpAddr::from_str("192.0.2.1").unwrap()]));
     }
 
     #[test]

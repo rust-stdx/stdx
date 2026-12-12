@@ -13,18 +13,9 @@ use std::{
 
 use bytes::Bytes;
 use dns::{
-    BoxFuture, CacheConfig, DohEndpoint, DohResponse, DohTransport, Error, IpStrategy, NameServer, Resolver,
-    ResolverConfig, ResolverOptions,
-};
-use hickory_proto::{
-    op::{Message, OpCode, ResponseCode},
-    rr::{
-        Name, RData, Record, RecordType,
-        rdata::{
-            A, AAAA, CNAME, HTTPS, SVCB,
-            svcb::{Alpn, IpHint, SvcParamKey, SvcParamValue},
-        },
-    },
+    A, AAAA, Alpn, BoxFuture, CNAME, CacheConfig, DohEndpoint, DohResponse, DohTransport, Error, IpHint, IpStrategy,
+    Message, Name, NameServer, OpCode, RData, Record, RecordType, Resolver, ResolverConfig, ResolverOptions,
+    ResponseCode, SVCB, SvcParamKey, SvcParamValue,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -60,7 +51,7 @@ fn nxdomain_response(query: &Message) -> Message {
     response
 }
 
-fn question_matches(query: &Message, name: &str, record_type: hickory_proto::rr::RecordType) -> bool {
+fn question_matches(query: &Message, name: &str, record_type: RecordType) -> bool {
     query
         .queries
         .first()
@@ -195,6 +186,64 @@ async fn retries_over_tcp_when_udp_is_truncated() {
     tcp_server.abort();
 }
 
+#[tokio::test]
+async fn full_udp_datagrams_fall_back_to_tcp() {
+    let address = Ipv4Addr::new(192, 0, 2, 21);
+    let udp_count = Arc::new(AtomicUsize::new(0));
+    let tcp_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+
+    let tcp_server = serve_tcp(listener, address, tcp_count.clone()).await;
+    let udp_counter = udp_count.clone();
+    let udp_server = tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        if let Ok((_, peer)) = udp.recv_from(&mut buffer).await {
+            udp_counter.fetch_add(1, Ordering::SeqCst);
+            let _ = udp.send_to(&[0u8; 4096], peer).await;
+        }
+    });
+
+    let resolver = Resolver::with_options(udp_config(port), options());
+    let addresses = resolver.lookup_ip("example.test").await.unwrap();
+
+    assert_eq!(addresses, vec![IpAddr::V4(address)]);
+    assert_eq!(udp_count.load(Ordering::SeqCst), 1);
+    assert_eq!(tcp_count.load(Ordering::SeqCst), 1);
+
+    udp_server.abort();
+    tcp_server.abort();
+}
+
+#[tokio::test]
+async fn zero_length_tcp_responses_are_rejected_without_pooling() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_server = accepts.clone();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        accepts_server.fetch_add(1, Ordering::SeqCst);
+        let mut query = [0u8; 2];
+        let _ = stream.read_exact(&mut query).await;
+        let _ = stream.write_all(&[0, 0]).await;
+        let _ = stream.flush().await;
+    });
+
+    let mut name_server = NameServer::tcp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    name_server.port = port;
+    let resolver = Resolver::with_options(ResolverConfig::new(vec![name_server]), options());
+    let error = resolver.lookup_ip("example.test").await.unwrap_err();
+    assert!(matches!(error, Error::Decode(_) | Error::QuestionMismatch));
+
+    server.await.unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
 struct FakeDoh {
     count: Arc<AtomicUsize>,
     address: Ipv4Addr,
@@ -256,6 +305,100 @@ fn doh_resolver(responder: Responder, options: ResolverOptions) -> (Arc<AtomicUs
             responder,
         }));
     (count, resolver)
+}
+
+struct ConcurrencyDoh {
+    current: Arc<AtomicUsize>,
+    maximum: Arc<AtomicUsize>,
+    address: Ipv4Addr,
+}
+
+impl DohTransport for ConcurrencyDoh {
+    fn exchange<'a>(
+        &'a self,
+        _endpoint: &'a DohEndpoint<'a>,
+        query: &'a [u8],
+    ) -> BoxFuture<'a, Result<DohResponse, Error>> {
+        let current = self.current.clone();
+        let maximum = self.maximum.clone();
+        let address = self.address;
+        Box::pin(async move {
+            let query = Message::from_vec(query)?;
+            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            current.fetch_sub(1, Ordering::SeqCst);
+            Ok(DohResponse {
+                body: Bytes::from(response_for(&query, address, 60).to_vec()?),
+                age: None,
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transport_concurrency_is_bounded() {
+    let address = Ipv4Addr::new(192, 0, 2, 92);
+    let current = Arc::new(AtomicUsize::new(0));
+    let maximum = Arc::new(AtomicUsize::new(0));
+    let server = NameServer::https(IpAddr::V4(Ipv4Addr::LOCALHOST), "dns.example.test");
+    let mut options = options();
+    options.cache.enabled = false;
+    options.max_inflight = 2;
+    let resolver = Arc::new(
+        Resolver::with_options(ResolverConfig::new(vec![server]), options).with_doh_transport(Arc::new(
+            ConcurrencyDoh {
+                current,
+                maximum: maximum.clone(),
+                address,
+            },
+        )),
+    );
+
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        let resolver = resolver.clone();
+        tasks.push(tokio::spawn(async move { resolver.lookup_ip(&format!("host{i}.test")).await }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().unwrap(), vec![IpAddr::V4(address)]);
+    }
+    assert!(
+        maximum.load(Ordering::SeqCst) <= 2,
+        "observed {} concurrent exchanges",
+        maximum.load(Ordering::SeqCst)
+    );
+    assert!(maximum.load(Ordering::SeqCst) > 1, "the test did not exercise concurrency");
+}
+
+struct OversizedDoh;
+
+impl DohTransport for OversizedDoh {
+    fn exchange<'a>(
+        &'a self,
+        _endpoint: &'a DohEndpoint<'a>,
+        _query: &'a [u8],
+    ) -> BoxFuture<'a, Result<DohResponse, Error>> {
+        Box::pin(async move {
+            Ok(DohResponse {
+                body: Bytes::from(vec![0u8; 65_536]),
+                age: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn oversized_doh_bodies_are_rejected() {
+    let server = NameServer::https(IpAddr::V4(Ipv4Addr::LOCALHOST), "dns.example.test");
+    let resolver =
+        Resolver::with_options(ResolverConfig::new(vec![server]), options()).with_doh_transport(Arc::new(OversizedDoh));
+    assert!(matches!(
+        resolver.lookup_ip("example.test").await,
+        Err(Error::MessageTooLarge {
+            limit: 65_535
+        })
+    ));
 }
 
 struct SlowDoh {
@@ -538,10 +681,10 @@ async fn missing_doh_transport_is_an_error() {
 #[tokio::test]
 async fn follows_cname_chains() {
     let responder: Responder = Arc::new(|query| {
-        if question_matches(query, "example.test.", hickory_proto::rr::RecordType::A) {
+        if question_matches(query, "example.test.", RecordType::A) {
             let answer = Record::from_rdata(name("example.test."), 60, RData::CNAME(CNAME(name("alias.test."))));
             (response_with(query, vec![answer]), None)
-        } else if question_matches(query, "alias.test.", hickory_proto::rr::RecordType::A) {
+        } else if question_matches(query, "alias.test.", RecordType::A) {
             (response_for(query, Ipv4Addr::new(192, 0, 2, 50), 60), None)
         } else {
             (nxdomain_response(query), None)
@@ -557,14 +700,14 @@ async fn follows_cname_chains() {
 #[tokio::test]
 async fn lookup_https_follows_alias_mode() {
     let responder: Responder = Arc::new(|query| {
-        if question_matches(query, "example.test.", hickory_proto::rr::RecordType::HTTPS) {
+        if question_matches(query, "example.test.", RecordType::HTTPS) {
             let answer = Record::from_rdata(
                 name("example.test."),
                 60,
-                RData::HTTPS(HTTPS(SVCB::new(0, name("svc.example.test."), Vec::new()))),
+                RData::HTTPS(SVCB::new(0, name("svc.example.test."), Vec::new())),
             );
             (response_with(query, vec![answer]), None)
-        } else if question_matches(query, "svc.example.test.", hickory_proto::rr::RecordType::HTTPS) {
+        } else if question_matches(query, "svc.example.test.", RecordType::HTTPS) {
             let params = vec![
                 (
                     SvcParamKey::Alpn,
@@ -579,7 +722,7 @@ async fn lookup_https_follows_alias_mode() {
             let answer = Record::from_rdata(
                 name("svc.example.test."),
                 60,
-                RData::HTTPS(HTTPS(SVCB::new(1, name("svc.example.test."), params))),
+                RData::HTTPS(SVCB::new(1, name("svc.example.test."), params)),
             );
             (response_with(query, vec![answer]), None)
         } else {
@@ -949,7 +1092,7 @@ async fn https_alias_self_loop_and_long_chain_are_errors() {
         let answer = Record::from_rdata(
             query.queries[0].name.clone(),
             60,
-            RData::HTTPS(HTTPS(SVCB::new(0, name(next), Vec::new()))),
+            RData::HTTPS(SVCB::new(0, name(next), Vec::new())),
         );
         (response_with(query, vec![answer]), None)
     });
@@ -1048,7 +1191,7 @@ fn udp_lookup_allocations_are_bounded() {
     let (result, counters) =
         alloc_counter::measure(|| runtime.block_on(async { resolver.lookup_ip("alloc.udp.test").await }));
     assert_eq!(result.unwrap(), vec![IpAddr::V4(address)]);
-    assert!(counters.bytes < 32 * 1024, "UDP lookup allocated {} bytes", counters.bytes);
+    assert!(counters.bytes < 24 * 1024, "UDP lookup allocated {} bytes", counters.bytes);
     server.abort();
 }
 
@@ -1071,12 +1214,12 @@ fn cache_hit_allocations_are_bounded() {
         });
     });
     assert!(
-        counters.calls / ITERS <= 8,
+        counters.calls / ITERS <= 4,
         "cache hit made {} allocation calls",
         counters.calls / ITERS
     );
     assert!(
-        counters.bytes / ITERS < 2048,
+        counters.bytes / ITERS < 1024,
         "cache hit allocated {} bytes",
         counters.bytes / ITERS
     );
@@ -1114,4 +1257,64 @@ async fn oversized_responses_are_not_cached() {
         2,
         "a response estimated above max_entry_bytes must not be cached"
     );
+}
+
+#[test]
+fn hostile_header_counts_do_not_allocate() {
+    let mut bytes = vec![0u8; 12];
+    bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
+    bytes[6..8].copy_from_slice(&u16::MAX.to_be_bytes());
+    bytes[8..10].copy_from_slice(&u16::MAX.to_be_bytes());
+    bytes[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+    let (result, counters) = alloc_counter::measure(|| dns::Message::from_vec(&bytes));
+    assert!(result.is_err());
+    assert!(
+        counters.bytes < 64 * 1024,
+        "malicious header allocated {} bytes",
+        counters.bytes
+    );
+}
+
+#[test]
+fn parsing_and_dropping_does_not_leak() {
+    let mut message = Message::response(1, OpCode::Query);
+    message.add_query(dns::Query::query(name("example.test."), RecordType::A));
+    message.add_answer(Record::from_rdata(
+        name("example.test."),
+        60,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+    ));
+    let bytes = message.to_vec().unwrap();
+    let ((), counters) = alloc_counter::measure(|| {
+        let parsed = Message::from_vec(&bytes).unwrap();
+        drop(parsed);
+    });
+    assert_eq!(counters.live_bytes, 0, "parsed message leaked {} bytes", counters.live_bytes);
+}
+
+#[tokio::test]
+async fn zero_length_udp_datagrams_are_ignored() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let address = Ipv4Addr::new(192, 0, 2, 55);
+    let server = tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        let (len, peer) = socket.recv_from(&mut buffer).await.unwrap();
+        let query = Message::from_vec(&buffer[..len]).unwrap();
+        socket.send_to(&[], peer).await.unwrap();
+        let response = response_for(&query, address, 60).to_vec().unwrap();
+        socket.send_to(&response, peer).await.unwrap();
+    });
+
+    let mut name_server = NameServer::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    name_server.port = port;
+    let mut opts = options();
+    opts.cache.enabled = false;
+    let resolver = Resolver::with_options(ResolverConfig::new(vec![name_server]), opts);
+    let result = tokio::time::timeout(Duration::from_secs(2), resolver.lookup_ip("zero.test"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, vec![IpAddr::V4(address)]);
+    server.await.unwrap();
 }

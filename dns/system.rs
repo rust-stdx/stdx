@@ -15,12 +15,16 @@ const MAX_NAME_SERVERS: usize = 8;
 const MAX_SEARCH_DOMAINS: usize = 6;
 #[cfg(feature = "system-config")]
 const MAX_TIMEOUT_SECS: u64 = 30;
+#[cfg(feature = "system-config")]
+const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
+#[cfg(feature = "system-config")]
+const MAX_CONFIG_LINE_BYTES: usize = 4096;
 
 /// Returns the system resolver configuration, or Cloudflare when no usable
 /// configuration is available.
 pub fn system_config() -> (ResolverConfig, ResolverOptions) {
     #[cfg(feature = "system-config")]
-    if let Ok(data) = std::fs::read("/etc/resolv.conf") {
+    if let Some(data) = read_capped("/etc/resolv.conf", MAX_RESOLV_CONF_BYTES) {
         let (config, options) = parse_resolv_conf(&data);
         if config.name_servers.is_empty() {
             let mut fallback = ResolverConfig::cloudflare();
@@ -31,6 +35,19 @@ pub fn system_config() -> (ResolverConfig, ResolverOptions) {
     }
 
     (ResolverConfig::cloudflare(), ResolverOptions::default())
+}
+
+#[cfg(feature = "system-config")]
+fn read_capped(path: &str, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > limit as u64 {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= limit).then_some(data)
 }
 
 /// Parses `/etc/resolv.conf` contents.
@@ -49,6 +66,9 @@ pub(crate) fn parse_resolv_conf(data: &[u8]) -> (ResolverConfig, ResolverOptions
     for line in text.lines() {
         let line = line.split(['#', ';']).next().unwrap_or_default().trim();
         if line.is_empty() {
+            continue;
+        }
+        if line.len() > MAX_CONFIG_LINE_BYTES {
             continue;
         }
         let mut fields = line.split_whitespace();
@@ -242,6 +262,14 @@ mod tests {
     #[test]
     fn comments_and_inline_semicolons_are_ignored() {
         let (config, _) = parse_resolv_conf(b"# comment\n; another\nnameserver 192.0.2.53 ; trailing\n");
+        assert_eq!(config.name_servers.len(), 1);
+    }
+
+    #[test]
+    fn ignores_overlong_lines() {
+        let mut data = vec![b'a'; MAX_CONFIG_LINE_BYTES + 1];
+        data.extend_from_slice(b"\nnameserver 192.0.2.53\n");
+        let (config, _) = parse_resolv_conf(&data);
         assert_eq!(config.name_servers.len(), 1);
     }
 

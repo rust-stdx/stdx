@@ -197,9 +197,11 @@ pub struct CacheConfig {
     pub capacity: u64,
     /// Responses estimated to need more than this many bytes are not cached.
     ///
-    /// The default keeps the worst-case cache at roughly
-    /// `capacity * max_entry_bytes` while still caching ordinary responses.
-    /// Set to zero to disable caching of every response.
+    /// This is an estimate of the parsed message's heap footprint, not its
+    /// wire size; parsed records and names retain more memory than the bytes
+    /// they were decoded from. The default keeps the worst-case cache at
+    /// roughly `capacity * max_entry_bytes` while still caching ordinary
+    /// responses. Set to zero to disable caching of every response.
     pub max_entry_bytes: usize,
     /// Minimum TTL applied to positive responses.
     pub positive_min_ttl: Duration,
@@ -249,6 +251,13 @@ pub struct ResolverOptions {
     pub ip_strategy: IpStrategy,
     /// Cache configuration.
     pub cache: CacheConfig,
+    /// Maximum number of transport exchanges in flight at once.
+    ///
+    /// This bounds sockets and per-query memory when many distinct names are
+    /// resolved concurrently. Values are clamped to `1..=65536`; the default is
+    /// 1024. The limit applies to individual exchanges, not to whole logical
+    /// lookups, so a lookup that queries A and AAAA uses up to two permits.
+    pub max_inflight: usize,
 }
 
 impl Default for ResolverOptions {
@@ -262,6 +271,7 @@ impl Default for ResolverOptions {
             recursion_desired: true,
             ip_strategy: IpStrategy::Ipv4AndIpv6,
             cache: CacheConfig::default(),
+            max_inflight: 1024,
         }
     }
 }

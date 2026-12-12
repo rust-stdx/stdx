@@ -10,10 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hickory_proto::{
-    op::{Message, Query},
-    rr::{Name, RecordType},
-};
 use singleflight::Group;
 use small_collections::SmallVec;
 use tokio::time::timeout;
@@ -22,7 +18,7 @@ use tokio::time::timeout;
 use crate::transport::{TcpPool, tcp_exchange, udp_exchange};
 use crate::{
     Error,
-    cache::Cache,
+    cache::{Cache, CacheKey},
     config::{IpStrategy, NameServer, NameServerProtocol, ResolverConfig, ResolverOptions},
     hosts::Hosts,
     https::HttpsRecord,
@@ -32,6 +28,7 @@ use crate::{
     },
     system::system_config,
     transport::{DohEndpoint, DohTransport},
+    wire::{Message, Name, Query, RecordType, ResponseCode},
 };
 
 const MAX_MESSAGE: usize = 65_535;
@@ -47,15 +44,22 @@ const MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CACHE_CAPACITY: u64 = 1_000_000;
 const MAX_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_INFLIGHT: usize = 65_536;
 const IP_FAMILY_GRACE: Duration = Duration::from_millis(50);
 const SERVER_BACKOFF: Duration = Duration::from_secs(5);
 #[cfg(all(feature = "system-config", not(target_arch = "wasm32")))]
 const SYSTEM_CONFIG_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(all(feature = "system-config", not(target_arch = "wasm32")))]
+const MAX_RESOLV_CONF_BYTES: u64 = 64 * 1024;
+#[cfg(all(feature = "system-config", not(target_arch = "wasm32")))]
+const MAX_HOSTS_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The immutable part of a resolver's configuration.
 struct ResolverSettings {
     config: ResolverConfig,
     options: ResolverOptions,
+    /// Configuration generation, used in cache and in-flight keys.
+    epoch: u64,
 }
 
 /// A small asynchronous DNS stub resolver.
@@ -90,7 +94,8 @@ pub struct Resolver {
     #[cfg(not(target_arch = "wasm32"))]
     tcp: TcpPool,
     health: Mutex<HashMap<SocketAddr, Instant>>,
-    inflight: Group<Query, Result<Lookup, Arc<Error>>>,
+    inflight: Group<CacheKey, Result<Lookup, Arc<Error>>>,
+    exchange_limit: tokio::sync::Semaphore,
 }
 
 impl Resolver {
@@ -105,9 +110,10 @@ impl Resolver {
     /// Creates a resolver with explicit options.
     ///
     /// The configuration is normalized in place: at most eight name servers,
-    /// six search domains, `attempts` in `1..=10`, `ndots` at most 15, and
-    /// bounded timeouts and cache sizes. Use [`Resolver::try_with_options`] to
-    /// reject values outside those limits instead.
+    /// six search domains, `attempts` in `1..=10`, `ndots` at most 15,
+    /// `max_inflight` in `1..=65536`, and bounded timeouts and cache sizes.
+    /// Use [`Resolver::try_with_options`] to reject values outside those
+    /// limits instead.
     pub fn with_options(config: ResolverConfig, options: ResolverOptions) -> Self {
         let (config, options) = normalize_config(config, options);
         Resolver::assemble(config, options, None, None)
@@ -159,6 +165,7 @@ impl Resolver {
     ) -> Self {
         let _ = &system;
         let _ = timeout_override;
+        let max_inflight = options.max_inflight;
         let cache = options.cache.enabled.then(|| Cache::new(options.cache.clone()));
         let hosts = Arc::new(Hosts::from_system());
 
@@ -169,6 +176,7 @@ impl Resolver {
             settings: RwLock::new(Arc::new(ResolverSettings {
                 config,
                 options,
+                epoch: 0,
             })),
             hosts: RwLock::new(hosts),
             #[cfg(feature = "system-config")]
@@ -184,6 +192,7 @@ impl Resolver {
             tcp: TcpPool::new(),
             health: Mutex::new(HashMap::new()),
             inflight: Group::new(),
+            exchange_limit: tokio::sync::Semaphore::new(max_inflight),
         }
     }
 
@@ -284,11 +293,12 @@ impl Resolver {
                 .map(|name| Cow::Owned(name.to_utf8()))
                 .unwrap_or(Cow::Borrowed(host))
         };
-        if let Some(addresses) = hosts.lookup(&hosts_name) {
-            let mut addresses = filter_strategy(addresses, settings.options.ip_strategy);
+        let mut addresses: SmallVec<IpAddr, 8> = SmallVec::new();
+        if hosts.lookup_into(&hosts_name, &mut addresses) {
+            filter_strategy(&mut addresses, settings.options.ip_strategy);
             addresses.truncate(MAX_ADDRESSES);
             if !addresses.is_empty() {
-                return Ok(addresses);
+                return Ok(addresses.as_slice().to_vec());
             }
         }
         if is_localhost(host) {
@@ -498,7 +508,10 @@ impl Resolver {
         record_type: RecordType,
         settings: &ResolverSettings,
     ) -> Result<Lookup, Error> {
-        let key = Query::query(name.clone(), record_type);
+        let key = CacheKey {
+            epoch: settings.epoch,
+            query: Query::query(name.clone(), record_type),
+        };
         if let Some(cache) = &self.cache
             && let Some(lookup) = cache.get(&key)
         {
@@ -527,7 +540,7 @@ impl Resolver {
         &self,
         name: &Name,
         record_type: RecordType,
-        key: Query,
+        key: CacheKey,
         settings: &ResolverSettings,
     ) -> Result<Lookup, Arc<Error>> {
         if settings.config.name_servers.is_empty() {
@@ -542,8 +555,8 @@ impl Resolver {
                     Ok((message, age)) => {
                         self.mark_healthy(server.socket_addr());
                         let negative = match message.metadata.response_code {
-                            hickory_proto::op::ResponseCode::NoError => message.answers.is_empty(),
-                            hickory_proto::op::ResponseCode::NXDomain => true,
+                            ResponseCode::NoError => message.answers.is_empty(),
+                            ResponseCode::NXDomain => true,
                             code => {
                                 last_error = Some(Error::Response {
                                     code: code.to_string(),
@@ -554,7 +567,7 @@ impl Resolver {
 
                         let chain = follow_chain(&message, name, record_type);
                         let ttl = if negative {
-                            negative_ttl(&message).unwrap_or(Duration::ZERO)
+                            negative_ttl(&message, name).unwrap_or(Duration::ZERO)
                         } else {
                             chain.ttl.unwrap_or(Duration::ZERO)
                         };
@@ -585,7 +598,9 @@ impl Resolver {
                         });
                     }
                     Err(error) => {
-                        self.mark_unhealthy(server.socket_addr());
+                        if error.is_transport() {
+                            self.mark_unhealthy(server.socket_addr());
+                        }
                         last_error = Some(error);
                     }
                 }
@@ -602,18 +617,28 @@ impl Resolver {
         record_type: RecordType,
         options: &ResolverOptions,
     ) -> Result<(Message, Option<Duration>), Error> {
+        let _permit = self
+            .exchange_limit
+            .acquire()
+            .await
+            .map_err(|_| Error::Io(std::io::Error::other("resolver is shutting down")))?;
         let address = server.socket_addr();
         match &server.protocol {
             NameServerProtocol::Udp => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let (id, query) = build_query(name, record_type, options, false)?;
-                    let response = timeout(options.timeout, udp_exchange(address, &query))
-                        .await
-                        .map_err(|_| Error::Timeout)??;
-                    let message = validate_response(&response, id, name, record_type, MAX_MESSAGE)?;
-                    if !message.metadata.truncation {
-                        return Ok((message, None));
+                    let response = timeout(options.timeout, udp_exchange(address, &query)).await;
+                    match response {
+                        Ok(Ok(response)) => {
+                            let message = validate_response(&response, id, name, record_type, MAX_MESSAGE)?;
+                            if !message.metadata.truncation {
+                                return Ok((message, None));
+                            }
+                        }
+                        Ok(Err(Error::Truncated)) => {}
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => return Err(Error::Timeout),
                     }
 
                     let (id, query) = build_query(name, record_type, options, false)?;
@@ -625,7 +650,7 @@ impl Resolver {
                         return Err(Error::Truncated);
                     }
                     if let Some(stream) = stream {
-                        self.tcp.put(address, stream);
+                        self.tcp.put(address, stream, response);
                     }
                     return Ok((message, None));
                 }
@@ -650,7 +675,7 @@ impl Resolver {
                         return Err(Error::Truncated);
                     }
                     if let Some(stream) = stream {
-                        self.tcp.put(address, stream);
+                        self.tcp.put(address, stream, response);
                     }
                     return Ok((message, None));
                 }
@@ -674,6 +699,7 @@ impl Resolver {
                     path: &doh.path,
                     protocol: doh.protocol,
                 };
+                endpoint.validate()?;
                 let response = timeout(options.timeout, transport.exchange(&endpoint, &query))
                     .await
                     .map_err(|_| Error::Timeout)??;
@@ -755,11 +781,21 @@ impl Resolver {
             }
         }
 
+        let too_large = tokio::fs::metadata(&system.path)
+            .await
+            .ok()
+            .is_some_and(|metadata| metadata.len() > MAX_RESOLV_CONF_BYTES);
+        if too_large {
+            return;
+        }
         let Ok(data) = tokio::fs::read(&system.path).await else {
             // Do not record the new mtime: a transient read failure must be
             // retried on the next interval.
             return;
         };
+        if data.len() > MAX_RESOLV_CONF_BYTES as usize {
+            return;
+        }
 
         {
             let mut state = system.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -775,10 +811,20 @@ impl Resolver {
         if let Some(timeout) = system.timeout_override {
             options.timeout = timeout;
         }
+        let current = self
+            .settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        // `max_inflight` is not part of resolv.conf; preserve the configured
+        // value across a refresh.
+        options.max_inflight = current.options.max_inflight;
         let (config, options) = normalize_config(config, options);
+        let epoch = current.epoch.wrapping_add(1);
         *self.settings.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(ResolverSettings {
             config,
             options,
+            epoch,
         });
         self.health
             .lock()
@@ -818,9 +864,19 @@ impl Resolver {
             }
         }
 
+        let too_large = tokio::fs::metadata(&system.path)
+            .await
+            .ok()
+            .is_some_and(|metadata| metadata.len() > MAX_HOSTS_BYTES);
+        if too_large {
+            return;
+        }
         let Ok(data) = tokio::fs::read(&system.path).await else {
             return;
         };
+        if data.len() > MAX_HOSTS_BYTES as usize {
+            return;
+        }
         {
             let mut state = system.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.last_modified = modified;
@@ -958,6 +1014,9 @@ fn validate_config(config: &ResolverConfig, options: &ResolverOptions) -> Result
     if options.ndots > 15 {
         return Err(Error::Config("ndots must be between 0 and 15".to_owned()));
     }
+    if options.max_inflight == 0 || options.max_inflight > MAX_INFLIGHT {
+        return Err(Error::Config(format!("max_inflight must be between 1 and {MAX_INFLIGHT}")));
+    }
     if options.timeout.is_zero() || options.timeout > MAX_TIMEOUT {
         return Err(Error::Config(format!(
             "timeout must be between 1 ms and {} seconds",
@@ -995,6 +1054,7 @@ fn normalize_config(mut config: ResolverConfig, mut options: ResolverOptions) ->
 
     options.attempts = options.attempts.clamp(1, 10);
     options.ndots = options.ndots.min(15);
+    options.max_inflight = options.max_inflight.clamp(1, MAX_INFLIGHT);
     if options.timeout.is_zero() {
         options.timeout = Duration::from_millis(1);
     } else if options.timeout > MAX_TIMEOUT {
@@ -1030,6 +1090,15 @@ fn validate_host(host: &str) -> Result<(), Error> {
         return Err(Error::InvalidName {
             name: error_name(host),
             reason: format!("name exceeds {MAX_HOST_LEN} bytes"),
+        });
+    }
+    if host
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || matches!(byte, b' ' | b'\t'))
+    {
+        return Err(Error::InvalidName {
+            name: error_name(host),
+            reason: "name contains a control or whitespace character".to_owned(),
         });
     }
     Ok(())
@@ -1073,13 +1142,16 @@ fn collect_result(
     }
 }
 
-fn filter_strategy(mut addresses: Vec<IpAddr>, strategy: IpStrategy) -> Vec<IpAddr> {
+fn filter_strategy(addresses: &mut SmallVec<IpAddr, 8>, strategy: IpStrategy) {
     match strategy {
         IpStrategy::Ipv4AndIpv6 => {}
-        IpStrategy::Ipv4Only => addresses.retain(IpAddr::is_ipv4),
-        IpStrategy::Ipv6Only => addresses.retain(IpAddr::is_ipv6),
+        IpStrategy::Ipv4Only => {
+            addresses.retain(IpAddr::is_ipv4);
+        }
+        IpStrategy::Ipv6Only => {
+            addresses.retain(IpAddr::is_ipv6);
+        }
     }
-    addresses
 }
 
 fn is_localhost(host: &str) -> bool {
@@ -1178,6 +1250,24 @@ mod tests {
             Resolver::try_with_options(ResolverConfig::default(), options),
             Err(Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn max_inflight_is_validated_and_normalized() {
+        let options = ResolverOptions {
+            max_inflight: 0,
+            ..ResolverOptions::default()
+        };
+        assert!(matches!(
+            Resolver::try_with_options(ResolverConfig::default(), options),
+            Err(Error::Config(_))
+        ));
+        let options = ResolverOptions {
+            max_inflight: usize::MAX,
+            ..ResolverOptions::default()
+        };
+        let (_config, options) = normalize_config(ResolverConfig::default(), options);
+        assert_eq!(options.max_inflight, MAX_INFLIGHT);
     }
 
     #[test]

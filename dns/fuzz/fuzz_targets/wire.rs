@@ -5,6 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = dns::__fuzz_message(data);
     for (name, record_type) in [
         ("example.test.", dns::RecordType::A),
         ("example.test.", dns::RecordType::AAAA),

@@ -19,10 +19,17 @@ use crate::Error;
 const MAX_MESSAGE: usize = 65_535;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_SERVER: usize = 4;
+/// Largest response buffer retained with an idle connection.
+///
+/// Larger responses are still pooled as connections, but their buffers are
+/// dropped so an attacker cannot make idle connections retain hundreds of
+/// kilobytes each.
+const MAX_IDLE_BUFFER: usize = 8 * 1024;
 
 struct Idle {
     stream: TcpStream,
     since: Instant,
+    buffer: Vec<u8>,
 }
 
 /// A small pool of idle DNS-over-TCP connections.
@@ -37,7 +44,7 @@ impl TcpPool {
         }
     }
 
-    fn take(&self, server: SocketAddr) -> Option<TcpStream> {
+    fn take(&self, server: SocketAddr) -> Option<(TcpStream, Vec<u8>)> {
         let now = Instant::now();
         let mut stale = Vec::new();
         let taken = {
@@ -46,10 +53,10 @@ impl TcpPool {
             if let Some(entries) = idle.get_mut(&server) {
                 while let Some(entry) = entries.pop() {
                     if now.saturating_duration_since(entry.since) <= IDLE_TIMEOUT {
-                        taken = Some(entry.stream);
+                        taken = Some((entry.stream, entry.buffer));
                         break;
                     }
-                    stale.push(entry.stream);
+                    stale.push(entry);
                 }
                 if entries.is_empty() {
                     idle.remove(&server);
@@ -63,13 +70,17 @@ impl TcpPool {
         taken
     }
 
-    pub(crate) fn put(&self, server: SocketAddr, stream: TcpStream) {
+    pub(crate) fn put(&self, server: SocketAddr, stream: TcpStream, mut buffer: Vec<u8>) {
+        if buffer.capacity() > MAX_IDLE_BUFFER {
+            buffer = Vec::new();
+        }
         let mut idle = self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let entries = idle.entry(server).or_default();
         if entries.len() < MAX_IDLE_PER_SERVER {
             entries.push(Idle {
                 stream,
                 since: Instant::now(),
+                buffer,
             });
         }
     }
@@ -105,13 +116,13 @@ pub(crate) async fn exchange(
     // first attempt may use the pool; the retry always opens a fresh connection
     // so two stale pooled streams cannot fail one lookup.
     for attempt in 0..2 {
-        let mut stream = match if attempt == 0 { pool.take(server) } else { None } {
-            Some(stream) => stream,
-            None => connect(server).await?,
+        let (mut stream, mut buffer) = match if attempt == 0 { pool.take(server) } else { None } {
+            Some(pair) => pair,
+            None => (connect(server).await?, Vec::new()),
         };
-        match round_trip(&mut stream, len, query).await {
-            Ok((response, reusable)) => {
-                return Ok((response, reusable.then_some(stream)));
+        match round_trip(&mut stream, &mut buffer, len, query).await {
+            Ok(reusable) => {
+                return Ok((buffer, reusable.then_some(stream)));
             }
             Err(error) => last_error = Some(error),
         }
@@ -129,7 +140,7 @@ async fn connect(server: SocketAddr) -> Result<TcpStream, Error> {
     Ok(stream)
 }
 
-async fn round_trip(stream: &mut TcpStream, len: u16, query: &[u8]) -> io::Result<(Vec<u8>, bool)> {
+async fn round_trip(stream: &mut TcpStream, buffer: &mut Vec<u8>, len: u16, query: &[u8]) -> io::Result<bool> {
     set_quickack(stream);
     // Coalesce the length prefix and body into one write to avoid an extra
     // small packet and syscall.
@@ -143,8 +154,8 @@ async fn round_trip(stream: &mut TcpStream, len: u16, query: &[u8]) -> io::Resul
     if len > MAX_MESSAGE {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS-over-TCP response is too large"));
     }
-    let mut response = vec![0u8; len];
-    stream.read_exact(&mut response).await?;
+    buffer.resize(len, 0);
+    stream.read_exact(&mut buffer[..len]).await?;
 
     // A server must send exactly one response for one query on a connection we
     // reuse. If more bytes are already available, the stream is desynchronized;
@@ -162,7 +173,7 @@ async fn round_trip(stream: &mut TcpStream, len: u16, query: &[u8]) -> io::Resul
         Err(_) => false,
     };
 
-    Ok((response, reusable))
+    Ok(reusable)
 }
 
 /// Ask Linux to ACK response segments immediately. This avoids the classic
@@ -210,7 +221,8 @@ mod tests {
         });
 
         let mut stream = TcpStream::connect(address).await.unwrap();
-        let error = round_trip(&mut stream, 1, &[0]).await.unwrap_err();
+        let mut buffer = Vec::new();
+        let error = round_trip(&mut stream, &mut buffer, 1, &[0]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         server.await.unwrap();
     }
@@ -229,8 +241,9 @@ mod tests {
         });
 
         let mut stream = TcpStream::connect(address).await.unwrap();
-        let (response, reusable) = round_trip(&mut stream, 1, &[0]).await.unwrap();
-        assert!(response.is_empty());
+        let mut buffer = Vec::new();
+        let reusable = round_trip(&mut stream, &mut buffer, 1, &[0]).await.unwrap();
+        assert!(buffer.is_empty());
         assert!(!reusable);
         server.await.unwrap();
     }

@@ -1,7 +1,7 @@
 [package]
 name = "dns"
 version = "0.1.0"
-description = "A small async DNS stub resolver with UDP, TCP, and pluggable DNS-over-HTTPS transports."
+description = "Async DNS stub resolver with strict wire parsing/encoding, UDP/TCP, and DNS-over-HTTPS transports."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -26,7 +26,8 @@ singleflight = { path = "../singleflight" }
 thiserror = { path = "../thiserror" }
 
 bytes = { workspace = true }
-hickory-proto = { workspace = true, features = ["std"] }
+getrandom = { workspace = true }
+idna = { workspace = true, features = ["std", "compiled_data"] }
 
 [dev-dependencies]
 alloc_counter = { path = "../alloc_counter" }
@@ -40,9 +41,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
-# `rand` (through `hickory-proto`) reaches the `getrandom` crate
-# transitively. On `wasm32-unknown-unknown` it does not select a randomness
-# backend on its own: `getrandom` needs its JavaScript backend for `rand`.
+# `getrandom` needs its JavaScript backend on `wasm32-unknown-unknown` to
+# generate unpredictable query identifiers.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 

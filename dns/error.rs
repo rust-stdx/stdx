@@ -1,6 +1,6 @@
 //! Errors returned by the DNS resolver.
 
-use hickory_proto::ProtoError;
+use crate::wire::{DecodeError, EncodeError};
 
 /// An error produced while resolving a DNS name.
 #[derive(Debug, thiserror::Error)]
@@ -8,12 +8,12 @@ pub enum Error {
     /// The network operation failed.
     #[error("DNS I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// A DNS message could not be encoded or decoded.
-    #[error("DNS protocol error: {0}")]
-    Proto(#[from] ProtoError),
     /// A DNS message could not be decoded.
     #[error("DNS decode error: {0}")]
-    Decode(#[from] hickory_proto::serialize::binary::DecodeError),
+    Decode(#[from] DecodeError),
+    /// A DNS message could not be encoded.
+    #[error("DNS encode error: {0}")]
+    Encode(#[from] EncodeError),
     /// The query exceeded its per-server timeout.
     #[error("DNS query timed out")]
     Timeout,
@@ -65,10 +65,21 @@ pub enum Error {
     /// The resolver configuration is invalid.
     #[error("DNS configuration error: {0}")]
     Config(String),
+    /// The operating system random number generator failed.
+    #[error("DNS random number generator failed: {0}")]
+    Random(String),
     /// An error shared with another waiter in a deduplicated lookup.
     ///
     /// Match the inner error if you need a specific variant; the outer variant
     /// only indicates that other callers are observing the same allocation.
     #[error("{0}")]
     Shared(std::sync::Arc<Error>),
+}
+
+impl Error {
+    /// Returns whether this error indicates that the server did not produce a
+    /// usable response, as opposed to a valid response carrying an error.
+    pub(crate) fn is_transport(&self) -> bool {
+        matches!(self, Error::Io(_) | Error::Timeout)
+    }
 }
