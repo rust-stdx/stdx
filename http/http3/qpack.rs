@@ -13,9 +13,10 @@
 //! literals. This avoids section-acknowledgement tracking on the request path
 //! and the compression-oracle surface of a shared request table.
 
-use std::{borrow::Cow, collections::VecDeque};
+use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use small_collections::SmallVec;
 
 use crate::{
     http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
@@ -226,17 +227,18 @@ impl QpackEncoder {
                 continue;
             }
             if let Some(index) = static_name_match(name) {
-                // Literal with static name reference, never-indexed.
-                encode_integer(&mut out, index as u64, 4, 0x50);
+                // Literal with static name reference, never-indexed (N=1).
+                encode_integer(&mut out, index as u64, 4, 0x70);
                 encode_string(&mut out, value);
                 continue;
             }
             // Literal with literal name.
             let length = name.len() as u64;
             if length < 7 {
-                out.put_u8(0x20 | length as u8);
+                // Literal name, never-indexed (N=1), no Huffman.
+                out.put_u8(0x30 | length as u8);
             } else {
-                out.put_u8(0x20 | 0x07);
+                out.put_u8(0x37);
                 let mut rest = length - 7;
                 while rest >= 128 {
                     out.put_u8((rest & 0x7f) as u8 | 0x80);
@@ -409,20 +411,10 @@ impl QpackDecoder {
     /// [`QpackError::EncoderStream`] for an invalid instruction; the caller
     /// must close the connection with `QPACK_ENCODER_STREAM_ERROR`.
     pub fn feed_encoder_stream(&mut self, data: &[u8]) -> Result<(), QpackError> {
-        if self.table.max_capacity == 0 {
-            if data.is_empty() {
-                return Ok(());
-            }
-            return Err(QpackError::EncoderStream("encoder data with a zero table capacity"));
-        }
-        let limit = self.table.max_capacity.saturating_add(128);
-        if data.len() > limit || self.encoder_buffer.len().saturating_add(data.len()) > limit {
-            return Err(QpackError::EncoderStream("encoder instruction exceeds the table capacity"));
-        }
+        let limit = self.table.max_capacity.max(4096).saturating_add(128);
         self.encoder_buffer.extend_from_slice(data);
-        if self.encoder_buffer.len() > limit {
-            return Err(QpackError::EncoderStream("encoder instruction exceeds the table capacity"));
-        }
+        // Parse complete instructions before enforcing the bound so a valid
+        // batch of small inserts is not mistaken for one oversized instruction.
         loop {
             let parsed = parse_encoder_instruction(&mut self.table, &self.encoder_buffer)?;
             let Some(parsed) = parsed else {
@@ -430,6 +422,9 @@ impl QpackDecoder {
             };
             self.encoder_buffer.advance(parsed.consumed);
             self.pending_increment = self.pending_increment.saturating_add(parsed.inserted);
+        }
+        if self.encoder_buffer.len() > limit {
+            return Err(QpackError::EncoderStream("encoder instruction exceeds the table capacity"));
         }
         if self.pending_increment > 0 {
             let increment = self.pending_increment;
@@ -625,7 +620,7 @@ impl QpackDecoder {
             method,
             scheme,
             authority,
-            path: path.ok_or(QpackError::InvalidHeader)?,
+            path: path.unwrap_or_else(|| "/".into()),
             protocol,
             headers,
         })
@@ -641,7 +636,7 @@ impl QpackDecoder {
         }
     }
 
-    fn decode_fields(&mut self, block: &[u8]) -> Result<(Vec<(Cow<'static, [u8]>, Bytes)>, u64), QpackError> {
+    fn decode_fields(&mut self, block: &[u8]) -> Result<(SmallVec<(Bytes, Bytes), 16>, u64), QpackError> {
         let mut pos = 0usize;
         let (encoded_insert_count, consumed) = decode_integer(block, pos, 8)?;
         pos += consumed;
@@ -672,7 +667,7 @@ impl QpackDecoder {
         };
 
         let mut size = 0usize;
-        let mut fields = Vec::with_capacity(self.max_fields.min(16));
+        let mut fields: SmallVec<(Bytes, Bytes), 16> = SmallVec::new();
         while pos < block.len() {
             let first = block[pos];
             let (name, value, consumed) = if first & 0x80 != 0 {
@@ -680,40 +675,43 @@ impl QpackDecoder {
                 let (index, consumed) = decode_integer(block, pos, 6)?;
                 if static_table {
                     let (name, value) = static_entry(index)?;
-                    (Cow::Borrowed(name.as_bytes()), Bytes::from_static(value.as_bytes()), consumed)
+                    (
+                        Bytes::from_static(name.as_bytes()),
+                        Bytes::from_static(value.as_bytes()),
+                        consumed,
+                    )
                 } else {
                     let entry = self.dynamic_entry(index, base, required_insert_count)?;
-                    (Cow::Owned(entry.name.to_vec()), entry.value.clone(), consumed)
+                    (entry.name.clone(), entry.value.clone(), consumed)
                 }
             } else if first & 0x40 != 0 {
                 let static_table = first & 0x10 != 0;
                 let (index, consumed) = decode_integer(block, pos, 4)?;
                 let name = if static_table {
-                    Cow::Borrowed(static_entry(index)?.0.as_bytes())
+                    Bytes::from_static(static_entry(index)?.0.as_bytes())
                 } else {
-                    Cow::Owned(self.dynamic_entry(index, base, required_insert_count)?.name.to_vec())
+                    self.dynamic_entry(index, base, required_insert_count)?.name.clone()
                 };
                 let (value, value_len) = decode_string_at(block, pos + consumed, self.remaining(size))?;
                 (name, value, consumed + value_len)
             } else if first & 0x20 != 0 {
                 let (name, name_len) = decode_string_prefixed(block, pos, 3, self.remaining(size))?;
                 let (value, value_len) = decode_string_at(block, pos + name_len, self.remaining(size))?;
-                (Cow::Owned(name), value, name_len + value_len)
+                (Bytes::from(name), value, name_len + value_len)
             } else if first & 0x10 != 0 {
                 // Indexed field line with post-Base index.
                 let (index, consumed) = decode_integer(block, pos, 4)?;
                 let absolute = base.checked_add(index).ok_or(QpackError::InvalidIndex)?;
                 let entry = self.dynamic_entry_absolute(absolute, required_insert_count)?;
-                (Cow::Owned(entry.name.to_vec()), entry.value.clone(), consumed)
+                (entry.name.clone(), entry.value.clone(), consumed)
             } else {
                 // Literal field line with post-Base name reference.
                 let (index, consumed) = decode_integer(block, pos, 3)?;
                 let absolute = base.checked_add(index).ok_or(QpackError::InvalidIndex)?;
-                let name = Cow::Owned(
-                    self.dynamic_entry_absolute(absolute, required_insert_count)?
-                        .name
-                        .to_vec(),
-                );
+                let name = self
+                    .dynamic_entry_absolute(absolute, required_insert_count)?
+                    .name
+                    .clone();
                 let (value, value_len) = decode_string_at(block, pos + consumed, self.remaining(size))?;
                 (name, value, consumed + value_len)
             };
@@ -904,7 +902,12 @@ fn try_decode_string_at(
     }
     let raw = &data[start..end];
     let value = if huffman_encoded {
-        huffman::decode(raw, max_output).map_err(|_| QpackError::Huffman)?
+        huffman::decode(raw, max_output).map_err(|error| match error {
+            huffman::HuffmanError::TooLarge => QpackError::HeaderTooLarge {
+                limit: max_output,
+            },
+            huffman::HuffmanError::Invalid => QpackError::Huffman,
+        })?
     } else {
         raw.to_vec()
     };
@@ -942,24 +945,21 @@ fn try_decode_integer(data: &[u8], pos: usize, prefix_bits: u32) -> Result<Optio
     Ok(Some((value, cursor - pos)))
 }
 
-fn header_name(name: Cow<'static, [u8]>) -> Result<HeaderName, QpackError> {
-    match name {
-        Cow::Borrowed(bytes) => {
-            let name = std::str::from_utf8(bytes).expect("static QPACK names are ASCII");
-            Ok(HeaderName::from_static(name))
-        }
-        Cow::Owned(bytes) => HeaderName::from_bytes(&bytes).map_err(|_| QpackError::InvalidHeader),
-    }
+fn header_name(name: Bytes) -> Result<HeaderName, QpackError> {
+    HeaderName::from_maybe_shared(name).map_err(|_| QpackError::InvalidHeader)
 }
 
-fn validate_header(name: &[u8], value: &[u8], forbidden: fn(&[u8]) -> bool) -> Result<(), QpackError> {
+fn validate_header(name: &[u8], value: &[u8], forbidden: fn(&[u8], &[u8]) -> bool) -> Result<(), QpackError> {
     if name.is_empty() || name.iter().any(|byte| byte.is_ascii_uppercase()) || !is_valid_name(name) {
         return Err(QpackError::InvalidHeader);
     }
-    if forbidden(name) {
+    if forbidden(name, value) {
         return Err(QpackError::InvalidHeader);
     }
-    if HeaderValue::from_bytes(value).is_err() {
+    if value.first().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || value.last().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || HeaderValue::from_bytes(value).is_err()
+    {
         return Err(QpackError::InvalidHeader);
     }
     Ok(())
@@ -1035,18 +1035,18 @@ fn is_valid_name(name: &[u8]) -> bool {
     })
 }
 
-fn is_forbidden_response_header(name: &[u8]) -> bool {
+fn is_forbidden_response_header(name: &[u8], _value: &[u8]) -> bool {
     matches!(
         name,
         b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"te"
     )
 }
 
-fn is_forbidden_request_header(name: &[u8]) -> bool {
+fn is_forbidden_request_header(name: &[u8], value: &[u8]) -> bool {
     matches!(
         name,
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"te"
-    )
+        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
+    ) || (name == b"te" && !value.eq_ignore_ascii_case(b"trailers"))
 }
 
 fn static_full_match(name: &[u8], value: &[u8]) -> Option<usize> {
@@ -1405,7 +1405,9 @@ mod tests {
     #[test]
     fn stateless_decoder_rejects_dynamic_state() {
         let mut decoder = QpackDecoder::with_table_capacity(64 * 1024, 128, 0);
-        assert!(decoder.feed_encoder_stream(&[0x20]).is_err());
+        // A capacity update to zero is valid; an insert with zero capacity is not.
+        assert!(decoder.feed_encoder_stream(&[0x20]).is_ok());
+        assert!(decoder.feed_encoder_stream(&[0x40, 0x01, b'x', 0x01, b'y']).is_err());
         let block = [0x01, 0x00, 0x88];
         assert!(matches!(
             decoder.decode_response(&block),
@@ -1503,6 +1505,38 @@ mod tests {
         assert_eq!(fields[0].0.as_ref(), b":authority");
         assert_eq!(&fields[0].1[..], b"x");
     }
+    #[test]
+    fn request_te_trailers_is_allowed() {
+        let block = QpackEncoder::new().encode(&[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/svc"),
+            (b"te", b"trailers"),
+        ]);
+        let mut decoder = QpackDecoder::default();
+        decoder.decode_request(&block).unwrap();
+
+        let block = QpackEncoder::new().encode(&[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/svc"),
+            (b"te", b"gzip"),
+        ]);
+        let mut decoder = QpackDecoder::default();
+        assert!(matches!(decoder.decode_request(&block), Err(QpackError::InvalidHeader)));
+    }
+
+    #[test]
+    fn plain_connect_decodes_without_path() {
+        let block = QpackEncoder::new().encode(&[(b":method", b"CONNECT"), (b":authority", b"example.com:443")]);
+        let mut decoder = QpackDecoder::default();
+        let head = decoder.decode_request(&block).unwrap();
+        assert_eq!(head.method, crate::http_types::Method::CONNECT);
+        assert_eq!(head.path, "/");
+    }
+
     #[test]
     fn pseudo_random_inputs_do_not_panic() {
         let mut state = 0x2545_f491_4f6c_dd1du64;

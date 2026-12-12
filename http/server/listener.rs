@@ -187,14 +187,14 @@ impl StreamListener for UnixListener {
 /// A bound QUIC listener.
 #[cfg(feature = "http3")]
 pub struct Http3Listener {
-    endpoint: quinn::Endpoint,
+    endpoint: quic::Endpoint,
     local: SocketAddr,
 }
 
 #[cfg(feature = "http3")]
 impl Http3Listener {
     /// Wraps a QUIC endpoint and its local address.
-    pub fn new(endpoint: quinn::Endpoint, local: SocketAddr) -> Self {
+    pub fn new(endpoint: quic::Endpoint, local: SocketAddr) -> Self {
         Http3Listener {
             endpoint,
             local,
@@ -202,7 +202,7 @@ impl Http3Listener {
     }
 
     /// Wraps a QUIC endpoint, reading its local address.
-    pub fn from_endpoint(endpoint: quinn::Endpoint) -> Result<Self, Error> {
+    pub fn from_endpoint(endpoint: quic::Endpoint) -> Result<Self, Error> {
         let local = endpoint
             .local_addr()
             .map_err(|error| Error::Listener(error.to_string()))?;
@@ -217,7 +217,7 @@ impl Http3Listener {
         self.local
     }
 
-    pub(crate) fn endpoint(&self) -> &quinn::Endpoint {
+    pub(crate) fn endpoint(&self) -> &quic::Endpoint {
         &self.endpoint
     }
 }
@@ -244,8 +244,14 @@ impl IntoHttp3Listener for SocketAddr {
                 .tls
                 .clone()
                 .ok_or_else(|| Error::Listener("HTTP/3 requires TLS".into()))?;
-            let endpoint =
-                super::http3::bind_endpoint(self, tls, config.common(), config.http3, config.quic_migration)?;
+            let endpoint = super::http3::bind_endpoint(
+                self,
+                tls,
+                config.common(),
+                config.http3,
+                config.quic_migration,
+                config.quic_retry,
+            )?;
             Http3Listener::from_endpoint(endpoint)
         })
     }
@@ -276,15 +282,21 @@ impl IntoHttp3Listener for std::net::UdpSocket {
                 .tls
                 .clone()
                 .ok_or_else(|| Error::Listener("HTTP/3 requires TLS".into()))?;
-            let endpoint =
-                super::http3::endpoint_from_socket(self, tls, config.common(), config.http3, config.quic_migration)?;
+            let endpoint = super::http3::endpoint_from_socket(
+                self,
+                tls,
+                config.common(),
+                config.http3,
+                config.quic_migration,
+                config.quic_retry,
+            )?;
             Http3Listener::from_endpoint(endpoint)
         })
     }
 }
 
 #[cfg(feature = "http3")]
-impl IntoHttp3Listener for quinn::Endpoint {
+impl IntoHttp3Listener for quic::Endpoint {
     fn into_http3_listener(self, _config: Http3ServerConfig) -> BoxFuture<'static, Result<Http3Listener, Error>> {
         Box::pin(async move { Http3Listener::from_endpoint(self) })
     }

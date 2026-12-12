@@ -231,6 +231,59 @@ impl Uri {
     }
 }
 
+/// Parses an HTTP origin-form request target (or `*` when allowed).
+///
+/// Unlike the general URI parser, a leading `//` is always a path and never an
+/// authority, and fragments are rejected. This is the parser request handlers
+/// and clients must use for a request-target path-and-query.
+pub(crate) fn parse_path_and_query(target: &str, allow_asterisk: bool) -> Result<Uri, InvalidUri> {
+    parse_path_and_query_bytes(Bytes::copy_from_slice(target.as_bytes()), allow_asterisk)
+}
+
+/// Owned-buffer variant of [`parse_path_and_query`] used by the zero-copy
+/// HTTP/1 parser.
+pub(crate) fn parse_path_and_query_bytes(data: Bytes, allow_asterisk: bool) -> Result<Uri, InvalidUri> {
+    validate_uri_bytes(&data)?;
+    let target = std::str::from_utf8(&data).map_err(|_| InvalidUri::new())?;
+    if target == "*" {
+        if !allow_asterisk {
+            return Err(InvalidUri::new());
+        }
+        return Ok(Uri {
+            data,
+            scheme: None,
+            authority: None,
+            path: None,
+            query: None,
+            path_query: None,
+            authority_form: false,
+            asterisk: true,
+        });
+    }
+    if !target.starts_with('/') || target.contains('#') {
+        return Err(InvalidUri::new());
+    }
+    let (path_end, query) = match target.find('?') {
+        Some(index) => (index, Some(index + 1..target.len())),
+        None => (target.len(), None),
+    };
+    validate_path_slice(&target[..path_end])?;
+    if let Some(range) = &query {
+        validate_query(&target[range.clone()])?;
+    }
+    let len = target.len();
+    Ok(Uri {
+        data,
+        scheme: None,
+        authority: None,
+        path: Some(0..path_end),
+        query,
+        path_query: Some(0..len),
+        authority_form: false,
+        asterisk: false,
+    })
+}
+
 impl fmt::Debug for Uri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
@@ -332,7 +385,11 @@ pub(crate) fn validate_authority(text: &str) -> Result<(), InvalidUri> {
     if !text.is_empty() && text.bytes().all(is_authority_byte) {
         let host_port = match text.rsplit_once('@') {
             Some((userinfo, host_port)) => {
-                if userinfo.is_empty() || userinfo.contains('@') || !userinfo.bytes().all(is_userinfo_byte) {
+                if userinfo.is_empty()
+                    || userinfo.contains('@')
+                    || !userinfo.bytes().all(is_userinfo_byte)
+                    || validate_percent_escapes(userinfo).is_err()
+                {
                     return Err(InvalidUri::new());
                 }
                 host_port
@@ -353,11 +410,14 @@ pub(crate) fn validate_authority(text: &str) -> Result<(), InvalidUri> {
             return Ok(());
         }
         if let Some((host, port)) = host_port.rsplit_once(':') {
-            if host.is_empty() || !host.bytes().all(is_reg_name_byte) {
+            if host.is_empty() || !host.bytes().all(is_reg_name_byte) || validate_percent_escapes(host).is_err() {
                 return Err(InvalidUri::new());
             }
             validate_port(port)?;
-        } else if host_port.is_empty() || !host_port.bytes().all(is_reg_name_byte) {
+        } else if host_port.is_empty()
+            || !host_port.bytes().all(is_reg_name_byte)
+            || validate_percent_escapes(host_port).is_err()
+        {
             return Err(InvalidUri::new());
         }
         Ok(())
@@ -632,6 +692,24 @@ mod tests {
         assert!(validate_authority("[::1]:443").is_ok());
         assert!(validate_authority("example.com:99999").is_err());
         assert!(validate_authority("bad host").is_err());
+    }
+
+    #[test]
+    fn request_target_paths_do_not_become_authorities() {
+        for (target, expected) in [
+            ("//foo", "//foo"),
+            ("//foo/bar", "//foo/bar"),
+            ("/", "/"),
+            ("/a?b=1", "/a"),
+        ] {
+            let uri = parse_path_and_query(target, false).unwrap();
+            assert_eq!(uri.path(), expected, "{target:?}");
+            assert!(uri.authority().is_none(), "{target:?}");
+        }
+        assert!(parse_path_and_query("/a#b", false).is_err());
+        assert!(parse_path_and_query("foo", false).is_err());
+        assert!(parse_path_and_query("*", false).is_err());
+        assert!(parse_path_and_query("*", true).unwrap().path() == "*");
     }
 
     #[test]

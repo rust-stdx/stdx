@@ -102,16 +102,17 @@ impl HeaderMap {
     /// Returns every value for `name`.
     pub fn get_all<K: AsHeaderName>(&self, name: K) -> GetAll<'_> {
         let name = name.as_header_name();
-        let name = HeaderName::from_bytes(name.as_bytes()).ok();
-        let Some(name) = name else {
+        if name.is_empty() || name.len() > 1024 || !name.bytes().all(|byte| byte.is_ascii()) {
             return GetAll {
                 entries: &[],
-                name: HeaderName::from_static("x-invalid"),
+                name: SmallVec::new(),
             };
-        };
+        }
+        let mut stored: SmallVec<u8, 32> = SmallVec::new();
+        stored.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
         GetAll {
             entries: &self.entries,
-            name,
+            name: stored,
         }
     }
 
@@ -342,7 +343,7 @@ impl<'a> Iterator for Values<'a> {
 /// All values associated with one header name.
 pub struct GetAll<'a> {
     entries: &'a [(HeaderName, HeaderValue)],
-    name: HeaderName,
+    name: SmallVec<u8, 32>,
 }
 
 impl<'a> GetAll<'a> {
@@ -382,7 +383,7 @@ impl<'a> IntoIterator for GetAll<'a> {
 /// Iterator over the values for one header name.
 pub struct GetAllIter<'a> {
     entries: &'a [(HeaderName, HeaderValue)],
-    name: HeaderName,
+    name: SmallVec<u8, 32>,
     index: usize,
 }
 
@@ -392,7 +393,7 @@ impl<'a> Iterator for GetAllIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((name, value)) = self.entries.get(self.index) {
             self.index += 1;
-            if name == &self.name {
+            if name.as_str().as_bytes().eq_ignore_ascii_case(&self.name) {
                 return Some(value);
             }
         }

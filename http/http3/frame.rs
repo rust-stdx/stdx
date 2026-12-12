@@ -5,7 +5,7 @@
 //! receive stream.
 
 use bytes::{Bytes, BytesMut};
-use quinn::RecvStream;
+use quic::RecvStream;
 
 /// HTTP/3 frame types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub enum FrameType {
     GoAway,
     /// MAX_PUSH_ID.
     MaxPushId,
+    /// A frame type reserved by HTTP/2 (0x02, 0x06, 0x08, 0x09).
+    Reserved(u64),
     /// An unknown frame type.
     Unknown(u64),
 }
@@ -39,6 +41,7 @@ impl FrameType {
             0x05 => FrameType::PushPromise,
             0x07 => FrameType::GoAway,
             0x0D => FrameType::MaxPushId,
+            0x02 | 0x06 | 0x08 | 0x09 => FrameType::Reserved(value),
             other => FrameType::Unknown(other),
         }
     }
@@ -53,7 +56,7 @@ impl FrameType {
             FrameType::PushPromise => 0x05,
             FrameType::GoAway => 0x07,
             FrameType::MaxPushId => 0x0D,
-            FrameType::Unknown(value) => value,
+            FrameType::Reserved(value) | FrameType::Unknown(value) => value,
         }
     }
 }
@@ -101,6 +104,9 @@ pub enum FrameError {
     /// A varint is malformed.
     #[error("invalid HTTP/3 varint")]
     BadVarint,
+    /// The peer reset the stream with an application error code.
+    #[error("HTTP/3 stream reset with code {0}")]
+    Reset(u64),
     /// A frame exceeds the configured maximum.
     #[error("HTTP/3 frame of {length} bytes exceeds the maximum of {max}")]
     FrameTooLarge {
@@ -112,6 +118,23 @@ pub enum FrameError {
     /// A frame payload is malformed.
     #[error("malformed HTTP/3 frame: {0}")]
     BadFrame(&'static str),
+    /// A frame type reserved by HTTP/2 was received.
+    #[error("HTTP/2-reserved frame type {0:#x} on an HTTP/3 stream")]
+    Reserved(u64),
+}
+
+fn map_read_error(error: quic::ReadError) -> FrameError {
+    match error {
+        quic::ReadError::Reset(code) => FrameError::Reset(code),
+        _ => FrameError::Truncated,
+    }
+}
+
+fn map_read_exact_error(error: quic::ReadExactError) -> FrameError {
+    match error {
+        quic::ReadExactError::ReadError(error) => map_read_error(error),
+        quic::ReadExactError::FinishedEarly(_) => FrameError::Truncated,
+    }
 }
 
 /// Reads a QUIC/HTTP3 variable-length integer.
@@ -119,7 +142,7 @@ pub enum FrameError {
 /// Returns `Ok(None)` on a clean end of stream before the first byte.
 pub async fn read_varint(recv: &mut RecvStream) -> Result<Option<u64>, FrameError> {
     let mut first = [0u8; 1];
-    match recv.read(&mut first).await.map_err(|_| FrameError::Truncated)? {
+    match recv.read(&mut first).await.map_err(map_read_error)? {
         None => return Ok(None),
         Some(0) => return Ok(None),
         Some(_) => {}
@@ -130,7 +153,7 @@ pub async fn read_varint(recv: &mut RecvStream) -> Result<Option<u64>, FrameErro
         let mut rest = [0u8; 7];
         recv.read_exact(&mut rest[..length - 1])
             .await
-            .map_err(|_| FrameError::Truncated)?;
+            .map_err(map_read_exact_error)?;
         for byte in &rest[..length - 1] {
             value = (value << 8) | *byte as u64;
         }
@@ -179,18 +202,30 @@ pub async fn read_payload(recv: &mut RecvStream, length: u64, max_frame_len: usi
             max: max_frame_len,
         });
     }
-    let mut out = BytesMut::with_capacity(length.min(16 * 1024));
+    let mut out: Option<BytesMut> = None;
     let mut remaining = length;
-    let mut buf = [0u8; 16 * 1024];
     while remaining > 0 {
-        let take = remaining.min(buf.len());
-        recv.read_exact(&mut buf[..take])
-            .await
-            .map_err(|_| FrameError::Truncated)?;
-        out.extend_from_slice(&buf[..take]);
-        remaining -= take;
+        let take = remaining.min(16 * 1024);
+        let chunk = match recv.read_chunk(take, true).await {
+            Ok(Some(chunk)) if !chunk.bytes.is_empty() => chunk.bytes,
+            Ok(_) => return Err(FrameError::Truncated),
+            Err(error) => return Err(map_read_error(error)),
+        };
+        remaining -= chunk.len();
+        if out.is_none() && remaining == 0 {
+            // The common case: the whole frame arrived in one QUIC chunk.
+            return Ok(chunk);
+        }
+        match &mut out {
+            Some(buffer) => buffer.extend_from_slice(&chunk),
+            None => {
+                let mut buffer = BytesMut::with_capacity(chunk.len());
+                buffer.extend_from_slice(&chunk);
+                out = Some(buffer);
+            }
+        }
     }
-    Ok(out.freeze())
+    Ok(out.map(BytesMut::freeze).unwrap_or_default())
 }
 
 /// Discards exactly `length` bytes without allocating a payload buffer.
@@ -203,7 +238,7 @@ pub(crate) async fn skip_payload(recv: &mut RecvStream, length: u64) -> Result<(
                 remaining = remaining.saturating_sub(chunk.bytes.len() as u64);
             }
             Ok(_) => return Err(FrameError::Truncated),
-            Err(_) => return Err(FrameError::Truncated),
+            Err(error) => return Err(map_read_error(error)),
         }
     }
     Ok(())
@@ -260,6 +295,7 @@ pub fn parse_frame(frame_type: FrameType, payload: Bytes) -> Result<Frame, Frame
             })
         }
         FrameType::Data => Err(FrameError::BadFrame("DATA payload must be streamed")),
+        FrameType::Reserved(frame_type) => Err(FrameError::Reserved(frame_type)),
         FrameType::Unknown(frame_type) => Ok(Frame::Unknown {
             frame_type,
             payload,

@@ -486,14 +486,14 @@ impl ClientBuilder {
     /// Sets the head start given to QUIC when an origin advertises HTTP/3.
     #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
     pub fn http3_race_delay(mut self, delay: Duration) -> Self {
-        self.http3_race_delay = delay;
+        self.http3_race_delay = delay.min(Duration::from_secs(10 * 365 * 24 * 60 * 60));
         self
     }
 
     /// Sets how long to wait for QUIC after TCP has already connected.
     #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
     pub fn http3_grace(mut self, grace: Duration) -> Self {
-        self.http3_grace = grace;
+        self.http3_grace = grace.min(Duration::from_secs(10 * 365 * 24 * 60 * 60));
         self
     }
 
@@ -510,7 +510,7 @@ impl ClientBuilder {
     /// the same origin.
     #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
     pub fn http3_negative_backoff(mut self, backoff: Duration) -> Self {
-        self.http3_negative_backoff = backoff;
+        self.http3_negative_backoff = backoff.min(Duration::from_secs(10 * 365 * 24 * 60 * 60));
         self
     }
 
@@ -518,7 +518,7 @@ impl ClientBuilder {
     /// origin.
     #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
     pub fn http3_max_concurrent_streams(mut self, streams: usize) -> Self {
-        self.http3_max_concurrent_streams = streams;
+        self.http3_max_concurrent_streams = streams.min(tokio::sync::Semaphore::MAX_PERMITS);
         self
     }
 
@@ -1126,8 +1126,7 @@ impl Client {
             path.push('?');
             path.push_str(query);
         }
-        let uri: Uri = path
-            .parse()
+        let uri: Uri = crate::http_types::uri::parse_path_and_query(&path, false)
             .map_err(|error| Error::InvalidResponse(format!("invalid request URI: {error}")))?;
 
         match lease {
@@ -1465,10 +1464,23 @@ fn strip_content_headers(headers: &mut HeaderMap) {
 }
 
 fn reusable_http1(version: Version, headers: &HeaderMap) -> bool {
-    let connection = headers.get(CONNECTION).and_then(|value| value.to_str().ok());
+    let mut keep_alive = false;
+    let mut close = false;
+    for value in headers.get_all(CONNECTION).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("keep-alive") {
+                keep_alive = true;
+            } else if token.eq_ignore_ascii_case("close") {
+                close = true;
+            }
+        }
+    }
     match version {
-        Version::HTTP_10 => connection.is_some_and(|value| value.eq_ignore_ascii_case("keep-alive")),
-        _ => !connection.is_some_and(|value| value.eq_ignore_ascii_case("close")),
+        Version::HTTP_10 => keep_alive && !close,
+        _ => !close,
     }
 }
 

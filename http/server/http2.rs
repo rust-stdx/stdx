@@ -22,6 +22,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, Stream, StreamExt};
+use small_collections::SmallVec;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf},
     sync::mpsc,
@@ -58,12 +59,14 @@ const ERROR_REFUSED_STREAM: u32 = 0x07;
 const ERROR_CANCEL: u32 = 0x08;
 
 const MAX_SETTINGS_FRAMES: u32 = 64;
-const MAX_CHEAP_FRAMES: u32 = 10_000;
 const BODY_CHANNEL: usize = 4;
+/// Number of response chunks a handler may queue before it is backpressured.
+const RESPONSE_DATA_CHANNEL: usize = 4;
+/// Largest single response chunk queued by a handler.
+const RESPONSE_CHUNK: usize = 16 * 1024;
 
 enum ResponseEvent {
     Head(u32, Box<ResponseParts>, Option<u64>),
-    Data(u32, Bytes),
     End(u32),
     Reset(u32, u32),
 }
@@ -81,12 +84,15 @@ struct StreamState {
     body_end: bool,
     body_tx: Option<mpsc::Sender<Result<Bytes, io::Error>>>,
     body_pending: VecDeque<Bytes>,
+    body_pending_bytes: usize,
     body_error: Option<Error>,
     body_cancelled: bool,
     reset: bool,
     send_window: i64,
     recv_window: i64,
+    data_rx: Option<mpsc::Receiver<Bytes>>,
     pending_body: VecDeque<Bytes>,
+    pending_body_bytes: usize,
     response_end: bool,
     end_sent: bool,
     headers_sent: bool,
@@ -141,6 +147,7 @@ struct Continuation {
     stream_id: u32,
     end_stream: bool,
     block: BytesMut,
+    frames: u32,
 }
 
 pub(crate) async fn serve<T>(
@@ -249,6 +256,7 @@ where
     let mut empty_data = 0u32;
     let mut cheap_frames = 0u32;
     let mut settings_frames = 0u32;
+    let data_notify = Arc::new(tokio::sync::Notify::new());
     let mut first_frame = true;
     let mut frame_deadline: Option<Instant> = None;
     let mut conn_send_window: i64 = 65_535;
@@ -280,6 +288,61 @@ where
                     return Err(Error::Protocol("the first client frame must be SETTINGS".into()));
                 }
             }
+            // RFC 9113 §6.2: no frame other than CONTINUATION may be
+            // interleaved with a header block.
+            if let Some(pending) = &continuation {
+                match &frame {
+                    Frame::Continuation {
+                        stream_id, ..
+                    } if *stream_id == pending.stream_id => {}
+                    _ => {
+                        return Err(Error::Protocol("frame interleaved with a header block".into()));
+                    }
+                }
+            }
+            let cheap = match &frame {
+                Frame::Data {
+                    data, ..
+                } => data.is_empty(),
+                Frame::Headers {
+                    fragment, ..
+                } => fragment.is_empty(),
+                Frame::Settings {
+                    ..
+                }
+                | Frame::Ping {
+                    ..
+                }
+                | Frame::WindowUpdate {
+                    ..
+                }
+                | Frame::Priority {
+                    ..
+                }
+                | Frame::RstStream {
+                    ..
+                }
+                | Frame::GoAway {
+                    ..
+                }
+                | Frame::Continuation {
+                    ..
+                }
+                | Frame::Unknown {
+                    ..
+                } => true,
+                Frame::PushPromise {
+                    ..
+                } => false,
+            };
+            if cheap {
+                cheap_frames = cheap_frames.saturating_add(1);
+                if cheap_frames > config.max_cheap_frames {
+                    return Err(Error::Protocol("too many control/empty frames".into()));
+                }
+            } else {
+                cheap_frames = 0;
+            }
             match frame {
                 Frame::Headers {
                     stream_id,
@@ -300,9 +363,6 @@ where
                     if total_streams > config.max_streams_per_connection {
                         return Err(Error::Protocol("too many streams on connection".into()));
                     }
-                    if continuation.is_some() {
-                        return Err(Error::Protocol("HEADERS while CONTINUATION is pending".into()));
-                    }
                     if fragment.len() > config.max_header_block {
                         return Err(Error::Protocol("header block exceeds its limit".into()));
                     }
@@ -311,6 +371,7 @@ where
                             stream_id,
                             end_stream,
                             block: BytesMut::from(&fragment[..]),
+                            frames: 0,
                         });
                     } else {
                         handle_headers(
@@ -329,12 +390,10 @@ where
                             &body_events_tx,
                             &out_tx,
                             goaway,
+                            &data_notify,
                             &mut tasks,
                         )
                         .await?;
-                        if !end_stream {
-                            // handled below when DATA arrives
-                        }
                     }
                 }
                 Frame::Continuation {
@@ -347,6 +406,10 @@ where
                     };
                     if pending.stream_id != stream_id {
                         return Err(Error::Protocol("CONTINUATION on the wrong stream".into()));
+                    }
+                    pending.frames = pending.frames.saturating_add(1);
+                    if pending.frames > config.max_continuation_frames {
+                        return Err(Error::Protocol("too many CONTINUATION frames".into()));
                     }
                     if pending.block.len().saturating_add(fragment.len()) > config.max_header_block {
                         return Err(Error::Protocol("header block exceeds its limit".into()));
@@ -370,6 +433,7 @@ where
                             &body_events_tx,
                             &out_tx,
                             goaway,
+                            &data_notify,
                             &mut tasks,
                         )
                         .await?;
@@ -391,27 +455,47 @@ where
                     if conn_recv_window < 0 {
                         return Err(Error::Protocol("connection flow-control violation".into()));
                     }
+                    let buffered_request_bytes: usize = if data.is_empty() {
+                        0
+                    } else {
+                        streams.values().map(|stream| stream.body_pending_bytes).sum()
+                    };
                     let Some(stream) = streams.get_mut(&stream_id) else {
-                        if stream_id > last_client_stream {
+                        if stream_id.is_multiple_of(2) || stream_id > last_client_stream {
                             return Err(Error::Protocol("DATA on an idle stream".into()));
                         }
-                        // The stream may have been reset or completed. Consume
-                        // the connection window so the peer can make progress.
-                        let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        // The stream may have been reset or completed. Credit the
+                        // connection window back as well as telling the peer so
+                        // local accounting does not drift.
+                        conn_recv_window = conn_recv_window.saturating_add(flow_len as i64);
+                        if flow_len > 0 {
+                            let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        }
                         continue;
                     };
                     if stream.reset {
-                        let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        if flow_len > 0 {
+                            let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        }
                         conn_recv_window = conn_recv_window.saturating_add(flow_len as i64);
                         continue;
                     }
                     if stream.body_cancelled {
-                        let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        if flow_len > 0 {
+                            let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        }
                         conn_recv_window = conn_recv_window.saturating_add(flow_len as i64);
                         continue;
                     }
                     if stream.body_end {
-                        return Err(Error::Protocol("DATA on a closed stream".into()));
+                        // The peer already ended this stream; ignore the payload
+                        // and credit the connection window rather than treating
+                        // it as a connection error (RFC 9113 §5.1).
+                        conn_recv_window = conn_recv_window.saturating_add(flow_len as i64);
+                        if flow_len > 0 {
+                            let _ = send(&out_tx, frame::encode_window_update(0, flow_len as u32)).await;
+                        }
+                        continue;
                     }
                     if Instant::now() > stream.deadline {
                         stream.reset = true;
@@ -434,7 +518,14 @@ where
                         });
                     }
                     if !data_empty && stream.body_error.is_none() {
-                        stream.body_pending.push_back(data);
+                        if buffered_request_bytes.saturating_add(data.len()) > config.max_buffered_request_bytes {
+                            stream.body_error = Some(Error::BodyTooLarge {
+                                limit: config.max_buffered_request_bytes,
+                            });
+                        } else {
+                            stream.body_pending_bytes = stream.body_pending_bytes.saturating_add(data.len());
+                            stream.body_pending.push_back(data);
+                        }
                     }
                     if end_stream {
                         stream.body_end = true;
@@ -487,7 +578,17 @@ where
                     increment,
                 } => {
                     if increment == 0 {
-                        return Err(Error::Protocol("zero WINDOW_UPDATE".into()));
+                        if stream_id == 0 {
+                            return Err(Error::Protocol("zero connection WINDOW_UPDATE".into()));
+                        }
+                        if streams.contains_key(&stream_id) {
+                            return Err(Error::Protocol("zero stream WINDOW_UPDATE".into()));
+                        }
+                        // A zero increment on a closed stream is harmless.
+                        continue;
+                    }
+                    if stream_id != 0 && (stream_id.is_multiple_of(2) || stream_id > last_client_stream) {
+                        return Err(Error::Protocol("WINDOW_UPDATE on an idle stream".into()));
                     }
                     if stream_id == 0 {
                         conn_send_window = conn_send_window.saturating_add(increment as i64);
@@ -499,8 +600,6 @@ where
                         if stream.send_window > 0x7FFF_FFFF {
                             return Err(Error::Protocol("stream WINDOW_UPDATE overflow".into()));
                         }
-                    } else if stream_id > last_client_stream {
-                        return Err(Error::Protocol("WINDOW_UPDATE on an idle stream".into()));
                     }
                     flush_streams(&mut streams, config, &mut conn_send_window, &out_tx).await?;
                 }
@@ -511,7 +610,9 @@ where
                     if reset_streams > config.max_reset_streams {
                         return Err(Error::Protocol("too many RST_STREAM frames".into()));
                     }
-                    if !streams.contains_key(&stream_id) && stream_id > last_client_stream {
+                    if stream_id.is_multiple_of(2)
+                        || (!streams.contains_key(&stream_id) && stream_id > last_client_stream)
+                    {
                         return Err(Error::Protocol("RST_STREAM on an idle stream".into()));
                     }
                     streams.remove(&stream_id);
@@ -520,22 +621,13 @@ where
                     ack,
                     data,
                 } => {
-                    cheap_frames = cheap_frames.saturating_add(1);
-                    if cheap_frames > MAX_CHEAP_FRAMES {
-                        return Err(Error::Protocol("too many control frames".into()));
-                    }
                     if !ack {
                         let _ = send(&out_tx, frame::encode_ping(true, data)).await;
                     }
                 }
                 Frame::Priority {
                     ..
-                } => {
-                    cheap_frames = cheap_frames.saturating_add(1);
-                    if cheap_frames > MAX_CHEAP_FRAMES {
-                        return Err(Error::Protocol("too many control frames".into()));
-                    }
-                }
+                } => {}
                 Frame::GoAway {
                     ..
                 } => {
@@ -548,12 +640,7 @@ where
                 }
                 Frame::Unknown {
                     ..
-                } => {
-                    cheap_frames = cheap_frames.saturating_add(1);
-                    if cheap_frames > MAX_CHEAP_FRAMES {
-                        return Err(Error::Protocol("too many unknown frames".into()));
-                    }
-                }
+                } => {}
             }
         }
 
@@ -597,11 +684,6 @@ where
                             default_headers,
                             &out_tx,
                         ).await?;
-                    }
-                    ResponseEvent::Data(stream_id, data) => {
-                        if let Some(stream) = streams.get_mut(&stream_id) {
-                            stream.pending_body.push_back(data);
-                        }
                         flush_streams(&mut streams, config, &mut conn_send_window, &out_tx).await?;
                     }
                     ResponseEvent::End(stream_id) => {
@@ -616,6 +698,9 @@ where
                         }
                     }
                 }
+            }
+            _ = data_notify.notified() => {
+                flush_streams(&mut streams, config, &mut conn_send_window, &out_tx).await?;
             }
             Some(event) = body_events_rx.recv() => {
                 match event {
@@ -645,6 +730,7 @@ where
                             stream.body_end = true;
                             stream.body_tx = None;
                             stream.body_pending.clear();
+                            stream.body_pending_bytes = 0;
                         }
                     }
                 }
@@ -680,6 +766,7 @@ async fn handle_headers(
     body_events: &mpsc::UnboundedSender<BodyEvent>,
     out_tx: &mpsc::Sender<Bytes>,
     goaway: bool,
+    data_notify: &Arc<tokio::sync::Notify>,
     tasks: &mut JoinSet<()>,
 ) -> Result<(), Error> {
     if streams.contains_key(&stream_id) {
@@ -777,18 +864,22 @@ async fn handle_headers(
         let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(BODY_CHANNEL);
         (Some(tx), Some(rx))
     };
+    let (data_tx, data_rx) = mpsc::channel::<Bytes>(RESPONSE_DATA_CHANNEL);
     let state = StreamState {
         content_length,
         body_received: 0,
         body_end: end_stream,
         body_tx,
         body_pending: VecDeque::new(),
+        body_pending_bytes: 0,
         body_error: None,
         body_cancelled: false,
         reset: false,
         send_window: initial_send_window,
         recv_window: config.stream_window as i64,
+        data_rx: Some(data_rx),
         pending_body: VecDeque::new(),
+        pending_body_bytes: 0,
         response_end: false,
         end_sent: false,
         headers_sent: false,
@@ -810,14 +901,21 @@ async fn handle_headers(
     {
         return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
     }
-    if let Some(host) = head.headers.get(HOST).and_then(|value| value.to_str().ok())
-        && let Some(authority) = authority
-        && !host.eq_ignore_ascii_case(authority)
-    {
-        return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
+    if let Some(host) = head.headers.get(HOST) {
+        let Ok(host) = host.to_str() else {
+            return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
+        };
+        if host.is_empty() || crate::http_types::uri::validate_authority(host).is_err() {
+            return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
+        }
+        if let Some(authority) = authority
+            && !host.eq_ignore_ascii_case(authority)
+        {
+            return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
+        }
     }
 
-    let uri = match head.path.parse() {
+    let uri = match crate::http_types::uri::parse_path_and_query(&head.path, head.method == Method::OPTIONS) {
         Ok(uri) => uri,
         Err(_) => {
             let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
@@ -853,6 +951,7 @@ async fn handle_headers(
     let response_tx = response_tx.clone();
     let limits = limits.clone();
     let max_response = common.max_response_body_bytes;
+    let data_notify = data_notify.clone();
     tasks.spawn(async move {
         let response =
             match timeout(limits.request_timeout, AssertUnwindSafe(handler.call(request)).catch_unwind()).await {
@@ -892,10 +991,21 @@ async fn handle_headers(
                 let _ = response_tx.send(ResponseEvent::Reset(stream_id, ERROR_INTERNAL)).await;
                 return;
             }
-            if response_tx.send(ResponseEvent::Data(stream_id, chunk)).await.is_err() {
-                return;
+            // Split large handler chunks so a single queued item cannot pin
+            // an unbounded amount of memory; `data_tx` has a small capacity.
+            let mut offset = 0;
+            while offset < chunk.len() {
+                let end = (offset + RESPONSE_CHUNK).min(chunk.len());
+                if data_tx.send(chunk.slice(offset..end)).await.is_err() {
+                    return;
+                }
+                data_notify.notify_one();
+                offset = end;
             }
         }
+        // Close the data channel before announcing the end so the driver can
+        // distinguish "no more data" from "handler still producing".
+        drop(data_tx);
         let _ = response_tx.send(ResponseEvent::End(stream_id)).await;
     });
     Ok(())
@@ -911,6 +1021,8 @@ async fn fail_stream(
         stream.reset = true;
         stream.body_end = true;
         stream.body_tx = None;
+        stream.body_pending.clear();
+        stream.body_pending_bytes = 0;
     }
     let _ = response_tx
         .send(ResponseEvent::Head(stream_id, Box::new(response_parts(status)), Some(0)))
@@ -942,7 +1054,9 @@ fn flush_body(stream: &mut StreamState) -> bool {
         };
         match tx.try_send(Ok(front.clone())) {
             Ok(()) => {
+                let len = front.len();
                 stream.body_pending.pop_front();
+                stream.body_pending_bytes = stream.body_pending_bytes.saturating_sub(len);
             }
             Err(mpsc::error::TrySendError::Full(_)) => break,
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1027,6 +1141,10 @@ async fn queue_response_head(
     if stream.headers_sent || stream.end_sent {
         return Ok(());
     }
+    if parts.status.is_informational() {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        parts.headers.clear();
+    }
     let no_body = stream.head_request
         || parts.status == StatusCode::NO_CONTENT
         || parts.status == StatusCode::NOT_MODIFIED
@@ -1044,24 +1162,27 @@ async fn queue_response_head(
     if let Some(value) = alt_svc
         && !parts.headers.contains_key(crate::http_types::header::ALT_SVC)
     {
-        parts.headers.insert(crate::http_types::header::ALT_SVC, value.clone());
+        let _ = parts
+            .headers
+            .try_insert(crate::http_types::header::ALT_SVC, value.clone());
     }
-    if !parts.headers.contains_key(DATE)
-        && let Ok(value) = HeaderValue::from_str(&super::date::http_date())
-    {
-        parts.headers.insert(DATE, value);
+    if !parts.headers.contains_key(DATE) {
+        let _ = parts.headers.try_insert(DATE, super::date::http_date_value());
     }
     if let Some(length) = length
         && (!no_body || stream.head_request)
     {
-        parts.headers.insert(
+        let _ = parts.headers.try_insert(
             CONTENT_LENGTH,
             HeaderValue::from_str(&length.to_string()).expect("valid content length"),
         );
     }
     for (name, value) in default_headers {
+        if is_connection_specific(name) {
+            continue;
+        }
         if !parts.headers.contains_key(name) {
-            parts.headers.insert(name.clone(), value.clone());
+            let _ = parts.headers.try_insert(name.clone(), value.clone());
         }
     }
     let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.headers.iter().count() + 1);
@@ -1098,18 +1219,56 @@ async fn queue_response_head(
     Ok(())
 }
 
+fn is_connection_specific(name: &crate::http_types::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "te"
+    )
+}
+
+#[allow(clippy::while_let_loop)]
 async fn flush_streams(
     streams: &mut HashMap<u32, StreamState>,
     config: &Http2Config,
     conn_send_window: &mut i64,
     out_tx: &mpsc::Sender<Bytes>,
 ) -> Result<(), Error> {
-    let ids: Vec<u32> = streams.keys().copied().collect();
+    let mut buffered_response_total: usize = streams.values().map(|stream| stream.pending_body_bytes).sum();
+    let ids: SmallVec<u32, 16> = streams.keys().copied().collect();
     for id in ids {
-        while let Some(stream) = streams.get_mut(&id) {
+        loop {
+            let Some(stream) = streams.get_mut(&id) else {
+                break;
+            };
             if stream.end_sent || !stream.headers_sent {
                 break;
             }
+
+            // Pull queued handler output into `pending_body` only while under
+            // the per-stream and connection-wide buffering bounds. Once these
+            // are reached, the handler's bounded `data_tx` channel applies
+            // backpressure and no more memory is retained.
+            while stream.pending_body_bytes < config.max_buffered_response_bytes
+                && buffered_response_total < config.max_buffered_response_total_bytes
+            {
+                let Some(rx) = stream.data_rx.as_mut() else {
+                    break;
+                };
+                match rx.try_recv() {
+                    Ok(chunk) => {
+                        let len = chunk.len();
+                        stream.pending_body_bytes = stream.pending_body_bytes.saturating_add(len);
+                        stream.pending_body.push_back(chunk);
+                        buffered_response_total = buffered_response_total.saturating_add(len);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        stream.data_rx = None;
+                        break;
+                    }
+                }
+            }
+
             if let Some(front) = stream.pending_body.front() {
                 let take = front
                     .len()
@@ -1124,6 +1283,8 @@ async fn flush_streams(
                 send(out_tx, bytes.freeze()).await?;
                 stream.send_window -= take as i64;
                 *conn_send_window -= take as i64;
+                stream.pending_body_bytes = stream.pending_body_bytes.saturating_sub(take);
+                buffered_response_total = buffered_response_total.saturating_sub(take);
                 if take == front.len() {
                     stream.pending_body.pop_front();
                 } else {
@@ -1131,7 +1292,8 @@ async fn flush_streams(
                 }
                 continue;
             }
-            if stream.response_end && stream.send_window > 0 && *conn_send_window > 0 {
+
+            if stream.response_end && stream.data_rx.is_none() && stream.send_window > 0 && *conn_send_window > 0 {
                 send(out_tx, frame::encode_data(id, true, b"")).await?;
                 stream.end_sent = true;
             }
@@ -1140,6 +1302,8 @@ async fn flush_streams(
         let done = streams.get(&id).is_some_and(|stream| stream.end_sent);
         if done {
             let cancelled = streams.get(&id).is_some_and(|stream| stream.body_cancelled);
+            let pending = streams.get(&id).map(|stream| stream.pending_body_bytes).unwrap_or(0);
+            buffered_response_total = buffered_response_total.saturating_sub(pending);
             streams.remove(&id);
             if cancelled {
                 let _ = send(out_tx, frame::encode_rst_stream(id, 0)).await;

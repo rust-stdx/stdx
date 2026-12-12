@@ -201,6 +201,9 @@ pub(crate) fn encode_close(frame: Option<&CloseFrame>) -> Result<Bytes, WebSocke
         return Ok(Bytes::new());
     };
 
+    if !CloseCode::is_valid_send(frame.code.as_u16()) {
+        return Err(WebSocketError::Protocol("invalid close code".into()));
+    }
     if frame.reason.len() > MAX_CONTROL_PAYLOAD - 2 {
         return Err(WebSocketError::Protocol("close reason exceeds 123 bytes".into()));
     }

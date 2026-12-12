@@ -20,6 +20,15 @@ const FORBIDDEN: &[&str] = &[
     "te",
 ];
 
+/// Request fields that must be removed. `TE: trailers` is allowed by RFC 9114.
+const FORBIDDEN_REQUEST: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+];
+
 /// Returns `true` when the request supplies a `Host` header that differs from
 /// the URL authority.
 ///
@@ -46,7 +55,7 @@ pub(crate) fn host_override_conflicts(url: &Url, headers: &HeaderMap) -> bool {
 /// `:authority` from the URI), and `Content-Length` is replaced with the actual
 /// body length to prevent a mismatch from desynchronizing an intermediary.
 pub(crate) fn prepare_headers(mut headers: HeaderMap, body_len: Option<u64>) -> Result<HeaderMap, Http3Error> {
-    for name in FORBIDDEN {
+    for name in FORBIDDEN_REQUEST {
         headers.remove(*name);
     }
     headers.remove(HOST);

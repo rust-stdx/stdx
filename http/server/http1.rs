@@ -2,7 +2,7 @@
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -25,7 +25,7 @@ use crate::{
     http1::{
         BodyLength, RequestHead,
         chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, ChunkedOutput},
-        decode::{HeadParser, Limits as HeadLimits},
+        decode::{HeadEndScanner, Limits as HeadLimits, parse_request_head_bytes},
     },
     request::BodyLimitError,
     request_context::{ConnectionContext, RequestLimits, ServerContext},
@@ -50,7 +50,6 @@ where
     let connection = Arc::new(context);
     let alt_svc = alt_svc.as_ref();
     let mut buf = BytesMut::with_capacity(READ_CHUNK);
-    let mut parser = HeadParser::new();
     let mut requests = 0usize;
     let mut shutdown = state.subscribe();
 
@@ -69,7 +68,6 @@ where
                 common.idle_timeout
             },
             &mut shutdown,
-            &mut parser,
         )
         .await
         {
@@ -197,7 +195,7 @@ where
         requests += 1;
         let close = handler_failed
             || !head.keep_alive
-            || requests >= config.max_requests_per_connection
+            || (config.max_requests_per_connection != 0 && requests >= config.max_requests_per_connection)
             || state.is_shutdown()
             || !body_complete
             || response.headers().contains_key(CONNECTION);
@@ -231,17 +229,17 @@ async fn read_head<T>(
     common: &HttpCommon,
     timeout_duration: Duration,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    parser: &mut HeadParser,
 ) -> Result<Option<RequestHead>, Error>
 where
     T: AsyncRead + Unpin,
 {
     let limits = head_limits(config, common);
     let deadline = Instant::now() + timeout_duration;
+    let mut scanner = HeadEndScanner::new();
     loop {
-        if let Some((head, consumed)) = parser.parse_request(buf, &limits)? {
-            buf.advance(consumed);
-            parser.reset();
+        if let Some(end) = scanner.scan(buf, config.max_header_bytes, limits.require_crlf)? {
+            let head = buf.split_to(end).freeze();
+            let (head, _) = parse_request_head_bytes(head, &limits)?;
             return Ok(Some(head));
         }
         if buf.len() > config.max_header_bytes {
@@ -330,8 +328,8 @@ fn validate_head(head: &RequestHead, common: &HttpCommon) -> Result<(), Error> {
         let host = host
             .to_str()
             .map_err(|_| Error::BadRequest("invalid Host header".into()))?;
-        if host.is_empty() {
-            return Err(Error::BadRequest("empty Host header".into()));
+        if host.is_empty() || host.contains('@') || crate::http_types::uri::validate_authority(host).is_err() {
+            return Err(Error::BadRequest("invalid Host header".into()));
         }
         if let Some(authority) = head.target.authority()
             && !authority.eq_ignore_ascii_case(host)
@@ -340,6 +338,12 @@ fn validate_head(head: &RequestHead, common: &HttpCommon) -> Result<(), Error> {
         }
     }
 
+    if let Some(scheme) = head.target.scheme()
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return Err(Error::BadRequest("unsupported absolute-form scheme".into()));
+    }
     if head.method == Method::CONNECT {
         return Err(Error::BadRequest("CONNECT is not supported".into()));
     }
@@ -479,6 +483,7 @@ where
                 max_line: config.max_header_line,
                 max_trailer_bytes: 8 * 1024,
                 max_trailer_fields: 32,
+                require_crlf: true,
             };
             let mut total = 0usize;
             loop {
@@ -541,6 +546,13 @@ where
     }
 }
 
+fn is_connection_specific(name: &crate::http_types::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "te"
+    )
+}
+
 async fn read_more<T>(io: &mut T, buf: &mut BytesMut, deadline: Instant) -> Result<usize, Error>
 where
     T: AsyncRead + Unpin,
@@ -559,7 +571,7 @@ async fn write_response<T>(
     io: &mut T,
     method: &Method,
     version: Version,
-    mut response: Response,
+    response: Response,
     mut close: bool,
     config: &Http1Config,
     max_body: usize,
@@ -569,6 +581,10 @@ async fn write_response<T>(
 where
     T: AsyncWrite + Unpin,
 {
+    let mut response = response;
+    if response.status().is_informational() {
+        response = Response::from(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let status = response.status();
     let no_body = method == Method::HEAD
         || status.is_informational()
@@ -578,22 +594,23 @@ where
     for name in [CONNECTION, CONTENT_LENGTH, TRAILER, TRANSFER_ENCODING, UPGRADE] {
         response.headers_mut().remove(name);
     }
-    if !response.headers().contains_key(crate::http_types::header::DATE)
-        && let Ok(value) = HeaderValue::from_str(&date::http_date())
-    {
-        response.headers_mut().insert(crate::http_types::header::DATE, value);
+    if !response.headers().contains_key(crate::http_types::header::DATE) {
+        let _ = response
+            .headers_mut()
+            .try_insert(crate::http_types::header::DATE, date::http_date_value());
     }
     if let Some(value) = alt_svc
         && !response.headers().contains_key(crate::http_types::header::ALT_SVC)
     {
-        response
+        let _ = response
             .headers_mut()
-            .insert(crate::http_types::header::ALT_SVC, value.clone());
+            .try_insert(crate::http_types::header::ALT_SVC, value.clone());
     }
     for (name, value) in default_headers {
-        if !response.headers().contains_key(name) {
-            response.headers_mut().insert(name.clone(), value.clone());
+        if is_connection_specific(name) || response.headers().contains_key(name) {
+            continue;
         }
+        let _ = response.headers_mut().try_insert(name.clone(), value.clone());
     }
 
     let body_len = response.body().len();
@@ -602,7 +619,7 @@ where
         response.headers_mut().remove(CONTENT_LENGTH);
     } else if let Some(length) = body_len {
         if !no_body || method == Method::HEAD {
-            response.headers_mut().insert(
+            let _ = response.headers_mut().try_insert(
                 CONTENT_LENGTH,
                 HeaderValue::from_str(&length.to_string()).expect("length is a valid header value"),
             );
@@ -611,16 +628,16 @@ where
         response.headers_mut().remove(CONTENT_LENGTH);
     } else if version == Version::HTTP_11 {
         chunked = true;
-        response
+        let _ = response
             .headers_mut()
-            .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            .try_insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     } else {
         close = true;
     }
     if close {
-        response
+        let _ = response
             .headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
+            .try_insert(CONNECTION, HeaderValue::from_static("close"));
     } else if method == Method::HEAD {
         response.headers_mut().remove(CONNECTION);
     }
@@ -673,8 +690,9 @@ where
                 });
             }
             if chunked {
-                let header = format!("{:x}\r\n", chunk.len());
-                timeout(config.write_timeout, io.write_all(header.as_bytes()))
+                let mut header = [0u8; 20];
+                let len = crate::http1::encode::encode_chunk_size(chunk.len(), &mut header);
+                timeout(config.write_timeout, io.write_all(&header[..len]))
                     .await
                     .map_err(|_| Error::Timeout)?
                     .map_err(Error::Io)?;

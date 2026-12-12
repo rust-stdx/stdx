@@ -669,6 +669,7 @@ where
         // must wake every stream and mark the connection closed before the task
         // disappears.
         self.shared.closed.store(true, Ordering::Release);
+        self.shared.settings_notify.notify_waiters();
         self.fail_all(Error::Closed);
         result
     }
@@ -868,21 +869,22 @@ where
         }
 
         let path = request.uri().path_and_query().unwrap_or("/");
-        let method = request.method().as_str().as_bytes().to_vec();
+        let method = request.method().as_str().as_bytes();
         let is_connect = request.method() == Method::CONNECT && protocol.is_none();
-        let mut fields: SmallVec<(Vec<u8>, Vec<u8>), 12> = SmallVec::new();
-        fields.push((b":method".to_vec(), method));
-        if is_connect {
-            fields.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
-        } else {
-            fields.push((b":scheme".to_vec(), scheme.into_bytes()));
-            fields.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
-            fields.push((b":path".to_vec(), path.as_bytes().to_vec()));
-        }
-        if let Some(protocol) = protocol {
-            fields.push((b":protocol".to_vec(), protocol.into_bytes()));
-        }
         let body_len = request.body().len();
+        let content_length = body_len.filter(|length| *length > 0).map(|length| length.to_string());
+        let mut fields: SmallVec<(&[u8], &[u8]), 12> = SmallVec::new();
+        fields.push((b":method", method));
+        if is_connect {
+            fields.push((b":authority", authority.as_bytes()));
+        } else {
+            fields.push((b":scheme", scheme.as_bytes()));
+            fields.push((b":authority", authority.as_bytes()));
+            fields.push((b":path", path.as_bytes()));
+        }
+        if let Some(protocol) = protocol.as_deref() {
+            fields.push((b":protocol", protocol.as_bytes()));
+        }
         let body_bytes = request.body().as_bytes().map(Bytes::copy_from_slice);
         let body_is_stream = body_bytes.is_none();
         let head_request = request.method() == Method::HEAD;
@@ -906,13 +908,10 @@ where
             {
                 continue;
             }
-            fields.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.as_bytes(), value.as_bytes()));
         }
-        if !verbatim
-            && let Some(body_len) = body_len
-            && body_len > 0
-        {
-            fields.push((b"content-length".to_vec(), body_len.to_string().into_bytes()));
+        if !verbatim && let Some(content_length) = content_length.as_deref() {
+            fields.push((b"content-length", content_length.as_bytes()));
         }
         if fields.len() > DEFAULT_MAX_HEADER_FIELDS {
             let _ = respond.send(Err(Error::TooManyHeaders {
@@ -920,11 +919,8 @@ where
             }));
             return Ok(());
         }
-        let field_refs: SmallVec<(&[u8], &[u8]), 12> = fields
-            .iter()
-            .map(|(name, value)| (name.as_slice(), value.as_slice()))
-            .collect();
-        let block = HpackEncoder::new().encode(&field_refs);
+        let block = HpackEncoder::new().encode(&fields);
+        drop(fields);
         if block.len() > DEFAULT_MAX_HEADER_BLOCK {
             let _ = respond.send(Err(Error::HeaderTooLarge {
                 limit: DEFAULT_MAX_HEADER_BLOCK,
@@ -1275,10 +1271,10 @@ where
             } => false,
             Frame::PushPromise {
                 ..
-            }
-            | Frame::GoAway {
-                ..
             } => false,
+            Frame::GoAway {
+                ..
+            } => true,
         };
         if cheap {
             self.cheap_frames = self.cheap_frames.saturating_add(1);

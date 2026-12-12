@@ -5,15 +5,13 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use ::crypto::Aead;
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
-use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, VarInt};
-use random::TryRng;
+use quic::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream};
 use tokio::{
     task::JoinSet,
     time::{Instant, timeout},
@@ -36,10 +34,10 @@ use crate::{
         frame::{self, Frame, FrameType},
         qpack::{QpackDecoder, QpackEncoder},
         settings::Settings,
-        tls::{HandshakeData, QuicServerConfig},
+        tls::{self, HandshakeData, QuicServerConfig},
     },
     request::BodyLimitError,
-    request_context::{ConnectionContext, LocalAddr, PeerAddr, RequestLimits, ServerContext},
+    request_context::{ConnectionContext, LocalAddr, PeerAddr, RequestLimits, ServerContext, TlsInfo},
     server::{handler::BoxedHandler, listener::Http3Listener},
 };
 
@@ -51,15 +49,71 @@ const MAX_CONTROL_FRAME: usize = 64 * 1024;
 const MAX_UNKNOWN_STREAM_BYTES: usize = 1024 * 1024;
 const BODY_CHUNK: usize = 16 * 1024;
 
+/// Per-connection handler dispatch budget.
+///
+/// Streams that are accepted and then immediately reset must not consume the
+/// budget, so tokens are acquired immediately before the handler is invoked
+/// rather than when the stream is accepted.
+struct DispatchBudget {
+    burst: f64,
+    rate: f64,
+    state: Mutex<DispatchBudgetState>,
+}
+
+struct DispatchBudgetState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl DispatchBudget {
+    fn new(burst: u32, rate: u32) -> Self {
+        let burst = f64::from(burst);
+        Self {
+            burst,
+            rate: f64::from(rate),
+            state: Mutex::new(DispatchBudgetState {
+                tokens: burst,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        if self.burst == 0.0 || self.rate == 0.0 {
+            return true;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let elapsed = now.duration_since(state.last_refill).as_secs_f64();
+        state.tokens = (state.tokens + elapsed * self.rate).min(self.burst);
+        state.last_refill = now;
+        if state.tokens >= 1.0 {
+            state.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refund(&self) {
+        if self.burst == 0.0 || self.rate == 0.0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.tokens = (state.tokens + 1.0).min(self.burst);
+    }
+}
+
 pub(crate) fn bind_endpoint(
     addr: std::net::SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     common: HttpCommon,
     config: Http3Config,
     migration: bool,
+    retry: bool,
 ) -> Result<Endpoint, Error> {
     let socket = std::net::UdpSocket::bind(addr).map_err(Error::Io)?;
-    endpoint_from_socket(socket, tls, common, config, migration)
+    endpoint_from_socket(socket, tls, common, config, migration, retry)
 }
 
 pub(crate) fn endpoint_from_socket(
@@ -68,23 +122,24 @@ pub(crate) fn endpoint_from_socket(
     common: HttpCommon,
     config: Http3Config,
     migration: bool,
+    retry: bool,
 ) -> Result<Endpoint, Error> {
     if tls.max_early_data_size != 0 {
         return Err(Error::Listener("HTTP/3 0-RTT is not supported".into()));
     }
     let crypto = QuicServerConfig::new(tls)?;
-    let token_key = TokenKey::new()?;
-    let mut server = quinn::ServerConfig::new(Arc::new(crypto), Arc::new(token_key));
+    let token_key = tls::token_key().map_err(Error::Listener)?;
+    let mut server = quic::ServerConfig::new(Arc::new(crypto), token_key);
     server.migration(migration);
     let idle = IdleTimeout::try_from(common.idle_timeout).map_err(|error| Error::Listener(error.to_string()))?;
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quic::TransportConfig::default();
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(None);
     transport.datagram_receive_buffer_size(None);
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(config.max_concurrent_bidi_streams));
-    transport.max_concurrent_uni_streams(VarInt::from_u32(config.max_concurrent_uni_streams));
-    transport.receive_window(VarInt::from_u32(1024 * 1024));
-    transport.stream_receive_window(VarInt::from_u32(128 * 1024));
+    transport.max_concurrent_bidi_streams(quic::VarInt::from_u32(config.max_concurrent_bidi_streams));
+    transport.max_concurrent_uni_streams(quic::VarInt::from_u32(config.max_concurrent_uni_streams));
+    transport.receive_window(quic::VarInt::from_u32(1024 * 1024));
+    transport.stream_receive_window(quic::VarInt::from_u32(128 * 1024));
     transport.send_window(1024 * 1024);
     server.transport_config(Arc::new(transport));
     server.max_incoming(1024);
@@ -92,71 +147,11 @@ pub(crate) fn endpoint_from_socket(
     server.incoming_buffer_size_total(8 * 1024 * 1024);
 
     socket.set_nonblocking(true)?;
-    let runtime = quinn::default_runtime().ok_or_else(|| Error::Listener("no async runtime for QUIC".into()))?;
-    let reset_key = crate::http3::tls::ResetKey::new().map_err(Error::Listener)?;
-    let endpoint_config = quinn::EndpointConfig::new(Arc::new(reset_key));
+    let runtime = quic::default_runtime().ok_or_else(|| Error::Listener("no async runtime for QUIC".into()))?;
+    let reset_key = tls::reset_key().map_err(Error::Listener)?;
+    let mut endpoint_config = quic::EndpointConfig::new(reset_key);
+    endpoint_config.retry(retry);
     Endpoint::new(endpoint_config, Some(server), socket, runtime).map_err(|error| Error::Listener(error.to_string()))
-}
-
-struct TokenKey {
-    key: [u8; 32],
-}
-
-impl TokenKey {
-    fn new() -> Result<Self, Error> {
-        let mut key = [0u8; 32];
-        random::SystemRng
-            .try_fill_bytes(&mut key)
-            .map_err(|error| Error::Listener(format!("QUIC token key: {error}")))?;
-        Ok(TokenKey {
-            key,
-        })
-    }
-}
-
-impl quinn_proto::crypto::HandshakeTokenKey for TokenKey {
-    fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn quinn_proto::crypto::AeadKey> {
-        let tag = ::crypto::hmac::Hmac::<::crypto::sha2::Sha256>::mac(&self.key, random_bytes);
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&tag.as_ref()[..16]);
-        Box::new(TokenAead {
-            key,
-        })
-    }
-}
-
-struct TokenAead {
-    key: [u8; 16],
-}
-
-impl quinn_proto::crypto::AeadKey for TokenAead {
-    fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), quinn_proto::crypto::CryptoError> {
-        let cipher = ::crypto::aes::Aes128Gcm::new(&self.key);
-        let mut plaintext = std::mem::take(data);
-        let tag = cipher
-            .encrypt_in_place(&mut plaintext, &[0u8; 12], additional_data)
-            .map_err(|_| quinn_proto::crypto::CryptoError)?;
-        data.extend_from_slice(&plaintext);
-        data.extend_from_slice(tag.as_ref());
-        Ok(())
-    }
-
-    fn open<'a>(
-        &self,
-        data: &'a mut [u8],
-        additional_data: &[u8],
-    ) -> Result<&'a mut [u8], quinn_proto::crypto::CryptoError> {
-        if data.len() < 16 {
-            return Err(quinn_proto::crypto::CryptoError);
-        }
-        let split = data.len() - 16;
-        let (plaintext, tag) = data.split_at_mut(split);
-        let cipher = ::crypto::aes::Aes128Gcm::new(&self.key);
-        cipher
-            .decrypt_in_place(plaintext, &[0u8; 12], additional_data, tag)
-            .map_err(|_| quinn_proto::crypto::CryptoError)?;
-        Ok(plaintext)
-    }
 }
 
 pub(crate) async fn run(
@@ -164,7 +159,6 @@ pub(crate) async fn run(
     state: Arc<ServerState>,
     config: Http3Config,
     common: HttpCommon,
-    retry: bool,
     default_headers: Arc<HeaderMap>,
     shutdown: Option<BoxFuture<'static, ()>>,
 ) -> Result<(), Error> {
@@ -186,10 +180,6 @@ pub(crate) async fn run(
                 let Some(incoming) = accepted else {
                     break;
                 };
-                if retry && incoming.may_retry() {
-                    let _ = incoming.retry();
-                    continue;
-                }
                 let state = state.clone();
                 let local = local.clone();
                 let default_headers = default_headers.clone();
@@ -200,24 +190,41 @@ pub(crate) async fn run(
                     let Ok(Ok(connection)) = timeout(state.limits.handshake_timeout, connecting).await else {
                         return;
                     };
-                    let protocol = connection
+                    let handshake = connection
                         .handshake_data()
-                        .and_then(|data| data.downcast::<HandshakeData>().ok())
-                        .and_then(|data| data.protocol);
+                        .and_then(|data| data.downcast::<HandshakeData>().ok());
+                    let protocol = handshake.as_ref().and_then(|data| data.protocol.clone());
                     if protocol.as_deref() != Some(b"h3") {
-                        connection.close(VarInt::from_u32(http3::H3_NO_ERROR as u32), b"ALPN is not h3");
+                        connection.close(http3::H3_NO_ERROR, b"ALPN is not h3");
                         return;
                     }
                     let peer = PeerAddr::Inet(connection.remote_address());
                     let Some(guard) = state.try_admit(&peer) else {
-                        connection.close(VarInt::from_u32(0), b"overloaded");
+                        connection.close(0, b"overloaded");
                         return;
                     };
                     let _guard = guard;
+                    let local = connection
+                        .local_ip()
+                        .map(|ip| {
+                            let port = match &local {
+                                LocalAddr::Inet(address) => address.port(),
+                                _ => 0,
+                            };
+                            LocalAddr::Inet(std::net::SocketAddr::new(ip, port))
+                        })
+                        .unwrap_or(local);
+                    let tls = handshake.map(|data| {
+                        Arc::new(TlsInfo {
+                            alpn: data.protocol,
+                            server_name: data.server_name,
+                            peer_certificate: data.peer_certificate,
+                        })
+                    });
                     let context = ConnectionContext {
                         peer,
                         local,
-                        tls: None,
+                        tls,
                     };
                     let limits = state.request_limits(
                         common.max_body_bytes,
@@ -242,11 +249,12 @@ pub(crate) async fn run(
     }
 
     state.request_shutdown();
+    // Refuse new QUIC handshakes while the existing connections drain. The
+    // endpoint socket cannot be closed without killing them.
+    listener.endpoint().set_server_config(None);
     let deadline = Instant::now() + state.limits.shutdown_timeout;
     drain_connections(&mut connections, deadline).await;
-    listener
-        .endpoint()
-        .close(VarInt::from_u32(http3::H3_NO_ERROR as u32), b"shutdown");
+    listener.endpoint().close(http3::H3_NO_ERROR, b"shutdown");
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = timeout(remaining, listener.endpoint().wait_idle()).await;
     Ok(())
@@ -261,10 +269,23 @@ pub(crate) async fn serve_connection(
     context: ConnectionContext,
     limits: Arc<RequestLimits>,
 ) -> Result<(), Error> {
-    let mut control = open_uni(&connection, STREAM_CONTROL).await?;
-    send_settings(&mut control, &config).await?;
-    let _encoder_stream = open_uni(&connection, STREAM_QPACK_ENCODER).await?;
-    let _decoder_stream = open_uni(&connection, STREAM_QPACK_DECODER).await?;
+    // The peer must grant at least the three unidirectional streams required
+    // by RFC 9114 §6.2. A malicious peer can otherwise pin this connection
+    // (and its admission permit) forever by refusing stream credit.
+    let setup = async {
+        let mut control = open_uni(&connection, STREAM_CONTROL).await?;
+        send_settings(&mut control, &config).await?;
+        let encoder = open_uni(&connection, STREAM_QPACK_ENCODER).await?;
+        let decoder = open_uni(&connection, STREAM_QPACK_DECODER).await?;
+        Ok::<_, Error>((control, encoder, decoder))
+    };
+    let (mut control, _encoder_stream, _decoder_stream) = match timeout(common.header_read_timeout, setup).await {
+        Ok(Ok(streams)) => streams,
+        _ => {
+            connection.close(http3::H3_INTERNAL_ERROR, b"HTTP/3 stream setup timed out");
+            return Err(Error::Timeout);
+        }
+    };
 
     let qpack = Arc::new(Mutex::new(QpackDecoder::with_table_capacity(
         config.max_field_section_size,
@@ -272,15 +293,36 @@ pub(crate) async fn serve_connection(
         0,
     )));
     let closed = Arc::new(AtomicBool::new(false));
+    // If the peer omits SETTINGS_MAX_FIELD_SECTION_SIZE, keep our local cap
+    // rather than treating the peer as willing to accept unbounded headers.
+    let peer_max_field_section = Arc::new(AtomicU64::new(config.max_field_section_size as u64));
     let mut request_count = 0u32;
+    let mut last_stream_id = 0u64;
     let mut requests = JoinSet::new();
     let mut goaway = false;
     let mut shutdown = state.subscribe();
-    let driver = tokio::spawn(uni_driver(connection.clone(), qpack.clone(), closed.clone()));
+    // Opening and immediately resetting request streams must not let a peer
+    // burn unbounded handler CPU. The budget is consumed only when a handler
+    // is actually about to run.
+    let dispatch = Arc::new(DispatchBudget::new(config.request_dispatch_burst, config.request_dispatch_rate));
+    let driver = tokio::spawn(uni_driver(
+        connection.clone(),
+        qpack.clone(),
+        closed.clone(),
+        peer_max_field_section.clone(),
+    ));
 
     loop {
-        if (state.is_shutdown() || request_count >= config.max_requests_per_connection) && !goaway {
-            send_goaway(&mut control).await;
+        if (state.is_shutdown()
+            || (config.max_requests_per_connection != 0 && request_count >= config.max_requests_per_connection))
+            && !goaway
+        {
+            let id = if request_count == 0 {
+                0
+            } else {
+                last_stream_id.saturating_add(4)
+            };
+            send_goaway(&mut control, id).await;
             goaway = true;
         }
         if closed.load(Ordering::Acquire) {
@@ -297,6 +339,7 @@ pub(crate) async fn serve_connection(
         let Ok((send, recv)) = accepted else {
             break;
         };
+        last_stream_id = last_stream_id.max(u64::from(send.id()));
         request_count = request_count.saturating_add(1);
         let qpack = qpack.clone();
         let handler = state.handler.clone();
@@ -305,16 +348,30 @@ pub(crate) async fn serve_connection(
         let closed = closed.clone();
         let connection = connection.clone();
         let default_headers = default_headers.clone();
+        let peer_max_field_section = peer_max_field_section.clone();
+        let dispatch = dispatch.clone();
         requests.spawn(async move {
             match timeout(
                 common.request_timeout,
-                handle_request(recv, send, qpack, handler, context, limits, config, common, default_headers),
+                handle_request(
+                    recv,
+                    send,
+                    qpack,
+                    handler,
+                    context,
+                    limits,
+                    config,
+                    common,
+                    default_headers,
+                    peer_max_field_section.clone(),
+                    dispatch,
+                ),
             )
             .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(RequestFailure::Connection(code))) => {
-                    connection.close(VarInt::from_u32(code), b"request error");
+                    connection.close(u64::from(code), b"request error");
                     closed.store(true, Ordering::Release);
                 }
                 Ok(Err(RequestFailure::Stream)) | Err(_) => {}
@@ -328,13 +385,13 @@ pub(crate) async fn serve_connection(
         while requests.join_next().await.is_some() {}
     }
     driver.abort();
-    connection.close(VarInt::from_u32(http3::H3_NO_ERROR as u32), b"shutdown");
+    connection.close(http3::H3_NO_ERROR, b"shutdown");
     Ok(())
 }
 
-async fn send_goaway(send: &mut SendStream) {
+async fn send_goaway(send: &mut SendStream, id: u64) {
     let mut payload = BytesMut::new();
-    frame::encode_varint(0, &mut payload);
+    frame::encode_varint(id, &mut payload);
     let mut out = BytesMut::new();
     frame::encode_frame(FrameType::GoAway, &payload, &mut out);
     let _ = send.write_all(&out).await;
@@ -367,7 +424,12 @@ async fn send_settings(send: &mut SendStream, config: &Http3Config) -> Result<()
         .map_err(|error| Error::Protocol(error.to_string()))
 }
 
-async fn uni_driver(connection: Connection, qpack: Arc<Mutex<QpackDecoder>>, closed: Arc<AtomicBool>) {
+async fn uni_driver(
+    connection: Connection,
+    qpack: Arc<Mutex<QpackDecoder>>,
+    closed: Arc<AtomicBool>,
+    peer_max_field_section: Arc<AtomicU64>,
+) {
     let mut control_seen = false;
     let mut encoder_seen = false;
     let mut decoder_seen = false;
@@ -382,65 +444,53 @@ async fn uni_driver(connection: Connection, qpack: Arc<Mutex<QpackDecoder>>, clo
         match stream_type {
             STREAM_CONTROL => {
                 if control_seen {
-                    connection.close(
-                        VarInt::from_u32(http3::H3_STREAM_CREATION_ERROR as u32),
-                        b"duplicate control stream",
-                    );
+                    connection.close(http3::H3_STREAM_CREATION_ERROR, b"duplicate control stream");
                     break;
                 }
                 control_seen = true;
                 let conn = connection.clone();
+                let task_peer_max = peer_max_field_section.clone();
                 tokio::spawn(async move {
-                    if let Err((code, reason)) = read_control_stream(recv).await {
-                        conn.close(VarInt::from_u32(code as u32), reason.as_bytes());
+                    if let Err((code, reason)) = read_control_stream(recv, task_peer_max).await {
+                        conn.close(code, reason.as_bytes());
                     }
                 });
             }
             STREAM_QPACK_ENCODER => {
                 if encoder_seen {
-                    connection.close(
-                        VarInt::from_u32(http3::H3_STREAM_CREATION_ERROR as u32),
-                        b"duplicate QPACK encoder stream",
-                    );
+                    connection.close(http3::H3_STREAM_CREATION_ERROR, b"duplicate QPACK encoder stream");
                     break;
                 }
                 encoder_seen = true;
                 let conn = connection.clone();
                 let qpack = qpack.clone();
                 tokio::spawn(async move {
-                    if feed_encoder_stream(recv, qpack).await.is_err() {
-                        conn.close(
-                            VarInt::from_u32(http3::QPACK_ENCODER_STREAM_ERROR as u32),
-                            b"QPACK encoder stream error",
-                        );
+                    if let Err((code, reason)) = feed_encoder_stream(recv, qpack).await {
+                        conn.close(code, reason.as_bytes());
                     }
                 });
             }
             STREAM_QPACK_DECODER => {
                 if decoder_seen {
-                    connection.close(
-                        VarInt::from_u32(http3::H3_STREAM_CREATION_ERROR as u32),
-                        b"duplicate QPACK decoder stream",
-                    );
+                    connection.close(http3::H3_STREAM_CREATION_ERROR, b"duplicate QPACK decoder stream");
                     break;
                 }
                 decoder_seen = true;
-                tokio::spawn(drain_stream(recv, MAX_CONTROL_FRAME));
+                let conn = connection.clone();
+                tokio::spawn(async move {
+                    if let Err((code, reason)) = drain_stream(recv, MAX_CONTROL_FRAME).await {
+                        conn.close(code, reason.as_bytes());
+                    }
+                });
             }
             STREAM_PUSH => {
-                connection.close(
-                    VarInt::from_u32(http3::H3_STREAM_CREATION_ERROR as u32),
-                    b"unexpected push stream",
-                );
+                connection.close(http3::H3_STREAM_CREATION_ERROR, b"unexpected push stream");
                 break;
             }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > 1024 {
-                    connection.close(
-                        VarInt::from_u32(http3::H3_EXCESSIVE_LOAD as u32),
-                        b"too many unknown unidirectional streams",
-                    );
+                    connection.close(http3::H3_EXCESSIVE_LOAD, b"too many unknown unidirectional streams");
                     break;
                 }
                 tokio::spawn(drain_unknown(recv));
@@ -458,9 +508,13 @@ fn first_control_frame_error(first: bool, frame_type: FrameType) -> Option<(u64,
     }
 }
 
-async fn read_control_stream(mut recv: RecvStream) -> Result<(), (u64, &'static str)> {
+async fn read_control_stream(
+    mut recv: RecvStream,
+    peer_max_field_section: Arc<AtomicU64>,
+) -> Result<(), (u64, &'static str)> {
     let mut first = true;
     let mut unknown = 0u32;
+    let mut known = 0u32;
     loop {
         let header = frame::read_frame_header(&mut recv, MAX_CONTROL_FRAME).await;
         let Some((frame_type, length)) = (match header {
@@ -471,6 +525,12 @@ async fn read_control_stream(mut recv: RecvStream) -> Result<(), (u64, &'static 
         };
         if let Some(error) = first_control_frame_error(first, frame_type) {
             return Err(error);
+        }
+        if matches!(frame_type, FrameType::Reserved(_)) {
+            return Err((http3::H3_FRAME_UNEXPECTED, "reserved HTTP/2 frame type"));
+        }
+        if matches!(frame_type, FrameType::Data) {
+            return Err((http3::H3_FRAME_UNEXPECTED, "DATA on the control stream"));
         }
         if matches!(frame_type, FrameType::Unknown(_)) {
             unknown = unknown.saturating_add(1);
@@ -493,38 +553,49 @@ async fn read_control_stream(mut recv: RecvStream) -> Result<(), (u64, &'static 
         match frame {
             Frame::Settings(settings) => {
                 if !first {
-                    return Err((http3::H3_SETTINGS_ERROR, "duplicate SETTINGS"));
+                    return Err((http3::H3_FRAME_UNEXPECTED, "duplicate SETTINGS"));
                 }
                 first = false;
                 let mut parsed = Settings::default();
                 if parsed.apply(&settings).is_err() {
                     return Err((http3::H3_SETTINGS_ERROR, "invalid SETTINGS"));
                 }
+                peer_max_field_section.store(parsed.max_field_section_size, Ordering::Release);
             }
-            Frame::GoAway(_) | Frame::MaxPushId(_) => {}
+            Frame::GoAway(_) | Frame::MaxPushId(_) => {
+                known = known.saturating_add(1);
+                if known > 10_000 {
+                    return Err((http3::H3_EXCESSIVE_LOAD, "too many control frames"));
+                }
+            }
             Frame::Headers(_)
-            | Frame::Data {
-                ..
-            }
             | Frame::PushPromise {
                 ..
-            }
-            | Frame::CancelPush(_) => {
+            } => {
                 return Err((http3::H3_FRAME_UNEXPECTED, "unexpected control frame"));
+            }
+            Frame::CancelPush(_) => {
+                // This server never sends PUSH_PROMISE, so no push ID is valid.
+                return Err((http3::H3_ID_ERROR, "CANCEL_PUSH for an unknown push ID"));
+            }
+            Frame::Data {
+                ..
+            } => {
+                return Err((http3::H3_FRAME_UNEXPECTED, "DATA on the control stream"));
             }
             _ => {}
         }
     }
 }
 
-async fn feed_encoder_stream(mut recv: RecvStream, qpack: Arc<Mutex<QpackDecoder>>) -> Result<(), Error> {
+async fn feed_encoder_stream(mut recv: RecvStream, qpack: Arc<Mutex<QpackDecoder>>) -> Result<(), (u64, &'static str)> {
     loop {
         let chunk = recv
             .read_chunk(16 * 1024, true)
             .await
-            .map_err(|error| Error::Protocol(error.to_string()))?;
+            .map_err(|_| (http3::H3_CLOSED_CRITICAL_STREAM, "QPACK encoder stream read error"))?;
         let Some(chunk) = chunk else {
-            return Ok(());
+            return Err((http3::H3_CLOSED_CRITICAL_STREAM, "QPACK encoder stream closed"));
         };
         if chunk.bytes.is_empty() {
             continue;
@@ -532,22 +603,23 @@ async fn feed_encoder_stream(mut recv: RecvStream, qpack: Arc<Mutex<QpackDecoder
         let mut decoder = qpack.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         decoder
             .feed_encoder_stream(&chunk.bytes)
-            .map_err(|error| Error::Protocol(error.to_string()))?;
+            .map_err(|_| (http3::QPACK_ENCODER_STREAM_ERROR, "QPACK encoder stream error"))?;
         let _ = decoder.take_instructions();
     }
 }
 
-async fn drain_stream(mut recv: RecvStream, limit: usize) {
+async fn drain_stream(mut recv: RecvStream, limit: usize) -> Result<(), (u64, &'static str)> {
     let mut total = 0usize;
     let mut buf = [0u8; 4096];
     loop {
         match recv.read(&mut buf).await {
-            Ok(None) | Ok(Some(0)) | Err(_) => return,
+            Ok(None) | Ok(Some(0)) | Err(_) => {
+                return Err((http3::H3_CLOSED_CRITICAL_STREAM, "QPACK decoder stream closed"));
+            }
             Ok(Some(read)) => {
                 total += read;
                 if total > limit {
-                    let _ = recv.stop(VarInt::from_u32(http3::H3_EXCESSIVE_LOAD as u32));
-                    return;
+                    return Err((http3::H3_EXCESSIVE_LOAD, "QPACK decoder stream exceeded its limit"));
                 }
             }
         }
@@ -563,7 +635,7 @@ async fn drain_unknown(mut recv: RecvStream) {
             Ok(Some(read)) => {
                 total += read;
                 if total > MAX_UNKNOWN_STREAM_BYTES {
-                    let _ = recv.stop(VarInt::from_u32(http3::H3_EXCESSIVE_LOAD as u32));
+                    let _ = recv.stop(http3::H3_EXCESSIVE_LOAD);
                     return;
                 }
             }
@@ -585,9 +657,13 @@ struct BodyReader {
     received: u64,
     remaining: u64,
     unknown_bytes: usize,
+    cheap_frames: u32,
+    trailers_seen: bool,
     finished: bool,
     qpack_failed: Arc<AtomicBool>,
     length_mismatch: Arc<AtomicBool>,
+    connection_error: Arc<AtomicU64>,
+    body_received: Arc<AtomicU64>,
 }
 
 impl BodyReader {
@@ -620,6 +696,17 @@ impl BodyReader {
                 }
                 self.remaining -= chunk.len() as u64;
                 self.received = self.received.saturating_add(chunk.len() as u64);
+                self.body_received.store(self.received, Ordering::Release);
+                if let Some(declared) = self.declared
+                    && self.received > declared
+                {
+                    self.length_mismatch.store(true, Ordering::Release);
+                    self.finished = true;
+                    return Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Content-Length does not match the body",
+                    )));
+                }
                 if self.common.max_body_bytes != 0 && self.received > self.common.max_body_bytes as u64 {
                     self.finished = true;
                     return Some(Err(io::Error::new(
@@ -655,9 +742,32 @@ impl BodyReader {
 
             match frame_type {
                 FrameType::Data => {
+                    if self.trailers_seen {
+                        self.finished = true;
+                        return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "DATA after trailers")));
+                    }
+                    if length == 0 {
+                        self.cheap_frames = self.cheap_frames.saturating_add(1);
+                        if self.cheap_frames > 10_000 {
+                            self.finished = true;
+                            return Some(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many empty request frames",
+                            )));
+                        }
+                    } else {
+                        self.cheap_frames = 0;
+                    }
                     self.remaining = length;
                 }
                 FrameType::Headers => {
+                    if self.trailers_seen {
+                        self.finished = true;
+                        self.connection_error
+                            .store(http3::H3_FRAME_UNEXPECTED, Ordering::Release);
+                        return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "multiple trailer sections")));
+                    }
+                    self.trailers_seen = true;
                     let payload = match frame::read_payload(recv, length, self.config.max_header_block).await {
                         Ok(payload) => payload,
                         Err(error) => {
@@ -669,13 +779,32 @@ impl BodyReader {
                         let mut decoder = self.qpack.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         decoder.decode_trailers(&payload)
                     };
-                    if decoded.is_err() {
-                        self.qpack_failed.store(true, Ordering::Release);
+                    if let Err(error) = decoded {
+                        let (fatal, _) = crate::http3::qpack_failure(&error);
+                        if fatal {
+                            self.qpack_failed.store(true, Ordering::Release);
+                        } else {
+                            self.length_mismatch.store(true, Ordering::Release);
+                        }
                         self.finished = true;
                         return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "QPACK trailer error")));
                     }
                 }
+                FrameType::Reserved(_) => {
+                    self.finished = true;
+                    self.connection_error
+                        .store(http3::H3_FRAME_UNEXPECTED, Ordering::Release);
+                    return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "reserved HTTP/2 frame type")));
+                }
                 FrameType::Unknown(_) => {
+                    self.cheap_frames = self.cheap_frames.saturating_add(1);
+                    if self.cheap_frames > 10_000 {
+                        self.finished = true;
+                        return Some(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many unknown request frames",
+                        )));
+                    }
                     self.unknown_bytes = self.unknown_bytes.saturating_add(length as usize);
                     if self.unknown_bytes > MAX_UNKNOWN_STREAM_BYTES {
                         self.finished = true;
@@ -698,6 +827,7 @@ impl BodyReader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     mut recv: RecvStream,
     mut send: SendStream,
@@ -708,31 +838,52 @@ async fn handle_request(
     config: Http3Config,
     common: HttpCommon,
     default_headers: Arc<HeaderMap>,
+    peer_max_field_section: Arc<AtomicU64>,
+    dispatch: Arc<DispatchBudget>,
 ) -> Result<(), RequestFailure> {
-    let Some((frame_type, length)) = frame::read_frame_header(&mut recv, config.max_header_block)
-        .await
-        .map_err(|_| RequestFailure::Connection(http3::H3_FRAME_ERROR as u32))?
-    else {
+    let frame_type_and_length = match frame::read_frame_header(&mut recv, config.max_header_block).await {
+        Ok(value) => value,
+        Err(frame::FrameError::Reset(code)) => {
+            // A reset before the request head is a cancelled request, not a
+            // connection error. Close the send side so the stream is reaped.
+            reset(&mut send, &mut recv, code);
+            return Ok(());
+        }
+        Err(_) => return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32)),
+    };
+    let Some((frame_type, length)) = frame_type_and_length else {
         return Ok(());
     };
     if frame_type != FrameType::Headers {
-        reset(&mut send, &mut recv, http3::H3_FRAME_UNEXPECTED);
-        return Ok(());
+        return Err(RequestFailure::Connection(http3::H3_FRAME_UNEXPECTED as u32));
     }
-    let payload = frame::read_payload(&mut recv, length, config.max_header_block)
-        .await
-        .map_err(|_| RequestFailure::Connection(http3::H3_FRAME_ERROR as u32))?;
+    let payload = match frame::read_payload(&mut recv, length, config.max_header_block).await {
+        Ok(payload) => payload,
+        Err(frame::FrameError::Reset(code)) => {
+            reset(&mut send, &mut recv, code);
+            return Ok(());
+        }
+        Err(_) => return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32)),
+    };
     let head = {
         let mut decoder = qpack.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         decoder.decode_request(&payload)
     };
     let head = match head {
         Ok(head) => head,
-        Err(_) => {
-            reset(&mut send, &mut recv, http3::QPACK_DECOMPRESSION_FAILED);
-            return Err(RequestFailure::Connection(http3::QPACK_DECOMPRESSION_FAILED as u32));
+        Err(error) => {
+            let (fatal, code) = crate::http3::qpack_failure(&error);
+            reset(&mut send, &mut recv, code);
+            if fatal {
+                return Err(RequestFailure::Connection(code as u32));
+            }
+            return Ok(());
         }
     };
+    if recv.is_reset().await || send.is_stopped().await {
+        reset(&mut send, &mut recv, http3::H3_REQUEST_CANCELLED);
+        return Ok(());
+    }
     if head.scheme.as_deref() != Some("https") {
         reset(&mut send, &mut recv, http3::H3_MESSAGE_ERROR);
         return Ok(());
@@ -769,22 +920,34 @@ async fn handle_request(
     if head.headers.get_all(HOST).len() > 1 {
         return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
     }
-    if let Some(host) = head.headers.get(HOST).and_then(|value| value.to_str().ok())
-        && let Some(authority) = head.authority.as_deref()
-        && !host.eq_ignore_ascii_case(authority)
-    {
-        return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+    if let Some(host) = head.headers.get(HOST) {
+        let Ok(host) = host.to_str() else {
+            return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+        };
+        if host.is_empty() || crate::http_types::uri::validate_authority(host).is_err() {
+            return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+        }
+        if let Some(authority) = head.authority.as_deref()
+            && !host.eq_ignore_ascii_case(authority)
+        {
+            return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+        }
     }
     if head.method == Method::QUERY && !head.headers.contains_key(CONTENT_TYPE) {
         return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
     }
     let head_request = head.method == Method::HEAD;
-    let uri = head
-        .path
-        .parse()
-        .map_err(|_| RequestFailure::Connection(http3::H3_MESSAGE_ERROR as u32))?;
+    let uri = match crate::http_types::uri::parse_path_and_query(&head.path, head.method == Method::OPTIONS) {
+        Ok(uri) => uri,
+        Err(_) => {
+            reset(&mut send, &mut recv, http3::H3_MESSAGE_ERROR);
+            return Ok(());
+        }
+    };
     let qpack_failed = Arc::new(AtomicBool::new(false));
     let length_mismatch = Arc::new(AtomicBool::new(false));
+    let connection_error = Arc::new(AtomicU64::new(0));
+    let body_received = Arc::new(AtomicU64::new(0));
     let recv = Arc::new(tokio::sync::Mutex::new(Some(recv)));
     let reader = BodyReader {
         recv: recv.clone(),
@@ -795,9 +958,13 @@ async fn handle_request(
         received: 0,
         remaining: 0,
         unknown_bytes: 0,
+        cheap_frames: 0,
+        trailers_seen: false,
         finished: false,
         qpack_failed: qpack_failed.clone(),
         length_mismatch: length_mismatch.clone(),
+        connection_error: connection_error.clone(),
+        body_received: body_received.clone(),
     };
     let body = RequestBody::stream(futures_util::stream::unfold(reader, |mut reader| async move {
         reader.next_chunk().await.map(|item| (item, reader))
@@ -821,14 +988,54 @@ async fn handle_request(
         server: Some(server),
     };
     let request = Request::from_parts(parts, body);
+    let recv_reset = {
+        let guard = recv.lock().await;
+        match guard.as_ref() {
+            Some(recv) => recv.is_reset().await,
+            None => false,
+        }
+    };
+    if recv_reset || send.is_stopped().await {
+        cancel_shared(&mut send, &recv).await;
+        return Ok(());
+    }
+    loop {
+        let recv_reset = {
+            let guard = recv.lock().await;
+            match guard.as_ref() {
+                Some(recv) => recv.is_reset().await,
+                None => false,
+            }
+        };
+        if recv_reset || send.is_stopped().await {
+            cancel_shared(&mut send, &recv).await;
+            return Ok(());
+        }
+        if dispatch.try_acquire() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let recv_reset = {
+        let guard = recv.lock().await;
+        match guard.as_ref() {
+            Some(recv) => recv.is_reset().await,
+            None => false,
+        }
+    };
+    if recv_reset || send.is_stopped().await {
+        dispatch.refund();
+        cancel_shared(&mut send, &recv).await;
+        return Ok(());
+    }
     let response = match timeout(common.request_timeout, AssertUnwindSafe(handler.call(request)).catch_unwind()).await {
         Ok(Ok(Ok(response))) | Ok(Ok(Err(response))) => response,
         Ok(Err(_)) => Response::from(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => {
-            let _ = send.reset(VarInt::from_u32(http3::H3_REQUEST_CANCELLED as u32));
+            let _ = send.reset(http3::H3_REQUEST_CANCELLED);
             let mut guard = recv.lock().await;
             if let Some(mut stream) = guard.take() {
-                let _ = stream.stop(VarInt::from_u32(http3::H3_REQUEST_CANCELLED as u32));
+                let _ = stream.stop(http3::H3_REQUEST_CANCELLED);
             }
             return Ok(());
         }
@@ -836,8 +1043,12 @@ async fn handle_request(
     if qpack_failed.load(Ordering::Acquire) {
         return Err(RequestFailure::Connection(http3::QPACK_DECOMPRESSION_FAILED as u32));
     }
+    let protocol_error = connection_error.load(Ordering::Acquire);
+    if protocol_error != 0 {
+        return Err(RequestFailure::Connection(protocol_error as u32));
+    }
     if length_mismatch.load(Ordering::Acquire) {
-        let _ = send.reset(VarInt::from_u32(http3::H3_MESSAGE_ERROR as u32));
+        let _ = send.reset(http3::H3_MESSAGE_ERROR);
         return Ok(());
     }
     let max_response = common.max_response_body_bytes;
@@ -847,53 +1058,110 @@ async fn handle_request(
         }
         _ => response,
     };
-    let (result, ()) = tokio::join!(
-        send_response(&mut send, response, head_request, common, &default_headers),
-        drain_body(recv.clone(), common.max_body_bytes),
+    let (result, drained) = tokio::join!(
+        send_response(
+            &mut send,
+            response,
+            head_request,
+            common,
+            &default_headers,
+            peer_max_field_section.load(Ordering::Acquire),
+        ),
+        drain_body(recv.clone(), common.max_body_bytes, declared, body_received),
     );
+    match drained {
+        Ok(()) => {}
+        Err(RequestFailure::Stream) => {
+            let _ = send.reset(http3::H3_MESSAGE_ERROR);
+            return Ok(());
+        }
+        Err(RequestFailure::Connection(code)) => {
+            return Err(RequestFailure::Connection(code));
+        }
+    }
     let mut guard = recv.lock().await;
     if let Some(mut stream) = guard.take() {
-        let _ = stream.stop(VarInt::from_u32(http3::H3_REQUEST_CANCELLED as u32));
+        let _ = stream.stop(http3::H3_REQUEST_CANCELLED);
     }
     drop(guard);
     result.map_err(|_| RequestFailure::Stream)
 }
 
-async fn drain_body(recv: Arc<tokio::sync::Mutex<Option<RecvStream>>>, limit: usize) {
+async fn drain_body(
+    recv: Arc<tokio::sync::Mutex<Option<RecvStream>>>,
+    limit: usize,
+    declared: Option<u64>,
+    body_received: Arc<AtomicU64>,
+) -> Result<(), RequestFailure> {
+    let already = body_received.load(Ordering::Acquire);
     let mut guard = recv.lock().await;
     let Some(recv) = guard.as_mut() else {
-        return;
+        return if declared.is_none_or(|declared| already == declared) {
+            Ok(())
+        } else {
+            Err(RequestFailure::Stream)
+        };
     };
     let mut total = 0u64;
+    let mut trailers_seen = false;
+    let mut cheap_frames = 0u32;
     loop {
-        let header = frame::read_frame_header(recv, MAX_CONTROL_FRAME).await;
-        let Some((frame_type, length)) = (match header {
+        let Some((frame_type, length)) = (match frame::read_frame_header(recv, MAX_CONTROL_FRAME).await {
             Ok(header) => header,
-            Err(_) => return,
+            Err(frame::FrameError::Reset(_)) => return Ok(()),
+            Err(_) => return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32)),
         }) else {
-            return;
+            return if declared.is_none_or(|declared| already.saturating_add(total) == declared) {
+                Ok(())
+            } else {
+                Err(RequestFailure::Stream)
+            };
         };
         match frame_type {
             FrameType::Data => {
+                if trailers_seen {
+                    return Err(RequestFailure::Connection(http3::H3_FRAME_UNEXPECTED as u32));
+                }
+                if (limit != 0 && total.saturating_add(length) > limit as u64)
+                    || declared.is_some_and(|declared| total.saturating_add(length) > declared)
+                {
+                    return Err(RequestFailure::Stream);
+                }
+                if length == 0 {
+                    cheap_frames = cheap_frames.saturating_add(1);
+                    if cheap_frames > 10_000 {
+                        return Err(RequestFailure::Connection(http3::H3_EXCESSIVE_LOAD as u32));
+                    }
+                } else {
+                    cheap_frames = 0;
+                }
                 if frame::skip_payload(recv, length).await.is_err() {
-                    return;
+                    return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32));
                 }
                 total = total.saturating_add(length);
-                if limit != 0 && total > limit as u64 {
-                    return;
-                }
             }
             FrameType::Headers => {
+                if trailers_seen {
+                    return Err(RequestFailure::Connection(http3::H3_FRAME_UNEXPECTED as u32));
+                }
+                trailers_seen = true;
                 if frame::read_payload(recv, length, MAX_CONTROL_FRAME).await.is_err() {
-                    return;
+                    return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32));
                 }
             }
             FrameType::Unknown(_) => {
+                cheap_frames = cheap_frames.saturating_add(1);
+                if cheap_frames > 10_000 {
+                    return Err(RequestFailure::Connection(http3::H3_EXCESSIVE_LOAD as u32));
+                }
                 if frame::skip_payload(recv, length).await.is_err() {
-                    return;
+                    return Err(RequestFailure::Connection(http3::H3_FRAME_ERROR as u32));
                 }
             }
-            _ => return,
+            FrameType::Reserved(_) => {
+                return Err(RequestFailure::Connection(http3::H3_FRAME_UNEXPECTED as u32));
+            }
+            _ => return Err(RequestFailure::Connection(http3::H3_FRAME_UNEXPECTED as u32)),
         }
     }
 }
@@ -905,10 +1173,10 @@ async fn reject(
     common: HttpCommon,
     default_headers: &HeaderMap,
 ) -> Result<(), RequestFailure> {
-    send_response(send, Response::from(status), false, common, default_headers)
+    send_response(send, Response::from(status), false, common, default_headers, u64::MAX)
         .await
         .map_err(|_| RequestFailure::Stream)?;
-    let _ = recv.stop(VarInt::from_u32(http3::H3_REQUEST_CANCELLED as u32));
+    let _ = recv.stop(http3::H3_REQUEST_CANCELLED);
     Ok(())
 }
 
@@ -918,9 +1186,14 @@ async fn send_response(
     head_request: bool,
     common: HttpCommon,
     default_headers: &HeaderMap,
+    peer_max_field_section: u64,
 ) -> Result<(), Error> {
     let max_body = common.max_response_body_bytes;
     let (mut parts, mut body) = response.into_parts();
+    if parts.status.is_informational() {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        parts.headers.clear();
+    }
     let no_body = head_request
         || parts.status == StatusCode::NO_CONTENT
         || parts.status == StatusCode::NOT_MODIFIED
@@ -934,10 +1207,8 @@ async fn send_response(
     ] {
         parts.headers.remove(name);
     }
-    if !parts.headers.contains_key(DATE)
-        && let Ok(value) = HeaderValue::from_str(&super::date::http_date())
-    {
-        parts.headers.insert(DATE, value);
+    if !parts.headers.contains_key(DATE) {
+        let _ = parts.headers.try_insert(DATE, super::date::http_date_value());
     }
     parts.headers.remove(CONTENT_LENGTH);
     if let Some(length) = body.len() {
@@ -947,22 +1218,34 @@ async fn send_response(
             });
         }
         if head_request || !no_body {
-            parts.headers.insert(
+            let _ = parts.headers.try_insert(
                 CONTENT_LENGTH,
                 HeaderValue::from_str(&length.to_string()).expect("valid content length"),
             );
         }
     }
     for (name, value) in default_headers {
+        if is_connection_specific(name) {
+            continue;
+        }
         if !parts.headers.contains_key(name) {
-            parts.headers.insert(name.clone(), value.clone());
+            let _ = parts.headers.try_insert(name.clone(), value.clone());
         }
     }
-    let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.headers.iter().count() + 1);
+    let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.headers.len() + 1);
     let status = parts.status.as_u16().to_string();
     fields.push((b":status", status.as_bytes()));
+    let mut decoded_size = 32 + status.len();
     for (name, value) in &parts.headers {
+        decoded_size = decoded_size
+            .saturating_add(name.as_str().len())
+            .saturating_add(value.as_bytes().len())
+            .saturating_add(32);
         fields.push((name.as_str().as_bytes(), value.as_bytes()));
+    }
+    if peer_max_field_section != u64::MAX && decoded_size as u64 > peer_max_field_section {
+        let _ = send.reset(http3::H3_INTERNAL_ERROR);
+        return Err(Error::Protocol("response headers exceed the peer's field-section limit".into()));
     }
     let block = QpackEncoder::new().encode(&fields);
     let mut out = BytesMut::new();
@@ -980,7 +1263,7 @@ async fn send_response(
         let chunk = chunk.map_err(|error| Error::Protocol(error.to_string()))?;
         total = total.saturating_add(chunk.len());
         if max_body != 0 && total > max_body {
-            let _ = send.reset(VarInt::from_u32(http3::H3_INTERNAL_ERROR as u32));
+            let _ = send.reset(http3::H3_INTERNAL_ERROR);
             return Err(Error::BodyTooLarge {
                 limit: max_body,
             });
@@ -1002,10 +1285,24 @@ async fn send_response(
     Ok(())
 }
 
+async fn cancel_shared(send: &mut SendStream, recv: &Arc<tokio::sync::Mutex<Option<RecvStream>>>) {
+    let _ = send.reset(http3::H3_REQUEST_CANCELLED);
+    let mut guard = recv.lock().await;
+    if let Some(recv) = guard.as_mut() {
+        let _ = recv.stop(http3::H3_REQUEST_CANCELLED);
+    }
+}
+
 fn reset(send: &mut SendStream, recv: &mut RecvStream, code: u64) {
-    let code = VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0));
     let _ = send.reset(code);
     let _ = recv.stop(code);
+}
+
+fn is_connection_specific(name: &crate::http_types::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "te"
+    )
 }
 
 fn content_length(headers: &HeaderMap) -> Result<Option<u64>, Error> {
@@ -1016,10 +1313,13 @@ fn content_length(headers: &HeaderMap) -> Result<Option<u64>, Error> {
     if values.next().is_some() {
         return Err(Error::BadRequest("duplicate Content-Length".into()));
     }
-    first
+    let text = first
         .to_str()
-        .map_err(|_| Error::BadRequest("invalid Content-Length".into()))?
-        .parse()
+        .map_err(|_| Error::BadRequest("invalid Content-Length".into()))?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::BadRequest("invalid Content-Length".into()));
+    }
+    text.parse()
         .map(Some)
         .map_err(|_| Error::BadRequest("invalid Content-Length".into()))
 }
@@ -1029,6 +1329,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plus_content_length_is_rejected() {
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("+5"));
+        assert!(content_length(&headers).is_err());
+    }
+
+    #[test]
     fn duplicate_content_length_is_rejected() {
         let mut headers = HeaderMap::new();
         headers.append(CONTENT_LENGTH, HeaderValue::from_static("1"));
@@ -1036,15 +1343,108 @@ mod tests {
         assert!(content_length(&headers).is_err());
     }
 
-    #[test]
-    fn token_aead_round_trips() {
-        use quinn_proto::crypto::HandshakeTokenKey;
-        let key = TokenKey::new().unwrap();
-        let aead = key.aead_from_hkdf(b"random");
-        let mut data = b"token".to_vec();
-        aead.seal(&mut data, b"aad").unwrap();
-        let opened = aead.open(&mut data, b"aad").unwrap();
-        assert_eq!(opened, b"token");
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn setup_timeout_closes_a_peer_that_grants_no_uni_streams() {
+        use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+        use quic::{ClientConfig, Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+            version,
+        };
+        use tokio::time::timeout as tokio_timeout;
+
+        use crate::server::{Http3Server, Http3ServerConfig};
+
+        let certs = vec![
+            CertificateDer::from(include_bytes!("../tests/assets/mldsa65-leaf-cert.der").to_vec()),
+            CertificateDer::from(include_bytes!("../tests/assets/mldsa65-ca-cert.der").to_vec()),
+        ];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../tests/assets/mldsa65-leaf-key.der").to_vec(),
+        ));
+        let provider = Arc::new(crypto_rustls::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let addr: SocketAddr = socket.local_addr().unwrap();
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(
+            Http3Server::new(
+                |_request: Request| async { Ok::<_, Response>(Response::from_text("ok")) },
+                Http3ServerConfig {
+                    tls: Some(Arc::new(server_tls)),
+                    request_timeout: Duration::from_millis(100),
+                    ..Default::default()
+                },
+            )
+            .shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .serve(socket),
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../tests/assets/mldsa65-ca-cert.der").to_vec(),
+            ))
+            .unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        client_tls.enable_early_data = false;
+        let crypto = crate::http3::tls::QuicClientConfig::new(Arc::new(client_tls)).unwrap();
+        let mut client_config = ClientConfig::new(Arc::new(crypto));
+        let mut transport = TransportConfig::default();
+        // Withhold all unidirectional stream credit so the server blocks while
+        // opening its control/QPACK streams.
+        transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+        transport.max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(5)).unwrap()));
+        client_config.transport_config(Arc::new(transport));
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let runtime = quic::default_runtime().unwrap();
+        let reset_key = crate::http3::tls::reset_key().unwrap();
+        let endpoint = Endpoint::new(EndpointConfig::new(reset_key), None, socket, runtime).unwrap();
+        let connection = tokio_timeout(
+            Duration::from_secs(5),
+            endpoint.connect_with(client_config, addr, "example.com").unwrap(),
+        )
+        .await
+        .expect("handshake must complete")
+        .expect("connection");
+
+        let closed = tokio_timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("the server must not wait forever for stream credit");
+        match closed {
+            quic::ConnectionError::ConnectionClosed {
+                code,
+                reason,
+            } => {
+                assert_eq!(code, http3::H3_INTERNAL_ERROR);
+                assert!(reason.contains("HTTP/3 stream setup timed out"));
+            }
+            other => panic!("unexpected close: {other:?}"),
+        }
+
+        endpoint.close(0, b"done");
+        endpoint.wait_idle().await;
+        let _ = stop.send(());
+        let _ = tokio_timeout(Duration::from_secs(5), server).await;
     }
 
     #[test]

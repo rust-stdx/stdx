@@ -183,34 +183,10 @@ pub(crate) fn doh_transport(
 }
 
 /// Rejects DoH endpoints that could alter the request authority or inject
-/// control characters into the URL. Endpoints come from configuration, but
-/// configuration is often assembled from environment variables or URIs.
+/// control characters into the URL.
 #[cfg(feature = "dns")]
 fn validate_endpoint(endpoint: &::dns::DohEndpoint<'_>) -> Result<(), ::dns::Error> {
-    let forbidden = |byte: u8| byte.is_ascii_control() || byte == b' ' || byte == b'\t';
-
-    if endpoint.server_name.is_empty()
-        || endpoint
-            .server_name
-            .bytes()
-            .any(|byte| forbidden(byte) || matches!(byte, b'/' | b'@' | b'?' | b'#' | b'[' | b']'))
-    {
-        return Err(::dns::Error::Doh("invalid DNS-over-HTTPS server name".to_owned()));
-    }
-    // A colon is valid only in an IPv6 literal. In a DNS name it would be
-    // interpreted as a port separator when the URL is assembled.
-    if endpoint.server_name.parse::<IpAddr>().is_err() && endpoint.server_name.contains(':') {
-        return Err(::dns::Error::Doh("invalid DNS-over-HTTPS server name".to_owned()));
-    }
-    if !endpoint.path.starts_with('/')
-        || endpoint
-            .path
-            .bytes()
-            .any(|byte| forbidden(byte) || matches!(byte, b'?' | b'#'))
-    {
-        return Err(::dns::Error::Doh("invalid DNS-over-HTTPS path".to_owned()));
-    }
-    Ok(())
+    endpoint.validate()
 }
 
 #[cfg(feature = "dns")]

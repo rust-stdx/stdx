@@ -9,7 +9,6 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use small_collections::SmallVec;
 use tokio::time::{Instant, Sleep};
 use url::Url;
 
@@ -17,10 +16,16 @@ use url::Url;
 use crate::pool::H2Lease;
 use crate::{
     error::{Error, TimeoutPhase},
-    http_types::Response,
+    http_types::{Response, header::CONTENT_LENGTH},
     pool::H1Lease,
     timeout::{deadline_after, min_deadline},
 };
+
+/// Upper bound on the buffer reserved from an untrusted `Content-Length`.
+///
+/// A peer can advertise an arbitrarily large length, so the hint is capped
+/// before it influences the allocation size.
+const MAX_BODY_PREALLOC: usize = 2 * 1024 * 1024;
 
 /// Client-only context attached to [`ResponseBody`].
 #[derive(Clone, Debug)]
@@ -257,8 +262,10 @@ impl Response {
     }
 
     async fn collect_with_limit(self, limit: Option<usize>) -> Result<Vec<u8>, Error> {
+        let hint = self.body_length_hint(limit);
         let mut body = self.body;
-        let mut chunks: SmallVec<Bytes, 8> = SmallVec::new();
+        let mut out = Vec::new();
+        let mut hinted = false;
         let mut total = 0usize;
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
@@ -270,15 +277,46 @@ impl Response {
                     limit,
                 });
             }
-            chunks.push(chunk);
-        }
-        // Copy once into a correctly-sized buffer instead of repeatedly
-        // reallocating a growing `Vec` as chunks arrive.
-        let mut out = Vec::with_capacity(total);
-        for chunk in chunks {
+            // Reserve only once the peer has actually sent data, so a lying
+            // Content-Length cannot allocate memory for a body that never
+            // arrives. The hint is capped; see `MAX_BODY_PREALLOC`.
+            if !hinted {
+                hinted = true;
+                if hint > 0 {
+                    out.reserve(hint.max(chunk.len()));
+                }
+            }
+            // Accumulate into one buffer instead of retaining every chunk and
+            // copying them a second time. Peak memory is closer to the body
+            // size rather than twice it.
             out.extend_from_slice(&chunk);
         }
         Ok(out)
+    }
+
+    /// Returns a capped allocation hint derived from a single `Content-Length`.
+    ///
+    /// Invalid, duplicate, or unreasonably large values return `0` or the cap
+    /// respectively. The body limit, when set, is applied as well.
+    fn body_length_hint(&self, limit: Option<usize>) -> usize {
+        let mut values = self.headers.get_all(CONTENT_LENGTH).iter();
+        let Some(value) = values.next() else {
+            return 0;
+        };
+        if values.next().is_some() {
+            return 0;
+        }
+        let Ok(text) = value.to_str() else {
+            return 0;
+        };
+        let Ok(length) = text.parse::<usize>() else {
+            return 0;
+        };
+        let hint = length.min(MAX_BODY_PREALLOC);
+        match limit {
+            Some(limit) => hint.min(limit),
+            None => hint,
+        }
     }
 
     /// Consumes the response and decodes the body as UTF-8.
@@ -428,6 +466,7 @@ fn _assert_response_send() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_types::HeaderValue;
 
     #[tokio::test]
     async fn empty_and_byte_bodies() {
@@ -436,6 +475,34 @@ mod tests {
 
         let response = Response::new(Bytes::from_static(b"hello"));
         assert_eq!(response.bytes().await.unwrap(), Bytes::from_static(b"hello"));
+    }
+
+    #[tokio::test]
+    async fn content_length_hint_is_capped_and_only_used_when_data_arrives() {
+        let mut response = Response::new(Bytes::from_static(b"hello"));
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("9999999999"));
+        let before = alloc_counter::counters();
+        let bytes = response.bytes().await.unwrap();
+        let delta = alloc_counter::counters().delta(before);
+        assert_eq!(&bytes[..], b"hello");
+        assert!(
+            delta.bytes <= (MAX_BODY_PREALLOC + 64 * 1024) as u64,
+            "a huge Content-Length reserved {} bytes",
+            delta.bytes
+        );
+
+        // A lying Content-Length must not allocate for a body that never
+        // arrives.
+        let mut response = Response::new(());
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("9999999999"));
+        let before = alloc_counter::counters();
+        assert!(response.bytes().await.unwrap().is_empty());
+        let delta = alloc_counter::counters().delta(before);
+        assert_eq!(delta.bytes, 0, "empty body reserved {} bytes", delta.bytes);
     }
 
     #[tokio::test]

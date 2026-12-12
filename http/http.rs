@@ -5,7 +5,7 @@
 //! `hyper`, `hyper-util`, `tower`, `http`, or platform certificate verifier
 //! dependencies. DNS is provided by the optional [`dns`](https://docs.rs/dns)
 //! feature, TLS always uses the stdx [`crypto_rustls`] provider, HTTP/3 runs on
-//! quinn, and the connection pool is implemented in this crate.
+//! the in-tree QUIC transport, and the connection pool is implemented in this crate.
 //!
 //! The low-level protocol codecs are public in [`http1`], [`http2`], and
 //! [`http3`] for packages that need frame or message codecs without the
@@ -171,7 +171,8 @@
 //! - `headers_timeout` starts after the request body has been handed to the
 //!   protocol encoder, matching Go's `ResponseHeaderTimeout` semantics. A
 //!   separate `write_timeout` (five minutes by default) bounds a request that
-//!   a peer refuses to accept via stream or flow-control credit.
+//!   a peer refuses to accept via stream or flow-control credit, including
+//!   HTTP/3 streams that are never granted credit.
 //! - Request framing headers are normalized by default. Per-request
 //!   [`FramingPolicy::Verbatim`] preserves the caller's framing headers for
 //!   server-correctness testing and disables reuse, retries, and redirects.

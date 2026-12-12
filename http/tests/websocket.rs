@@ -1068,3 +1068,62 @@ async fn http2_send_queue_overflow_fails_the_stream() {
         "the stream must fail before all 2 MiB is accepted (failed after {sends} sends)"
     );
 }
+
+#[tokio::test]
+async fn fed_message_is_sent_before_close() {
+    let opcodes = Arc::new(Mutex::new(Vec::new()));
+    let recorded = opcodes.clone();
+    let handler: WsHandler = Arc::new(move |mut conn| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            loop {
+                let Ok(frame) = conn.read_frame().await else {
+                    break;
+                };
+                recorded.lock().unwrap().push(frame.opcode);
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+    });
+    let server = ws_server(handler).await;
+    let client = Client::new().build().unwrap();
+    let mut ws = client
+        .websocket(WebSocketRequest::new(server.ws_url("/")))
+        .await
+        .unwrap();
+    ws.feed(Message::text("final")).await.unwrap();
+    let _ = ws.close(CloseCode::NORMAL, "bye").await;
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let opcodes = opcodes.lock().unwrap().clone();
+    let close = opcodes.iter().position(|opcode| *opcode == 0x8);
+    let data = opcodes.iter().rposition(|opcode| matches!(*opcode, 0x0..=0x2));
+    assert!(
+        matches!((close, data), (Some(close), Some(data)) if data < close),
+        "DATA must not follow Close: {opcodes:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_ws_url_does_not_panic() {
+    use std::panic::AssertUnwindSafe;
+
+    use futures_util::FutureExt;
+
+    let client = Client::new().build().unwrap();
+    let result = AssertUnwindSafe(client.websocket(WebSocketRequest::new("ws://example.com/foo%")))
+        .catch_unwind()
+        .await;
+    assert!(result.is_ok(), "Client::websocket panicked on an invalid percent escape");
+    assert!(result.unwrap().is_err(), "an invalid percent escape must be an error");
+}
+
+#[test]
+fn reserved_close_codes_cannot_be_sent() {
+    for code in [1004, 1005, 1006, 1015, 1016, 2999, 5000] {
+        assert!(!CloseCode::is_valid_send(code), "{code} must not be sendable");
+    }
+}

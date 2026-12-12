@@ -170,6 +170,26 @@ fn write_request_target(out: &mut BytesMut, request: &crate::Request, authority:
     Ok(())
 }
 
+/// Writes `{:x}\r\n` into `out` and returns the used length.
+pub(crate) fn encode_chunk_size(mut len: usize, out: &mut [u8; 20]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 16];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = HEX[len & 0xf];
+        len >>= 4;
+        if len == 0 {
+            break;
+        }
+    }
+    let count = digits.len() - index;
+    out[..count].copy_from_slice(&digits[index..]);
+    out[count] = b'\r';
+    out[count + 1] = b'\n';
+    count + 2
+}
+
 fn write_header(out: &mut BytesMut, name: &[u8], value: &[u8]) {
     out.extend_from_slice(name);
     out.extend_from_slice(b": ");
@@ -264,6 +284,15 @@ mod tests {
         encode_request(&request, "example.com", RequestFraming::Normalize, &mut out).unwrap();
         let text = String::from_utf8(out.to_vec()).unwrap();
         assert!(text.contains("content-length: 0\r\n"));
+    }
+
+    #[test]
+    fn chunk_size_lines_are_strict_hex() {
+        let mut buf = [0u8; 20];
+        for (value, expected) in [(0usize, "0\r\n"), (5, "5\r\n"), (255, "ff\r\n"), (65536, "10000\r\n")] {
+            let len = encode_chunk_size(value, &mut buf);
+            assert_eq!(&buf[..len], expected.as_bytes());
+        }
     }
 
     #[test]

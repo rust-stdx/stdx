@@ -1,9 +1,8 @@
 //! An independent HTTP/3 test server.
 //!
-//! This intentionally implements the server-side QUIC crypto adapter locally
-//! instead of enabling quinn's `rustls-ring` feature, so the test build keeps
-//! the same no-C/no-ring property as the library. The HTTP/3 layer uses the
-//! public `http::http3` codecs.
+//! The server runs on the in-tree `quic` transport and uses the public
+//! `http::http3` codecs. It deliberately supports raw writes and malformed
+//! frames so the client's robustness tests can exercise adversarial servers.
 
 use std::{
     fmt,
@@ -12,31 +11,20 @@ use std::{
     time::Duration,
 };
 
-use ::crypto::{
-    Aead, Hasher,
-    aes::{Aes128Gcm, Aes256Gcm},
-    sha2::Sha256,
-};
 use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use http::{
-    Request, Response, StatusCode, Uri,
+    Request, Response, Uri,
     http3::{
         frame::{self, FrameType},
         qpack::{QpackDecoder, QpackEncoder},
         settings::Settings,
     },
 };
-use quinn::{
-    Connection as QuinnConnection, ConnectionId, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, Side,
-    TransportConfig,
-    crypto::{
-        self, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey, HmacKey, KeyPair, Keys,
-        ServerConfig as CryptoServerConfig, Session, UnsupportedVersion,
-    },
+use quic::{
+    Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, SystemRandom, TransportConfig,
+    proto::token::TokenKey, rustls::ServerConfigImpl,
 };
-use quinn_proto::{TransportError, TransportErrorCode, transport_parameters::TransportParameters};
-use rustls::quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version};
 use tokio::{net::UdpSocket, task::JoinHandle};
 
 const MAX_FRAME: u64 = 1024 * 1024;
@@ -300,10 +288,6 @@ pub async fn h3_server_duplicate_qpack(handler: H3Handler) -> H3Server {
 }
 
 /// Starts an HTTP/3 test server.
-///
-/// When `duplicate_control` is set, the server opens a second control stream
-/// after the first SETTINGS frame. When `goaway` is set, it sends a GOAWAY
-/// frame on the control stream shortly after SETTINGS.
 pub async fn h3_server_with(handler: H3Handler, duplicate_control: bool, goaway: bool) -> H3Server {
     h3_server_full(handler, duplicate_control, goaway, false, false, false).await
 }
@@ -321,19 +305,33 @@ async fn h3_server_full(
     let std_socket = socket.into_std().unwrap();
     std_socket.set_nonblocking(true).unwrap();
 
-    let runtime = quinn::default_runtime().unwrap();
-    let server_config = server_config();
+    let mut tls = super::server_config(&[b"h3"]);
+    tls.max_early_data_size = 0;
+    let crypto = Arc::new(ServerConfigImpl::new(Arc::new(tls)).unwrap());
+    let mut rng = SystemRandom::new();
+    let token = Arc::new(TokenKey::new(&mut rng).unwrap());
+    let mut server_config = ServerConfig::new(crypto, token);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    transport.max_concurrent_bidi_streams(quic::VarInt::from_u32(100));
+    transport.max_concurrent_uni_streams(quic::VarInt::from_u32(8));
+    server_config.transport_config(Arc::new(transport));
+
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
     let endpoint = Endpoint::new(
-        EndpointConfig::new(Arc::new(TestResetKey::new())),
+        EndpointConfig::new(reset),
         Some(server_config),
         std_socket,
-        runtime,
+        quic::default_runtime().unwrap(),
     )
     .unwrap();
 
     let task = tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
-            let Ok(connection) = incoming.await else {
+            let Ok(connecting) = incoming.accept() else {
+                continue;
+            };
+            let Ok(connection) = connecting.await else {
                 continue;
             };
             let handler = handler.clone();
@@ -359,7 +357,7 @@ async fn h3_server_full(
 }
 
 async fn serve_connection(
-    connection: QuinnConnection,
+    connection: quic::Connection,
     handler: H3Handler,
     duplicate_control: bool,
     goaway: bool,
@@ -371,9 +369,6 @@ async fn serve_connection(
         Ok(stream) => stream,
         Err(_) => return,
     };
-    // The client advertises room for three server-initiated unidirectional
-    // streams. When the test wants a duplicate control stream, reserve that
-    // slot instead of opening the (unused) QPACK streams.
     let mut qpack_tx = None;
     let mut _qpack_decoder = None;
     if !duplicate_control {
@@ -429,7 +424,6 @@ async fn serve_connection(
     }
 
     if goaway {
-        // Announce that the server will not accept new streams.
         let mut body = BytesMut::new();
         frame::encode_varint(0, &mut body);
         let mut goaway_frame = BytesMut::new();
@@ -438,8 +432,6 @@ async fn serve_connection(
         let _ = control.write_all(&goaway_frame).await;
     }
 
-    // Drain peer unidirectional streams. The client's SETTINGS are small and
-    // this server does not need them for the tests.
     let uni = connection.clone();
     tokio::spawn(async move {
         while let Ok(mut recv) = uni.accept_uni().await {
@@ -468,7 +460,7 @@ async fn serve_connection(
     let _ = control.finish();
 }
 
-async fn open_typed_uni(connection: &QuinnConnection, stream_type: u64) -> Result<SendStream, ()> {
+async fn open_typed_uni(connection: &quic::Connection, stream_type: u64) -> Result<SendStream, ()> {
     let mut send = connection.open_uni().await.map_err(|_| ())?;
     let mut out = BytesMut::new();
     frame::encode_varint(stream_type, &mut out);
@@ -483,360 +475,10 @@ pub fn echo_handler() -> H3Handler {
             while let Ok(Some(chunk)) = stream.recv_data().await {
                 out.extend_from_slice(&chunk);
             }
-            let response = http::Response::builder().status(StatusCode::OK).body(()).unwrap();
+            let response = http::Response::builder().status(http::StatusCode::OK).body(()).unwrap();
             let _ = stream.send_response(response).await;
             let _ = stream.send_data(Bytes::from(out)).await;
             let _ = stream.finish().await;
         })
     })
-}
-
-#[derive(Clone)]
-struct TestServerConfig {
-    inner: Arc<rustls::ServerConfig>,
-}
-
-impl TestServerConfig {
-    fn new() -> Self {
-        let mut config = super::server_config(&[b"h3"]);
-        config.max_early_data_size = 0;
-        TestServerConfig {
-            inner: Arc::new(config),
-        }
-    }
-}
-
-impl CryptoServerConfig for TestServerConfig {
-    fn initial_keys(&self, version: u32, dst_cid: &ConnectionId) -> Result<Keys, UnsupportedVersion> {
-        let version = interpret_version(version)?;
-        let suite = self.inner.quic_initial_suite().map_err(|_| UnsupportedVersion)?;
-        Ok(initial_keys(version, *dst_cid, Side::Server, &suite))
-    }
-
-    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
-        let version = interpret_version(version).unwrap();
-        let (nonce, key) = match version {
-            Version::V1 => (RETRY_NONCE_V1, RETRY_KEY_V1),
-            Version::V1Draft => (RETRY_NONCE_DRAFT, RETRY_KEY_DRAFT),
-            _ => unreachable!(),
-        };
-        let mut pseudo = Vec::with_capacity(packet.len() + orig_dst_cid.len() + 1);
-        pseudo.push(orig_dst_cid.len() as u8);
-        pseudo.extend_from_slice(orig_dst_cid);
-        pseudo.extend_from_slice(packet);
-        let cipher = Aes128Gcm::new(&key);
-        let tag = cipher.encrypt_in_place(&mut [], &nonce, &pseudo).unwrap();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(tag.as_ref());
-        out
-    }
-
-    fn start_session(self: Arc<Self>, version: u32, params: &TransportParameters) -> Box<dyn Session> {
-        let version = interpret_version(version).unwrap();
-        let mut bytes = Vec::new();
-        params.write(&mut bytes);
-        let suite = self
-            .inner
-            .quic_initial_suite()
-            .expect("QUIC-capable test server configuration");
-        Box::new(TestSession {
-            version,
-            got_handshake_data: false,
-            next_secrets: None,
-            inner: Connection::Server(rustls::quic::ServerConnection::new(self.inner.clone(), version, bytes).unwrap()),
-            suite,
-        })
-    }
-}
-
-struct TestSession {
-    version: Version,
-    got_handshake_data: bool,
-    next_secrets: Option<Secrets>,
-    inner: Connection,
-    suite: Suite,
-}
-
-impl Session for TestSession {
-    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
-        initial_keys(self.version, *dst_cid, side, &self.suite)
-    }
-
-    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
-        if !self.got_handshake_data {
-            return None;
-        }
-        Some(Box::new(TestHandshakeData {
-            protocol: self.inner.alpn_protocol().map(|protocol| protocol.into()),
-        }))
-    }
-
-    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
-        None
-    }
-
-    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn crypto::PacketKey>)> {
-        None
-    }
-
-    fn early_data_accepted(&self) -> Option<bool> {
-        None
-    }
-
-    fn is_handshaking(&self) -> bool {
-        self.inner.is_handshaking()
-    }
-
-    #[allow(deprecated)] // quinn's Session API does not expose the packet number space
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|error| TransportError {
-            code: TransportErrorCode::PROTOCOL_VIOLATION,
-            frame: None,
-            reason: error.to_string(),
-        })?;
-        if !self.got_handshake_data && (self.inner.alpn_protocol().is_some() || !self.is_handshaking()) {
-            self.got_handshake_data = true;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
-        match self.inner.quic_transport_parameters() {
-            None => Ok(None),
-            Some(buf) => TransportParameters::read(Side::Server, &mut std::io::Cursor::new(buf))
-                .map(Some)
-                .map_err(Into::into),
-        }
-    }
-
-    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
-        let keys = match self.inner.write_hs(buf)? {
-            KeyChange::Handshake {
-                keys,
-            } => keys,
-            KeyChange::OneRtt {
-                keys,
-                next,
-            } => {
-                self.next_secrets = Some(next);
-                keys
-            }
-        };
-        Some(Keys {
-            header: KeyPair {
-                local: Box::new(HeaderKeyBox(keys.local.header)),
-                remote: Box::new(HeaderKeyBox(keys.remote.header)),
-            },
-            packet: KeyPair {
-                local: Box::new(PacketKeyBox(keys.local.packet)),
-                remote: Box::new(PacketKeyBox(keys.remote.packet)),
-            },
-        })
-    }
-
-    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
-        let secrets = self.next_secrets.as_mut()?;
-        let keys = secrets.next_packet_keys();
-        Some(KeyPair {
-            local: Box::new(PacketKeyBox(keys.local)),
-            remote: Box::new(PacketKeyBox(keys.remote)),
-        })
-    }
-
-    fn is_valid_retry(&self, _orig_dst_cid: &ConnectionId, _header: &[u8], _payload: &[u8]) -> bool {
-        false
-    }
-
-    fn export_keying_material(
-        &self,
-        output: &mut [u8],
-        label: &[u8],
-        context: &[u8],
-    ) -> Result<(), ExportKeyingMaterialError> {
-        self.inner
-            .export_keying_material(output, label, Some(context))
-            .map(|_| ())
-            .map_err(|_| ExportKeyingMaterialError)
-    }
-}
-
-struct TestHandshakeData {
-    protocol: Option<Vec<u8>>,
-}
-
-impl std::fmt::Debug for TestHandshakeData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TestHandshakeData")
-            .field("protocol", &self.protocol)
-            .finish()
-    }
-}
-
-struct HeaderKeyBox(Box<dyn HeaderProtectionKey>);
-impl HeaderKey for HeaderKeyBox {
-    fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
-        self.0
-            .decrypt_in_place(&sample[..self.0.sample_len()], &mut first[0], &mut rest[pn_offset - 1..pn_end])
-            .unwrap();
-    }
-    fn encrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
-        self.0
-            .encrypt_in_place(&sample[..self.0.sample_len()], &mut first[0], &mut rest[pn_offset - 1..pn_end])
-            .unwrap();
-    }
-    fn sample_size(&self) -> usize {
-        self.0.sample_len()
-    }
-}
-
-struct PacketKeyBox(Box<dyn PacketKey>);
-impl crypto::PacketKey for PacketKeyBox {
-    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        let (header, payload_tag) = buf.split_at_mut(header_len);
-        let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.0.tag_len());
-        let tag = self.0.encrypt_in_place(packet, &*header, payload).unwrap();
-        tag_storage.copy_from_slice(tag.as_ref());
-    }
-    fn decrypt(&self, packet: u64, header: &[u8], payload: &mut bytes::BytesMut) -> Result<(), CryptoError> {
-        let plain = self
-            .0
-            .decrypt_in_place(packet, header, payload.as_mut())
-            .map_err(|_| CryptoError)?;
-        let len = plain.len();
-        payload.truncate(len);
-        Ok(())
-    }
-    fn tag_len(&self) -> usize {
-        self.0.tag_len()
-    }
-    fn confidentiality_limit(&self) -> u64 {
-        self.0.confidentiality_limit()
-    }
-    fn integrity_limit(&self) -> u64 {
-        self.0.integrity_limit()
-    }
-}
-
-struct TestResetKey {
-    key: [u8; 32],
-}
-impl TestResetKey {
-    fn new() -> Self {
-        let mut key = [0u8; 32];
-        random_bytes(&mut key);
-        TestResetKey {
-            key,
-        }
-    }
-}
-impl HmacKey for TestResetKey {
-    fn sign(&self, data: &[u8], out: &mut [u8]) {
-        let tag = ::crypto::hmac::Hmac::<Sha256>::mac(&self.key, data);
-        out[..tag.as_ref().len()].copy_from_slice(tag.as_ref());
-    }
-    fn signature_len(&self) -> usize {
-        32
-    }
-    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-        let tag = ::crypto::hmac::Hmac::<Sha256>::mac(&self.key, data);
-        if constant_time_eq::constant_time_eq(tag.as_ref(), signature) {
-            Ok(())
-        } else {
-            Err(CryptoError)
-        }
-    }
-}
-
-struct TestTokenKey;
-impl HandshakeTokenKey for TestTokenKey {
-    fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn AeadKey> {
-        let hash = Sha256::hash(random_bytes);
-        let mut key = [0u8; 32];
-        key.copy_from_slice(hash.as_ref());
-        Box::new(TestAead {
-            key,
-        })
-    }
-}
-
-struct TestAead {
-    key: [u8; 32],
-}
-impl AeadKey for TestAead {
-    fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), CryptoError> {
-        let cipher = Aes256Gcm::new(&self.key);
-        let tag = cipher
-            .encrypt_in_place(data, &[0u8; 12], additional_data)
-            .map_err(|_| CryptoError)?;
-        data.extend_from_slice(tag.as_ref());
-        Ok(())
-    }
-    fn open<'a>(&self, data: &'a mut [u8], additional_data: &[u8]) -> Result<&'a mut [u8], CryptoError> {
-        if data.len() < 16 {
-            return Err(CryptoError);
-        }
-        let (ciphertext, tag) = data.split_at_mut(data.len() - 16);
-        let cipher = Aes256Gcm::new(&self.key);
-        cipher
-            .decrypt_in_place(ciphertext, &[0u8; 12], additional_data, tag)
-            .map_err(|_| CryptoError)?;
-        Ok(ciphertext)
-    }
-}
-
-fn server_config() -> ServerConfig {
-    let crypto = Arc::new(TestServerConfig::new());
-    let mut config = ServerConfig::new(crypto, Arc::new(TestTokenKey));
-    let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-    config.transport_config(Arc::new(transport));
-    config
-}
-
-fn initial_keys(version: Version, dst_cid: ConnectionId, side: Side, suite: &Suite) -> Keys {
-    let side = match side {
-        Side::Client => rustls::Side::Client,
-        Side::Server => rustls::Side::Server,
-    };
-    let keys = suite.keys(&dst_cid, side, version);
-    Keys {
-        header: KeyPair {
-            local: Box::new(HeaderKeyBox(keys.local.header)),
-            remote: Box::new(HeaderKeyBox(keys.remote.header)),
-        },
-        packet: KeyPair {
-            local: Box::new(PacketKeyBox(keys.local.packet)),
-            remote: Box::new(PacketKeyBox(keys.remote.packet)),
-        },
-    }
-}
-
-fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
-    match version {
-        0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
-        0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
-        _ => Err(UnsupportedVersion),
-    }
-}
-
-const RETRY_KEY_DRAFT: [u8; 16] = [
-    0xcc, 0xce, 0x18, 0x7e, 0xd0, 0x9a, 0x09, 0xd0, 0x57, 0x28, 0x15, 0x5a, 0x6c, 0xb9, 0x6b, 0xe1,
-];
-const RETRY_NONCE_DRAFT: [u8; 12] = [0xe5, 0x49, 0x30, 0xf9, 0x7f, 0x21, 0x36, 0xf0, 0x53, 0x0a, 0x8c, 0x1c];
-const RETRY_KEY_V1: [u8; 16] = [
-    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
-];
-const RETRY_NONCE_V1: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
-
-fn random_bytes(out: &mut [u8]) {
-    // `random` is a dependency of the library; this is test code only.
-    use random::Rng;
-    random::thread_rng().fill_bytes(out);
 }

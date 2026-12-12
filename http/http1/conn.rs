@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -25,7 +25,7 @@ use tokio::{
 use super::{
     Error,
     chunked::{ChunkedDecoder, ChunkedOutput},
-    decode::{BodyLength, HeadParser, Limits, response_head},
+    decode::{BodyLength, HeadEndScanner, Limits, parse_response_head_bytes},
     encode::{RequestFraming, encode_request_head},
 };
 use crate::http_types::{
@@ -343,35 +343,39 @@ where
         });
 
     let method = parts.method.clone();
-    let limits = Limits::default();
-    let mut parser = HeadParser::new();
+    let limits = Limits {
+        require_crlf: true,
+        ..Limits::default()
+    };
+    let mut scanner = HeadEndScanner::new();
     let mut informational = 0usize;
     let head = loop {
-        if let Some((start_line, headers, consumed)) = match parser.parse(&read_buf, &limits, true) {
-            Ok(result) => result,
+        match scanner.scan(&read_buf, limits.max_header_bytes, limits.require_crlf) {
+            Ok(Some(end)) => {
+                let head = read_buf.split_to(end).freeze();
+                let head = match parse_response_head_bytes(head, &method, &limits) {
+                    Ok((head, _)) => head,
+                    Err(error) => {
+                        let _ = respond.send(Err(error));
+                        return Outcome::Close;
+                    }
+                };
+                if head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS {
+                    informational += 1;
+                    if informational > MAX_INFORMATIONAL {
+                        let _ = respond.send(Err(Error::BadFraming("too many informational responses".into())));
+                        return Outcome::Close;
+                    }
+                    scanner.reset();
+                    continue;
+                }
+                break head;
+            }
+            Ok(None) => {}
             Err(error) => {
                 let _ = respond.send(Err(error));
                 return Outcome::Close;
             }
-        } {
-            read_buf.advance(consumed);
-            let head = match response_head(&start_line, headers, &method) {
-                Ok(head) => head,
-                Err(error) => {
-                    let _ = respond.send(Err(error));
-                    return Outcome::Close;
-                }
-            };
-            if head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS {
-                informational += 1;
-                if informational > MAX_INFORMATIONAL {
-                    let _ = respond.send(Err(Error::BadFraming("too many informational responses".into())));
-                    return Outcome::Close;
-                }
-                parser.reset();
-                continue;
-            }
-            break head;
         }
 
         let mut chunk = [0u8; READ_CHUNK];
@@ -489,8 +493,9 @@ where
             });
         }
         if chunked {
-            let header = format!("{len:x}\r\n");
-            io.write_all(header.as_bytes()).await.map_err(Error::Io)?;
+            let mut header = [0u8; 20];
+            let header_len = crate::http1::encode::encode_chunk_size(len as usize, &mut header);
+            io.write_all(&header[..header_len]).await.map_err(Error::Io)?;
         }
         io.write_all(&chunk).await.map_err(Error::Io)?;
         if chunked {

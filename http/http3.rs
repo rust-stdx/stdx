@@ -64,6 +64,37 @@ pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
 /// QPACK decoder stream could not be interpreted.
 pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
 
+/// Returns `(connection_error, code)` for a QPACK decoding failure.
+///
+/// Implementation limits are stream errors (RFC 9204 §7.4); malformed fields
+/// are HTTP message errors (RFC 9114 §4.1.2); compression-context failures are
+/// connection errors.
+pub(crate) fn qpack_failure(error: &qpack::QpackError) -> (bool, u64) {
+    use qpack::QpackError;
+    match error {
+        QpackError::HeaderTooLarge {
+            ..
+        }
+        | QpackError::TooManyFields {
+            ..
+        } => (false, QPACK_DECOMPRESSION_FAILED),
+        QpackError::InvalidHeader
+        | QpackError::InvalidStatus
+        | QpackError::MissingStatus
+        | QpackError::MissingMethod => (false, H3_MESSAGE_ERROR),
+        QpackError::Truncated
+        | QpackError::BadInteger
+        | QpackError::BadPrefix
+        | QpackError::Huffman
+        | QpackError::InvalidIndex
+        | QpackError::Blocked {
+            ..
+        }
+        | QpackError::DynamicTableUnsupported => (true, QPACK_DECOMPRESSION_FAILED),
+        QpackError::EncoderStream(_) => (true, QPACK_ENCODER_STREAM_ERROR),
+    }
+}
+
 /// The default maximum decoded response header section accepted over HTTP/3.
 ///
 /// Many HTTP/3 implementations default to an unlimited decoded field section.
@@ -126,6 +157,9 @@ pub enum Http3Error {
         /// The HTTP/3 or QUIC stream error code.
         code: u64,
     },
+    /// The peer sent GOAWAY; new requests must use a new connection.
+    #[error("HTTP/3 connection received GOAWAY")]
+    GoAway,
     /// A header section exceeded the configured limit.
     #[error("HTTP/3 header section too large: {size} bytes (limit {max})")]
     HeaderTooLarge {
@@ -153,7 +187,7 @@ impl Http3Error {
     pub fn is_closed(&self) -> bool {
         matches!(
             self,
-            Http3Error::ConnectionClosed { .. } | Http3Error::StreamReset { .. } | Http3Error::Io(_)
+            Http3Error::ConnectionClosed { .. } | Http3Error::GoAway | Http3Error::Io(_)
         )
     }
 

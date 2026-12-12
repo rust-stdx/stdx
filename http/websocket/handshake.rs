@@ -54,6 +54,12 @@ pub(crate) async fn connect(client: &Client, request: WebSocketRequest) -> Resul
     mapped
         .set_scheme(http_scheme)
         .map_err(|_| Error::WebSocketUrl("unsupported URL scheme".into()))?;
+    // `url` preserves malformed percent escapes and some literals that the
+    // request-target parser rejects; validate before `deadlines` parses it.
+    let _: crate::http_types::Uri = mapped
+        .as_str()
+        .parse()
+        .map_err(|error| Error::InvalidResponse(format!("invalid WebSocket request target: {error}")))?;
 
     let key = PoolKey::from_url(&mapped)?;
     let ws_url = normalize_ws_url(&url);
@@ -128,8 +134,7 @@ async fn handshake_h1(
     ws_key: &str,
     authority: &str,
 ) -> Result<WebSocket, Error> {
-    let uri: Uri = path_and_query(mapped)
-        .parse()
+    let uri: Uri = crate::http_types::uri::parse_path_and_query(&path_and_query(mapped), false)
         .map_err(|error| Error::InvalidResponse(format!("invalid request URI: {error}")))?;
     let mut http_request = HttpRequest::builder().method(Method::GET).uri(uri).body(Bytes::new())?;
     *http_request.headers_mut() = headers;
@@ -180,6 +185,8 @@ async fn handshake_h1(
         response_headers,
         request.config,
         permit,
+        #[cfg(feature = "http2")]
+        None,
     ))
 }
 
@@ -239,8 +246,7 @@ async fn handshake_h2(
     permit: OwnedSemaphorePermit,
     authority: &str,
 ) -> Result<WebSocket, Error> {
-    let uri: Uri = path_and_query(mapped)
-        .parse()
+    let uri: Uri = crate::http_types::uri::parse_path_and_query(&path_and_query(mapped), false)
         .map_err(|error| Error::InvalidResponse(format!("invalid request URI: {error}")))?;
     let mut http_request = HttpRequest::builder()
         .method(Method::CONNECT)
@@ -295,7 +301,7 @@ async fn handshake_h2(
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (mut read_half, mut write_half) = tokio::io::split(server_io);
     let mut body = body;
-    tokio::spawn(async move {
+    let body_task = tokio::spawn(async move {
         while let Some(chunk) = body.next().await {
             match chunk {
                 Ok(data) => {
@@ -309,7 +315,7 @@ async fn handshake_h2(
         let _ = write_half.shutdown().await;
     });
     let write_sender = sender.clone();
-    tokio::spawn(async move {
+    let write_task = tokio::spawn(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match read_half.read(&mut buf).await {
@@ -342,6 +348,8 @@ async fn handshake_h2(
         response_headers,
         request.config,
         permit,
+        #[cfg(feature = "http2")]
+        Some(crate::websocket::BridgeGuard::new(vec![body_task, write_task])),
     ))
 }
 
@@ -451,7 +459,7 @@ fn validate_h1_response(
         .to_str()
         .map_err(|_| invalid_response(response, "invalid `Sec-WebSocket-Accept` value"))?;
     let expected = compute_accept(ws_key);
-    if accept.trim() != expected {
+    if accept != expected {
         return Err(invalid_response(
             response,
             "`Sec-WebSocket-Accept` does not match the request key",
@@ -505,11 +513,17 @@ fn validate_response_subprotocol(
     let value = values[0]
         .to_str()
         .map_err(|_| invalid_response(response, "invalid subprotocol header"))?;
-    let mut tokens = value.split(',').map(str::trim).filter(|token| !token.is_empty());
+    let mut tokens = value.split(',').map(str::trim);
     let Some(token) = tokens.next() else {
         return Err(invalid_response(response, "empty subprotocol header"));
     };
-    if tokens.next().is_some() {
+    if token.is_empty() {
+        return Err(invalid_response(response, "invalid subprotocol header"));
+    }
+    if let Some(next) = tokens.next() {
+        if next.is_empty() {
+            return Err(invalid_response(response, "invalid subprotocol header"));
+        }
         return Err(invalid_response(response, "server selected more than one subprotocol"));
     }
 

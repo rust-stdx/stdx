@@ -18,10 +18,7 @@ use bytes::Bytes;
 #[cfg(feature = "http3")]
 use common::http3::{H3RequestStream, h3_server};
 use common::request;
-use hickory_proto::{
-    op::{Message, OpCode},
-    rr::{RData, Record, rdata::A},
-};
+use dns::{A, Message, OpCode, RData, Record};
 use http::{DohNameServer, DohProtocol, Method, NameServer, NameServerProtocol, ResolverConfig, StatusCode};
 
 async fn h2_doh_server() -> (common::TestServer, Arc<AtomicUsize>) {

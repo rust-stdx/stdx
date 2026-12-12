@@ -18,7 +18,7 @@ use http::HeaderValue;
 #[cfg(feature = "http2")]
 use http::server::Http2Config;
 #[cfg(feature = "http3")]
-use http::server::{Http3Server, Http3ServerConfig};
+use http::server::{Http3Config, Http3Server, Http3ServerConfig};
 use http::{
     Client, Method, Request, Response, StatusCode,
     server::{Http1Config, HttpServer, HttpServerConfig, Next, Router},
@@ -699,6 +699,87 @@ async fn tcp_responses_advertise_alt_svc() {
     h3_handle.shutdown().await;
 }
 
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn http3_zero_max_requests_means_unlimited() {
+    let tls = Arc::new(server_config(&[b"h3"]));
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = peers.clone();
+    let app = Router::new().get("/", move |request: Request| {
+        let seen = seen.clone();
+        async move {
+            if let Some(peer) = request.server().and_then(|server| server.peer().as_socket_addr()) {
+                seen.lock().unwrap().push(peer);
+            }
+            Ok::<_, Response>(Response::from_text("ok"))
+        }
+    });
+    let server = Http3Server::new(
+        app,
+        Http3ServerConfig {
+            tls: Some(tls),
+            http3: Http3Config {
+                max_requests_per_connection: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (address, handle) = serve_h3(server).await;
+    let port = address.port();
+    let client = client_with_ca()
+        .dns_resolver(dns())
+        .http3(http::Http3::Required)
+        .build()
+        .unwrap();
+
+    for _ in 0..3 {
+        let response = client
+            .send(common::request(Method::GET, format!("https://example.com:{port}/")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let peers = peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 3);
+    assert!(
+        peers.windows(2).all(|pair| pair[0] == pair[1]),
+        "0 must keep one connection open, saw peers {peers:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn http3_handler_informational_response_becomes_500() {
+    let tls = Arc::new(server_config(&[b"h3"]));
+    let app = Router::new().get("/", |_| async {
+        Ok::<_, Response>(Response::builder().status(StatusCode::EARLY_HINTS).body(()).unwrap())
+    });
+    let server = Http3Server::new(
+        app,
+        Http3ServerConfig {
+            tls: Some(tls),
+            ..Default::default()
+        },
+    );
+    let (address, handle) = serve_h3(server).await;
+    let port = address.port();
+    let client = client_with_ca()
+        .dns_resolver(dns())
+        .http3(http::Http3::Required)
+        .build()
+        .unwrap();
+
+    let response = client
+        .send(common::request(Method::GET, format!("https://example.com:{port}/")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response.bytes().await.unwrap().is_empty());
+    handle.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_listener_serves_http1() {
@@ -978,6 +1059,37 @@ async fn http1_two_requests_on_one_connection() {
         .unwrap();
     let response = String::from_utf8_lossy(&response);
     assert_eq!(response.matches("HTTP/1.1 200").count(), 2, "{response}");
+    handle.shutdown().await;
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn http3_exposes_tls_info() {
+    let app = Router::new().get("/", |request: Request| async move {
+        let info = request.tls_info().expect("HTTP/3 connections carry TLS info");
+        let alpn = String::from_utf8_lossy(info.alpn.as_deref().unwrap_or_default()).into_owned();
+        let name = info.server_name.as_deref().unwrap_or_default();
+        Ok::<_, Response>(Response::from_text(format!("{alpn}:{name}")))
+    });
+    let tls = Arc::new(server_config(&[b"h3"]));
+    let server = Http3Server::new(
+        app,
+        Http3ServerConfig {
+            tls: Some(tls),
+            ..Default::default()
+        },
+    );
+    let (address, handle) = serve_h3(server).await;
+    let client = client_with_ca()
+        .dns_resolver(dns())
+        .http3(http::Http3::Required)
+        .build()
+        .unwrap();
+    let response = client
+        .send(common::request(Method::GET, format!("https://example.com:{}/", address.port())))
+        .await
+        .unwrap();
+    assert_eq!(&response.bytes().await.unwrap()[..], b"h3:example.com");
     handle.shutdown().await;
 }
 
@@ -1599,6 +1711,7 @@ async fn http3_request_timeout_resets_only_one_stream() {
         client_with_ca()
             .dns_resolver(dns())
             .http3(http::Http3::Required)
+            .headers_timeout(Duration::from_secs(2))
             .build()
             .unwrap(),
     );
@@ -1638,6 +1751,55 @@ async fn http3_request_timeout_resets_only_one_stream() {
     .expect("the connection must remain usable after a stream timeout")
     .unwrap();
     assert_eq!(&again.bytes().await.unwrap()[..], b"fast");
+    handle.shutdown().await;
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn http3_write_timeout_releases_a_stalled_response() {
+    let app = Router::new()
+        .get("/huge", |_| async {
+            Ok::<_, Response>(Response::new(vec![0x5au8; 32 * 1024 * 1024]))
+        })
+        .get("/fast", |_| async { Ok::<_, Response>(Response::from_text("fast")) });
+    let tls = Arc::new(server_config(&[b"h3"]));
+    let server = Http3Server::new(
+        app,
+        Http3ServerConfig {
+            tls: Some(tls),
+            request_timeout: Duration::from_millis(200),
+            ..Default::default()
+        },
+    );
+    let (address, handle) = serve_h3(server).await;
+    let port = address.port();
+    let client = client_with_ca()
+        .dns_resolver(dns())
+        .http3(http::Http3::Required)
+        .build()
+        .unwrap();
+
+    // Read only the head, so the server stalls in `write_all` once the QUIC
+    // flow-control window fills. The request timeout must drop that stream
+    // without poisoning the connection for later requests.
+    let stalled = client
+        .send(common::request(Method::GET, format!("https://example.com:{port}/huge")))
+        .await
+        .unwrap();
+    assert_eq!(stalled.status(), StatusCode::OK);
+    // Keep the response (and therefore the QUIC stream) alive without reading
+    // its body so the server blocks on flow control until the request timeout.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let fast = timeout(
+        Duration::from_secs(2),
+        client.send(common::request(Method::GET, format!("https://example.com:{port}/fast"))),
+    )
+    .await
+    .expect("a stalled write must not wedge the connection")
+    .unwrap();
+    assert_eq!(&fast.bytes().await.unwrap()[..], b"fast");
+    drop(stalled);
     handle.shutdown().await;
 }
 
@@ -1709,4 +1871,175 @@ async fn http3_quic_retry_without_migration() {
         .unwrap();
     assert_eq!(&response.bytes().await.unwrap()[..], b"retry");
     handle.shutdown().await;
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn http3_rapid_reset_is_bounded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::BytesMut;
+    use http::http3::{
+        H3_REQUEST_CANCELLED,
+        frame::{self, FrameType},
+        qpack::{QpackDecoder, QpackEncoder},
+        settings::Settings,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = calls.clone();
+    let handler = move |_request: Request| {
+        let calls = handler_calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, Response>(Response::from_text("ok"))
+        }
+    };
+    let (address, handle) = serve_h3(Http3Server::new(
+        handler,
+        Http3ServerConfig {
+            tls: Some(Arc::new(server_config(&[b"h3"]))),
+            http3: Http3Config {
+                request_dispatch_burst: 4,
+                request_dispatch_rate: 4,
+                max_requests_per_connection: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ))
+    .await;
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut rng = quic::SystemRandom::new();
+    let reset_key = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let endpoint = quic::Endpoint::new(
+        quic::EndpointConfig::new(reset_key),
+        None,
+        socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let provider = Arc::new(crypto_rustls::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(common::ca_certificate()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.enable_early_data = false;
+    let crypto = Arc::new(quic::rustls::ClientConfigImpl::new(Arc::new(tls)).unwrap());
+    let mut config = quic::ClientConfig::new(crypto);
+    let mut transport = quic::TransportConfig::default();
+    transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_secs(10)).unwrap()));
+    transport.max_concurrent_bidi_streams(quic::VarInt::from_u32(100));
+    config.transport_config(Arc::new(transport));
+    let connection = timeout(
+        Duration::from_secs(5),
+        endpoint.connect_with(config, address, "example.com").unwrap(),
+    )
+    .await
+    .expect("handshake timed out")
+    .expect("handshake failed");
+
+    // Minimal HTTP/3 client setup: control stream with SETTINGS plus the two
+    // QPACK unidirectional streams.
+    let mut control = connection.open_uni().await.unwrap();
+    let mut setup = BytesMut::new();
+    frame::encode_varint(0x00, &mut setup);
+    let mut settings = BytesMut::new();
+    for (id, value) in Settings::local_pairs_with_qpack(32 * 1024, 0) {
+        frame::encode_varint(id, &mut settings);
+        frame::encode_varint(value, &mut settings);
+    }
+    frame::encode_frame(FrameType::Settings, &settings, &mut setup);
+    control.write_all(&setup).await.unwrap();
+    let mut encoder = connection.open_uni().await.unwrap();
+    encoder.write_all(&[0x02]).await.unwrap();
+    let mut decoder = connection.open_uni().await.unwrap();
+    decoder.write_all(&[0x03]).await.unwrap();
+
+    let block = QpackEncoder::new().encode(&[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"example.com"),
+        (b":path", b"/"),
+    ]);
+    let mut head = BytesMut::new();
+    frame::encode_frame(FrameType::Headers, &block, &mut head);
+    let head = head.freeze();
+
+    const STREAMS: usize = 100;
+
+    // 1. Reset before any request headers. The server must not invoke a
+    // handler, and RESET_STREAM must actually reach it.
+    for _ in 0..STREAMS {
+        let (mut send, _recv) = timeout(Duration::from_secs(5), connection.open_bi())
+            .await
+            .expect("stream credit stalled")
+            .unwrap();
+        send.reset(H3_REQUEST_CANCELLED).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::Acquire), 0, "handlers ran for reset-only streams");
+
+    // 2. Complete headers followed by STOP_SENDING. The server should skip the
+    // handler because the peer is no longer interested in the response.
+    for _ in 0..STREAMS {
+        let (mut send, mut recv) = timeout(Duration::from_secs(5), connection.open_bi())
+            .await
+            .expect("stream credit stalled")
+            .unwrap();
+        recv.stop(H3_REQUEST_CANCELLED).unwrap();
+        send.write_all(&head).await.unwrap();
+        send.finish().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::Acquire), 0, "handlers ran for STOP_SENDING streams");
+
+    // 3. The actual rapid-reset pattern: complete headers, then RESET_STREAM.
+    // Some handlers may race the reset, but the per-connection budget must
+    // bound how many start.
+    for _ in 0..STREAMS {
+        let (mut send, _recv) = timeout(Duration::from_secs(5), connection.open_bi())
+            .await
+            .expect("stream credit stalled")
+            .unwrap();
+        send.write_all(&head).await.unwrap();
+        // Give the server a chance to dispatch before the reset, otherwise
+        // this phase would only exercise the pre-dispatch skip.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let _ = send.reset(H3_REQUEST_CANCELLED);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dispatched = calls.load(Ordering::Acquire);
+    assert!(
+        dispatched <= 32,
+        "rapid reset started {dispatched} handlers for {STREAMS} streams"
+    );
+
+    // The connection must remain usable after the churn.
+    let (mut send, mut recv) = timeout(Duration::from_secs(5), connection.open_bi())
+        .await
+        .expect("connection unusable after rapid reset")
+        .unwrap();
+    send.write_all(&head).await.unwrap();
+    send.finish().unwrap();
+    let (frame_type, length) = timeout(Duration::from_secs(5), frame::read_frame_header(&mut recv, 64 * 1024))
+        .await
+        .expect("normal request timed out")
+        .unwrap()
+        .expect("missing response headers");
+    assert_eq!(frame_type, FrameType::Headers);
+    let payload = frame::read_payload(&mut recv, length, 64 * 1024).await.unwrap();
+    let (status, _) = QpackDecoder::with_table_capacity(32 * 1024, 100, 0)
+        .decode_response(&payload)
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+
+    connection.close(0, b"done");
+    let _ = timeout(Duration::from_secs(5), handle.shutdown()).await;
 }

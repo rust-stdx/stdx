@@ -16,6 +16,7 @@ fuzz_target!(|data: &[u8]| {
         FrameType::PushPromise,
         FrameType::GoAway,
         FrameType::MaxPushId,
+        FrameType::Reserved(0x02),
         FrameType::Unknown(0x21),
     ] {
         let _ = parse_frame(frame_type, bytes::Bytes::copy_from_slice(data));

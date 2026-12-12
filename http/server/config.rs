@@ -12,13 +12,14 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use rustls::server::{Acceptor, ClientHello};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::{Semaphore, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 
 #[cfg(feature = "http3")]
 use super::http3;
@@ -50,7 +51,7 @@ pub struct Http1Config {
     pub body_read_timeout: Duration,
     /// Response write timeout.
     pub write_timeout: Duration,
-    /// Maximum requests per connection.
+    /// Maximum requests per connection. `0` disables the limit.
     pub max_requests_per_connection: usize,
 }
 
@@ -88,6 +89,32 @@ pub struct Http2Config {
     pub max_reset_streams: u32,
     /// Maximum empty DATA frames per connection.
     pub max_empty_data_frames: u32,
+    /// Maximum CONTINUATION frames accepted for one header block.
+    ///
+    /// Empty CONTINUATION frames are cheap on the wire and add nothing to the
+    /// header-block size, so the frame count is bounded separately from
+    /// [`max_header_block`](Self::max_header_block).
+    pub max_continuation_frames: u32,
+    /// Maximum cheap frames accepted without a DATA/HEADERS progress frame.
+    ///
+    /// This bounds PING, SETTINGS (including ACK), WINDOW_UPDATE, PRIORITY,
+    /// RST_STREAM, GOAWAY, unknown frames, empty DATA/HEADERS, and CONTINUATION
+    /// floods. The counter is reset by a non-empty DATA or a complete HEADERS
+    /// block.
+    pub max_cheap_frames: u32,
+    /// Maximum request-body bytes buffered across all streams on a connection.
+    ///
+    /// Per-stream buffering is already bounded by [`stream_window`](Self::stream_window).
+    /// This caps the total when many streams are open and handlers are slow.
+    pub max_buffered_request_bytes: usize,
+    /// Maximum response-body bytes buffered for one stream.
+    ///
+    /// Once this much data is queued for a peer that is not reading, the
+    /// handler is backpressured instead of the connection buffering without
+    /// bound.
+    pub max_buffered_response_bytes: usize,
+    /// Maximum response-body bytes buffered across all streams on a connection.
+    pub max_buffered_response_total_bytes: usize,
     /// Receive window per stream.
     pub stream_window: u32,
     /// Receive window per connection.
@@ -104,6 +131,11 @@ impl Default for Http2Config {
             max_streams_per_connection: 1000,
             max_reset_streams: 100,
             max_empty_data_frames: 100,
+            max_continuation_frames: 64,
+            max_cheap_frames: 10_000,
+            max_buffered_request_bytes: 8 * 1024 * 1024,
+            max_buffered_response_bytes: 256 * 1024,
+            max_buffered_response_total_bytes: 8 * 1024 * 1024,
             stream_window: 1024 * 1024,
             connection_window: 16 * 1024 * 1024,
         }
@@ -124,8 +156,14 @@ pub struct Http3Config {
     pub max_concurrent_bidi_streams: u32,
     /// Maximum concurrent unidirectional streams.
     pub max_concurrent_uni_streams: u32,
-    /// Maximum total requests per connection.
+    /// Maximum total requests per connection. `0` disables the limit.
     pub max_requests_per_connection: u32,
+    /// Maximum request handlers that may start in a burst. `0` disables
+    /// handler dispatch rate limiting.
+    pub request_dispatch_burst: u32,
+    /// Sustained request handler dispatches per second. `0` disables handler
+    /// dispatch rate limiting.
+    pub request_dispatch_rate: u32,
 }
 
 impl Default for Http3Config {
@@ -136,8 +174,26 @@ impl Default for Http3Config {
             max_concurrent_bidi_streams: 100,
             max_concurrent_uni_streams: 8,
             max_requests_per_connection: 1000,
+            request_dispatch_burst: 1024,
+            request_dispatch_rate: 1024,
         }
     }
+}
+
+/// Supplies the TLS configuration for one incoming connection.
+///
+/// The provider runs after the connection is accepted and inside
+/// [`HttpServerConfig::handshake_timeout`], so it may await database or key
+/// store work (for example an ACME `tls-alpn-01` challenge lookup).
+///
+/// Returning `None` uses [`HttpServerConfig::tls`].
+pub trait TlsConfigProvider: Send + Sync + 'static {
+    /// Chooses the TLS configuration for `hello` on `meta`.
+    fn get_tls_config<'a>(
+        &'a self,
+        meta: &'a ConnectionMeta,
+        hello: ClientHello<'a>,
+    ) -> BoxFuture<'a, Option<Arc<rustls::ServerConfig>>>;
 }
 
 /// Configuration for [`HttpServer`].
@@ -180,6 +236,10 @@ pub struct HttpServerConfig {
     /// HTTP/2 requires the `h2` ALPN when TLS is set; HTTP/1.1 requires the
     /// `http/1.1` ALPN when it is the only enabled protocol.
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Optional per-connection TLS configuration override.
+    ///
+    /// Requires `tls`, which is used when the provider returns `None`.
+    pub tls_provider: Option<Arc<dyn TlsConfigProvider>>,
     /// `Alt-Svc` value added to TLS responses.
     ///
     /// This is an explicit header value. Applications that need to compute it
@@ -207,6 +267,7 @@ impl Default for HttpServerConfig {
             http1: Some(Http1Config::default()),
             http2: Some(Http2Config::default()),
             tls: None,
+            tls_provider: None,
             alt_svc: None,
             default_headers: HeaderMap::new(),
         }
@@ -267,15 +328,15 @@ pub struct Http3ServerConfig {
 
     /// Send a QUIC Retry packet to unvalidated peer addresses.
     ///
-    /// Off by default: Retry adds a round trip. Quinn still performs NEW_TOKEN
-    /// validation and anti-amplification limiting without it.
+    /// Off by default: Retry adds a round trip. The transport still performs
+    /// NEW_TOKEN validation and anti-amplification limiting without it.
     pub quic_retry: bool,
     /// Allow clients to migrate a QUIC connection to a new address.
     ///
     /// On by default for NAT rebinding. Disable when per-IP or per-device
     /// budgets must not follow a migrated connection. This only applies when
     /// the server creates the endpoint; a caller-provided
-    /// [`quinn::Endpoint`] already owns its transport configuration.
+    /// [`quic::Endpoint`] already owns its transport configuration.
     pub quic_migration: bool,
 
     /// TLS configuration.
@@ -393,6 +454,9 @@ impl HttpServer {
         if self.config.http1.is_none() && self.config.http2.is_none() {
             return Err(Error::Listener("no HTTP protocol enabled".into()));
         }
+        if self.config.tls_provider.is_some() && self.config.tls.is_none() {
+            return Err(Error::Listener("tls_provider requires tls".into()));
+        }
         if self.config.http2.is_some()
             && let Some(tls) = &self.config.tls
             && !tls.alpn_protocols.iter().any(|value| value.as_slice() == b"h2")
@@ -408,6 +472,24 @@ impl HttpServer {
             return Err(Error::Listener(
                 "HTTP/1.1 is enabled but the TLS config has no http/1.1 ALPN".into(),
             ));
+        }
+        if let Some(http2) = self.config.http2 {
+            if !(16_384..=16_777_215).contains(&http2.max_frame_size) {
+                return Err(Error::Listener(
+                    "HTTP/2 max_frame_size must be between 16384 and 16777215".into(),
+                ));
+            }
+            if http2.stream_window > 0x7FFF_FFFF {
+                return Err(Error::Listener("HTTP/2 stream_window must not exceed 2147483647".into()));
+            }
+            if !(65_535..=0x7FFF_FFFF + 65_535).contains(&http2.connection_window) {
+                return Err(Error::Listener(
+                    "HTTP/2 connection_window must be between 65535 and 2147549182".into(),
+                ));
+            }
+            if http2.max_header_list_size == 0 || http2.max_header_block == 0 {
+                return Err(Error::Listener("HTTP/2 header limits must be non-zero".into()));
+            }
         }
         Ok(())
     }
@@ -475,7 +557,7 @@ impl Http3Server {
 
     /// Binds a QUIC listener and runs the server until shutdown.
     ///
-    /// Pre-bind a [`std::net::UdpSocket`] or [`quinn::Endpoint`] to learn the
+    /// Pre-bind a [`std::net::UdpSocket`] or [`quic::Endpoint`] to learn the
     /// bound port, or pass a [`std::net::SocketAddr`] to bind it here.
     ///
     /// # Errors
@@ -494,14 +576,29 @@ impl Http3Server {
         if tls.max_early_data_size != 0 {
             return Err(Error::Listener("HTTP/3 0-RTT is not supported".into()));
         }
+        if config.http3.max_concurrent_uni_streams < 3 {
+            return Err(Error::Listener(
+                "HTTP/3 requires at least 3 concurrent unidirectional streams".into(),
+            ));
+        }
+        if config.http3.max_concurrent_bidi_streams == 0 {
+            return Err(Error::Listener(
+                "HTTP/3 requires at least 1 concurrent bidirectional stream".into(),
+            ));
+        }
+        if config.max_header_fields == 0 {
+            return Err(Error::Listener("HTTP/3 max_header_fields must be non-zero".into()));
+        }
+        if config.http3.max_field_section_size == 0 || config.http3.max_header_block == 0 {
+            return Err(Error::Listener("HTTP/3 header limits must be non-zero".into()));
+        }
         let common = config.common();
         let http3 = config.http3;
-        let quic_retry = config.quic_retry;
         let default_headers = Arc::new(config.default_headers.clone());
         let limits = config.server_limits();
         let listener = listener.into_http3_listener(config).await?;
         let state = ServerState::new(self.handler, limits);
-        http3::run(listener, state, http3, common, quic_retry, default_headers, self.shutdown).await
+        http3::run(listener, state, http3, common, default_headers, self.shutdown).await
     }
 }
 
@@ -705,6 +802,9 @@ async fn run_http(
     }
 
     state.request_shutdown();
+    // Close the listening socket before draining: with SO_REUSEPORT a draining
+    // process must not keep stealing new connections it will not accept.
+    drop(listener);
     let deadline = Instant::now() + state.limits.shutdown_timeout;
     drain_connections(&mut connections, deadline).await;
     Ok(())
@@ -737,9 +837,16 @@ async fn serve_connection(
     let config = &inner.config;
     let common = config.common();
     if let Some(tls) = &config.tls {
-        let acceptor = TlsAcceptor::from(tls.clone());
-        let handshake = tokio::time::timeout(state.limits.handshake_timeout, acceptor.accept(stream)).await;
-        let Ok(Ok(tls_stream)) = handshake else {
+        let accept = async {
+            let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await.ok()?;
+            let selected = match &config.tls_provider {
+                Some(provider) => provider.get_tls_config(&meta, start.client_hello()).await,
+                None => None,
+            };
+            start.into_stream(selected.unwrap_or_else(|| tls.clone())).await.ok()
+        };
+        let handshake = tokio::time::timeout(state.limits.handshake_timeout, accept).await;
+        let Ok(Some(tls_stream)) = handshake else {
             return;
         };
         let (_, connection) = tls_stream.get_ref();

@@ -170,7 +170,8 @@
 //! HTTP/1.1 framing is strict: `Transfer-Encoding` with `Content-Length`,
 //! duplicate framing fields, bare LF, folded headers, GET/HEAD bodies, and
 //! ambiguous request targets are rejected. HTTP/2 enforces decoded header-list,
-//! stream, reset, empty-DATA, and CONTINUATION limits. HTTP/3 uses the QPACK
+//! stream, reset, empty-DATA, CONTINUATION-frame, and cheap-frame limits, and
+//! backpressures handlers when a peer is not reading. HTTP/3 uses the QPACK
 //! static table only (dynamic-table capacity and blocked streams are zero),
 //! disables server push, and rejects 0-RTT configurations.
 
@@ -186,7 +187,7 @@ mod http3;
 mod listener;
 mod router;
 
-pub use config::{Http1Config, Http2Config, Http3Config, HttpServer, HttpServerConfig};
+pub use config::{Http1Config, Http2Config, Http3Config, HttpServer, HttpServerConfig, TlsConfigProvider};
 #[cfg(feature = "http3")]
 pub use config::{Http3Server, Http3ServerConfig};
 pub use error::Error;

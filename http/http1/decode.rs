@@ -1,8 +1,14 @@
-//! Incremental HTTP/1.1 response and request head parsing.
+//! Zero-copy HTTP/1.1 response and request head parsing.
 //!
-//! The parsers are strict: header folding is rejected, header names and values
-//! are validated by the in-tree HTTP header types, duplicate/conflicting
-//! `Content-Length` values are rejected, and the header section is bounded.
+//! [`HeadEndScanner`] incrementally locates the end of a head without
+//! rescanning previously received bytes, then
+//! [`parse_request_head_bytes`]/[`parse_response_head_bytes`] parse it while
+//! sharing slices of the input buffer. The parsers are strict: header folding
+//! is rejected, header names and values are validated by the in-tree HTTP
+//! header types, duplicate/conflicting `Content-Length` values are rejected,
+//! and the header section is bounded.
+
+use bytes::Bytes;
 
 use super::{Error, chunked::ChunkedLimits};
 use crate::http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
@@ -51,6 +57,7 @@ impl Limits {
             max_line: self.max_header_line,
             max_trailer_bytes: self.max_trailer_bytes,
             max_trailer_fields: self.max_trailer_fields,
+            require_crlf: self.require_crlf,
         }
     }
 }
@@ -100,33 +107,9 @@ pub struct RequestHead {
     pub keep_alive: bool,
 }
 
-/// Parses a response head from `buf`.
-///
-/// `method` is the method of the request that produced the response; it is used
-/// to suppress the body of a `HEAD` response.
-///
-/// Returns `Ok(None)` when more bytes are needed, or the parsed head and the
-/// number of bytes consumed.
-///
-/// This function parses the buffer from the start on every call. For an
-/// incremental connection driver, use [`HeadParser`] so complete lines are
-/// appended once instead of being reparsed after every read.
-pub fn parse_response_head(
-    buf: &[u8],
-    method: &Method,
-    limits: &Limits,
-) -> Result<Option<(ResponseHead, usize)>, Error> {
-    let mut parser = HeadParser::new();
-    let Some((start_line, headers, consumed)) = parser.parse(buf, limits, true)? else {
-        return Ok(None);
-    };
-
-    Ok(Some((response_head(&start_line, headers, method)?, consumed)))
-}
-
 /// Builds a response head from an already-parsed start line and header map.
 pub(crate) fn response_head(start_line: &str, headers: HeaderMap, method: &Method) -> Result<ResponseHead, Error> {
-    let mut parts = start_line.split_whitespace();
+    let mut parts = start_line.splitn(3, ' ');
     let version = parts
         .next()
         .ok_or_else(|| Error::BadStatusLine("missing version".into()))?;
@@ -152,179 +135,340 @@ pub(crate) fn response_head(start_line: &str, headers: HeaderMap, method: &Metho
     })
 }
 
-/// Parses a request head from `buf`.
+/// Returns the number of bytes in the next complete head, including the
+/// terminating empty line.
 ///
-/// Returns `Ok(None)` when more bytes are needed, or the parsed head and the
-/// number of bytes consumed.
-///
-/// For incremental input, use [`HeadParser`] instead.
-pub fn parse_request_head(buf: &[u8], limits: &Limits) -> Result<Option<(RequestHead, usize)>, Error> {
-    let mut parser = HeadParser::new();
-    parser.parse_request(buf, limits)
-}
-
-fn request_head_from_start_line(start_line: &str, headers: HeaderMap) -> Result<RequestHead, Error> {
-    let mut parts = start_line.splitn(3, ' ');
-    let method = parts
-        .next()
-        .ok_or_else(|| Error::BadStatusLine("missing method".into()))?;
-    let target = parts
-        .next()
-        .ok_or_else(|| Error::BadStatusLine("missing request target".into()))?;
-    let version = parts
-        .next()
-        .ok_or_else(|| Error::BadStatusLine("missing version".into()))?;
-    if method.is_empty() || !method.bytes().all(is_token_byte) {
-        return Err(Error::BadStatusLine("invalid method".into()));
+/// `Ok(None)` means more input is needed. `require_crlf` selects strict CRLF
+/// termination; otherwise an empty line terminated by bare LF is accepted.
+/// The limit applies to the head, not to any following body bytes.
+pub fn find_head_end(buf: &[u8], max: usize, require_crlf: bool) -> Result<Option<usize>, Error> {
+    if require_crlf {
+        return HeadEndScanner::new().scan(buf, max, true);
     }
-    let method = Method::from_bytes(method.as_bytes()).map_err(|_| Error::BadStatusLine("invalid method".into()))?;
-    let target = Uri::try_from(target).map_err(|_| Error::BadStatusLine("invalid request target".into()))?;
-    let version = parse_version(version)?;
-    let (body, keep_alive) = request_framing(version, &headers)?;
-    Ok(RequestHead {
-        method,
-        target,
-        version,
-        headers,
-        body,
-        keep_alive,
-    })
+    let mut pos = 0usize;
+    while let Some(relative) = memchr::memchr(b'\n', &buf[pos..]) {
+        let newline = pos + relative;
+        let had_cr = newline > pos && buf[newline - 1] == b'\r';
+        let line_end = if had_cr { newline - 1 } else { newline };
+        if line_end == pos {
+            let end = newline + 1;
+            if end > max {
+                return Err(Error::HeaderTooLarge {
+                    limit: max,
+                });
+            }
+            return Ok(Some(end));
+        }
+        pos = newline + 1;
+    }
+    if buf.len() > max {
+        return Err(Error::HeaderTooLarge {
+            limit: max,
+        });
+    }
+    Ok(None)
 }
 
-/// Incremental HTTP/1.1 head parser.
+/// Incrementally locates the end of the next message head.
 ///
-/// The connection driver feeds the parser only the bytes that have arrived
-/// since the previous call. Complete lines are appended to the header map once;
-/// a partial final line is rescanned on the next call. This keeps the cost
-/// proportional to the head size instead of reparsing the whole buffer after
-/// every read.
+/// Reusing one scanner across reads only examines newly appended bytes, so a
+/// peer that drips a large head one byte at a time stays linear instead of
+/// forcing a full rescan per read.
+///
+/// The scanner supports strict CRLF termination. For bare-LF input, use
+/// [`find_head_end`].
 #[derive(Debug, Default)]
-pub struct HeadParser {
-    start_line: Option<String>,
-    headers: HeaderMap,
-    pos: usize,
-    header_count: usize,
+pub struct HeadEndScanner {
+    scanned: usize,
 }
 
-impl HeadParser {
-    /// Creates an empty parser.
+impl HeadEndScanner {
+    /// Creates a scanner positioned at the start of a new head.
     pub fn new() -> Self {
-        HeadParser {
-            start_line: None,
-            headers: HeaderMap::with_capacity(16),
-            pos: 0,
-            header_count: 0,
+        HeadEndScanner {
+            scanned: 0,
         }
     }
 
-    /// Resets the parser for the next message. Call after consuming a complete
-    /// head and advancing the read buffer.
-    /// Resets the parser for the next message.
+    /// Resets the scanner after the head bytes have been consumed.
     pub fn reset(&mut self) {
-        self.start_line = None;
-        self.headers.clear();
-        self.pos = 0;
-        self.header_count = 0;
+        self.scanned = 0;
     }
 
-    /// Parses a complete request head, reusing the parser's header capacity.
+    /// Scans the buffer for a complete strict-CRLF head.
     ///
-    /// Returns `None` when more bytes are needed.
-    pub fn parse_request(&mut self, buf: &[u8], limits: &Limits) -> Result<Option<(RequestHead, usize)>, Error> {
-        let Some((start_line, headers, consumed)) = self.parse(buf, limits, false)? else {
-            return Ok(None);
-        };
-        Ok(Some((request_head_from_start_line(&start_line, headers)?, consumed)))
-    }
-
-    /// Parses complete lines from `buf`, starting where the previous call
-    /// stopped. Returns `None` when the head is not complete yet.
-    pub fn parse(
-        &mut self,
-        buf: &[u8],
-        limits: &Limits,
-        response: bool,
-    ) -> Result<Option<(String, HeaderMap, usize)>, Error> {
-        loop {
-            if self.pos > limits.max_header_bytes {
-                return Err(Error::HeaderTooLarge {
-                    limit: limits.max_header_bytes,
-                });
-            }
-            let Some((line_end, next, had_cr)) = find_line(buf, self.pos, limits.max_header_line)? else {
-                if buf.len() > limits.max_header_bytes {
-                    return Err(Error::HeaderTooLarge {
-                        limit: limits.max_header_bytes,
-                    });
-                }
-                return Ok(None);
-            };
-            if limits.require_crlf && !had_cr {
+    /// Returns the head length including the terminating empty line, or
+    /// `Ok(None)` when more bytes are needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadHeader`] for a bare LF and [`Error::HeaderTooLarge`]
+    /// when the head exceeds `max`.
+    pub fn scan(&mut self, buf: &[u8], max: usize, require_crlf: bool) -> Result<Option<usize>, Error> {
+        if !require_crlf {
+            return find_head_end(buf, max, false);
+        }
+        if buf.len() < self.scanned {
+            self.scanned = 0;
+        }
+        let from = self.scanned.saturating_sub(3);
+        let found = memchr::memmem::find(&buf[from..], b"\r\n\r\n").map(|offset| from + offset + 4);
+        let check_end = found.unwrap_or(buf.len());
+        // Reject a bare LF as soon as it appears instead of waiting for the
+        // header timeout, matching the line parser's strictness. Only bytes
+        // appended since the previous call need checking.
+        let mut pos = self.scanned.min(check_end);
+        while let Some(relative) = memchr::memchr(b'\n', &buf[pos..check_end]) {
+            let newline = pos + relative;
+            if newline == 0 || buf[newline - 1] != b'\r' {
                 return Err(Error::BadHeader("bare LF is not accepted".into()));
             }
-            let line = strip_cr(&buf[self.pos..line_end]);
-            if line.is_empty() {
-                let start_line = self
-                    .start_line
-                    .take()
-                    .ok_or_else(|| Error::BadStatusLine("missing start line".into()))?;
-                let headers = std::mem::take(&mut self.headers);
-                self.pos = next;
-                self.header_count = 0;
-                return Ok(Some((start_line, headers, next)));
+            pos = newline + 1;
+        }
+        self.scanned = buf.len();
+        if let Some(end) = found {
+            if end > max {
+                return Err(Error::HeaderTooLarge {
+                    limit: max,
+                });
             }
-            if self.start_line.is_none() {
-                if line.len() > limits.max_start_line {
-                    return Err(Error::HeaderTooLarge {
-                        limit: limits.max_start_line,
-                    });
-                }
-                if line
-                    .iter()
-                    .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
-                {
-                    return Err(if response {
-                        Error::BadStatusLine("control character in status line".into())
-                    } else {
-                        Error::BadStatusLine("control character in request line".into())
-                    });
-                }
-                self.start_line = Some(
-                    std::str::from_utf8(line)
-                        .map_err(|_| {
-                            if response {
-                                Error::BadStatusLine("status line is not UTF-8".into())
-                            } else {
-                                Error::BadStatusLine("request line is not UTF-8".into())
-                            }
-                        })?
-                        .to_owned(),
-                );
-            } else {
-                if self.header_count >= limits.max_headers {
-                    return Err(Error::TooManyHeaders {
-                        limit: limits.max_headers,
-                    });
-                }
-                let (name, value) = parse_header_line(line)?;
-                self.headers
-                    .try_append(name, value)
-                    .map_err(|_| Error::TooManyHeaders {
-                        limit: limits.max_headers,
-                    })?;
-                self.header_count += 1;
+            return Ok(Some(end));
+        }
+        if buf.len() > max {
+            return Err(Error::HeaderTooLarge {
+                limit: max,
+            });
+        }
+        Ok(None)
+    }
+}
+
+/// Parses a complete request head from an owned buffer.
+///
+/// The buffer must contain the whole head, including the terminating empty
+/// line; bytes after it are left untouched and the returned `usize` is the
+/// head length. Name, value, and target slices share `head` instead of being
+/// copied.
+///
+/// # Errors
+///
+/// Returns the same framing/parsing errors as
+/// [`parse_response_head_bytes`]. The input is assumed to have been delimited
+/// by [`find_head_end`] or [`HeadEndScanner`].
+pub fn parse_request_head_bytes(head: Bytes, limits: &Limits) -> Result<(RequestHead, usize), Error> {
+    let bytes = &head[..];
+    let mut pos = 0usize;
+    let mut method = Method::GET;
+    let mut target = Uri::default();
+    let mut version = Version::HTTP_11;
+    let mut have_start = false;
+    let mut headers = HeaderMap::with_capacity(16);
+    let mut header_count = 0usize;
+
+    loop {
+        let Some(relative) = memchr::memchr(b'\n', &bytes[pos..]) else {
+            return Err(Error::Incomplete);
+        };
+        let newline = pos + relative;
+        let had_cr = newline > pos && bytes[newline - 1] == b'\r';
+        if limits.require_crlf && !had_cr {
+            return Err(Error::BadHeader("bare LF is not accepted".into()));
+        }
+        let line_end = if had_cr { newline - 1 } else { newline };
+        let line = &bytes[pos..line_end];
+        if line.is_empty() {
+            if !have_start {
+                return Err(Error::BadStatusLine("missing start line".into()));
             }
-            self.pos = next;
-            if self.pos > limits.max_header_bytes {
+            let consumed = newline + 1;
+            if consumed > limits.max_header_bytes {
                 return Err(Error::HeaderTooLarge {
                     limit: limits.max_header_bytes,
                 });
             }
+            let (body, keep_alive) = request_framing(version, &headers)?;
+            return Ok((
+                RequestHead {
+                    method,
+                    target,
+                    version,
+                    headers,
+                    body,
+                    keep_alive,
+                },
+                consumed,
+            ));
+        }
+        if line_end - pos > limits.max_header_line {
+            return Err(Error::HeaderTooLarge {
+                limit: limits.max_header_line,
+            });
+        }
+        if !have_start {
+            if line.len() > limits.max_start_line {
+                return Err(Error::HeaderTooLarge {
+                    limit: limits.max_start_line,
+                });
+            }
+            if line
+                .iter()
+                .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
+            {
+                return Err(Error::BadStatusLine("control character in request line".into()));
+            }
+            let text =
+                std::str::from_utf8(line).map_err(|_| Error::BadStatusLine("request line is not UTF-8".into()))?;
+            let method_end = text
+                .find(' ')
+                .ok_or_else(|| Error::BadStatusLine("missing request target".into()))?;
+            if method_end == 0 || !text[..method_end].bytes().all(is_token_byte) {
+                return Err(Error::BadStatusLine("invalid method".into()));
+            }
+            let method_bytes = &bytes[pos..pos + method_end];
+            method = Method::from_bytes(method_bytes).map_err(|_| Error::BadStatusLine("invalid method".into()))?;
+            let target_start = method_end + 1;
+            let after_target = &text[target_start..];
+            let target_end = after_target
+                .find(' ')
+                .map(|offset| target_start + offset)
+                .unwrap_or(text.len());
+            let version_text = text
+                .get(target_end + 1..)
+                .ok_or_else(|| Error::BadStatusLine("missing version".into()))?;
+            version = parse_version(version_text)?;
+            let target_bytes = head.slice(pos + target_start..pos + target_end);
+            target = parse_request_target_owned(&method, target_bytes)?;
+            have_start = true;
+        } else {
+            if header_count >= limits.max_headers {
+                return Err(Error::TooManyHeaders {
+                    limit: limits.max_headers,
+                });
+            }
+            let (name, value) = parse_header_line_bytes(&head, pos, line_end)?;
+            headers.try_append(name, value).map_err(|_| Error::TooManyHeaders {
+                limit: limits.max_headers,
+            })?;
+            header_count += 1;
+        }
+        pos = newline + 1;
+        if pos > limits.max_header_bytes {
+            return Err(Error::HeaderTooLarge {
+                limit: limits.max_header_bytes,
+            });
         }
     }
 }
 
-fn parse_header_line(line: &[u8]) -> Result<(HeaderName, HeaderValue), Error> {
+/// Parses a complete response head from an owned buffer.
+pub fn parse_response_head_bytes(
+    head: Bytes,
+    method: &Method,
+    limits: &Limits,
+) -> Result<(ResponseHead, usize), Error> {
+    let bytes = &head[..];
+    let mut pos = 0usize;
+    let mut have_start = false;
+    let mut start_line = "";
+    let mut headers = HeaderMap::with_capacity(16);
+    let mut header_count = 0usize;
+    loop {
+        let Some(relative) = memchr::memchr(b'\n', &bytes[pos..]) else {
+            return Err(Error::Incomplete);
+        };
+        let newline = pos + relative;
+        let had_cr = newline > pos && bytes[newline - 1] == b'\r';
+        if limits.require_crlf && !had_cr {
+            return Err(Error::BadHeader("bare LF is not accepted".into()));
+        }
+        let line_end = if had_cr { newline - 1 } else { newline };
+        let line = &bytes[pos..line_end];
+        if line.is_empty() {
+            if !have_start {
+                return Err(Error::BadStatusLine("missing status line".into()));
+            }
+            let consumed = newline + 1;
+            if consumed > limits.max_header_bytes {
+                return Err(Error::HeaderTooLarge {
+                    limit: limits.max_header_bytes,
+                });
+            }
+            let head = response_head(start_line, headers, method)?;
+            return Ok((head, consumed));
+        }
+        if line_end - pos > limits.max_header_line {
+            return Err(Error::HeaderTooLarge {
+                limit: limits.max_header_line,
+            });
+        }
+        if !have_start {
+            if line.len() > limits.max_start_line {
+                return Err(Error::HeaderTooLarge {
+                    limit: limits.max_start_line,
+                });
+            }
+            if line
+                .iter()
+                .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
+            {
+                return Err(Error::BadStatusLine("control character in status line".into()));
+            }
+            start_line =
+                std::str::from_utf8(line).map_err(|_| Error::BadStatusLine("status line is not UTF-8".into()))?;
+            have_start = true;
+        } else {
+            if header_count >= limits.max_headers {
+                return Err(Error::TooManyHeaders {
+                    limit: limits.max_headers,
+                });
+            }
+            let (name, value) = parse_header_line_bytes(&head, pos, line_end)?;
+            headers.try_append(name, value).map_err(|_| Error::TooManyHeaders {
+                limit: limits.max_headers,
+            })?;
+            header_count += 1;
+        }
+        pos = newline + 1;
+        if pos > limits.max_header_bytes {
+            return Err(Error::HeaderTooLarge {
+                limit: limits.max_header_bytes,
+            });
+        }
+    }
+}
+
+fn parse_request_target_owned(method: &Method, target: Bytes) -> Result<Uri, Error> {
+    let text = std::str::from_utf8(&target).map_err(|_| Error::BadStatusLine("invalid request target".into()))?;
+    if text.contains('#') {
+        return Err(Error::BadStatusLine("request target contains a fragment".into()));
+    }
+    if method == Method::CONNECT {
+        let uri = Uri::try_from(target).map_err(|_| Error::BadStatusLine("invalid request target".into()))?;
+        if !uri.is_authority_form() || uri.authority().is_some_and(|authority| authority.contains('@')) {
+            return Err(Error::BadStatusLine("CONNECT requires an authority-form target".into()));
+        }
+        return Ok(uri);
+    }
+    if text == "*" {
+        return crate::http_types::uri::parse_path_and_query_bytes(target, method == Method::OPTIONS)
+            .map_err(|_| Error::BadStatusLine("invalid request target".into()));
+    }
+    if text.starts_with('/') {
+        return crate::http_types::uri::parse_path_and_query_bytes(target, false)
+            .map_err(|_| Error::BadStatusLine("invalid request target".into()));
+    }
+    let uri = Uri::try_from(target).map_err(|_| Error::BadStatusLine("invalid request target".into()))?;
+    if uri.scheme().is_none() || uri.authority().is_none() {
+        return Err(Error::BadStatusLine("invalid absolute-form request target".into()));
+    }
+    if uri.authority().is_some_and(|authority| authority.contains('@')) {
+        return Err(Error::BadStatusLine("request targets must not contain userinfo".into()));
+    }
+    Ok(uri)
+}
+
+fn parse_header_line_bytes(head: &Bytes, start: usize, end: usize) -> Result<(HeaderName, HeaderValue), Error> {
+    let line = &head[start..end];
     if line.first().is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
         return Err(Error::BadHeader("header folding is not accepted".into()));
     }
@@ -334,9 +478,18 @@ fn parse_header_line(line: &[u8]) -> Result<(HeaderName, HeaderValue), Error> {
     if colon == 0 {
         return Err(Error::BadHeader("empty header name".into()));
     }
-    let name = HeaderName::from_bytes(&line[..colon]).map_err(|_| Error::BadHeader("invalid header name".into()))?;
-    let value = trim_ows(&line[colon + 1..]);
-    let value = HeaderValue::from_bytes(value).map_err(|_| Error::BadHeader("invalid header value".into()))?;
+    let name = HeaderName::from_maybe_shared(head.slice(start..start + colon))
+        .map_err(|_| Error::BadHeader("invalid header name".into()))?;
+    let mut value_start = start + colon + 1;
+    let mut value_end = end;
+    while value_start < value_end && matches!(head[value_start], b' ' | b'\t') {
+        value_start += 1;
+    }
+    while value_end > value_start && matches!(head[value_end - 1], b' ' | b'\t') {
+        value_end -= 1;
+    }
+    let value = HeaderValue::from_maybe_shared(head.slice(value_start..value_end))
+        .map_err(|_| Error::BadHeader("invalid header value".into()))?;
     Ok((name, value))
 }
 
@@ -468,46 +621,6 @@ fn parse_version(version: &str) -> Result<Version, Error> {
     }
 }
 
-fn find_line(buf: &[u8], start: usize, max_line: usize) -> Result<Option<(usize, usize, bool)>, Error> {
-    let mut index = start;
-    while index < buf.len() {
-        if buf[index] == b'\n' {
-            let line_end = if index > start && buf[index - 1] == b'\r' {
-                index - 1
-            } else {
-                index
-            };
-            if line_end.saturating_sub(start) > max_line {
-                return Err(Error::HeaderTooLarge {
-                    limit: max_line,
-                });
-            }
-            return Ok(Some((line_end, index + 1, index > start && buf[index - 1] == b'\r')));
-        }
-        if index.saturating_sub(start) >= max_line {
-            return Err(Error::HeaderTooLarge {
-                limit: max_line,
-            });
-        }
-        index += 1;
-    }
-    Ok(None)
-}
-
-fn strip_cr(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
-        value = &value[..value.len() - 1];
-    }
-    value
-}
-
 fn is_token_byte(byte: u8) -> bool {
     matches!(
         byte,
@@ -535,14 +648,21 @@ fn is_token_byte(byte: u8) -> bool {
 mod tests {
     use super::*;
 
+    fn request(data: &[u8], limits: &Limits) -> Result<RequestHead, Error> {
+        parse_request_head_bytes(Bytes::copy_from_slice(data), limits).map(|(head, _)| head)
+    }
+
+    fn response(data: &[u8], method: &Method, limits: &Limits) -> Result<ResponseHead, Error> {
+        parse_response_head_bytes(Bytes::copy_from_slice(data), method, limits).map(|(head, _)| head)
+    }
+
     #[test]
     fn parses_simple_response() {
-        let (head, consumed) = parse_response_head(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello",
+        let (head, consumed) = parse_response_head_bytes(
+            Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello"),
             &Method::GET,
             &Limits::default(),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(head.status, StatusCode::OK);
         assert_eq!(head.body, BodyLength::Fixed(5));
@@ -555,24 +675,22 @@ mod tests {
 
     #[test]
     fn head_has_no_body() {
-        let (head, _) = parse_response_head(
+        let head = response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
             &Method::HEAD,
             &Limits::default(),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(head.body, BodyLength::None);
     }
 
     #[test]
     fn chunked_framing() {
-        let (head, _) = parse_response_head(
+        let head = response(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             &Method::GET,
             &Limits::default(),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(head.body, BodyLength::Chunked);
         assert!(head.keep_alive);
@@ -580,9 +698,7 @@ mod tests {
 
     #[test]
     fn close_delimited_is_not_reusable() {
-        let (head, _) = parse_response_head(b"HTTP/1.1 200 OK\r\n\r\n", &Method::GET, &Limits::default())
-            .unwrap()
-            .unwrap();
+        let head = response(b"HTTP/1.1 200 OK\r\n\r\n", &Method::GET, &Limits::default()).unwrap();
         assert_eq!(head.body, BodyLength::CloseDelimited);
         assert!(!head.keep_alive);
     }
@@ -590,7 +706,7 @@ mod tests {
     #[test]
     fn rejects_folding() {
         assert!(matches!(
-            parse_response_head(b"HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\n\r\n", &Method::GET, &Limits::default()),
+            response(b"HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\n\r\n", &Method::GET, &Limits::default()),
             Err(Error::BadHeader(_))
         ));
     }
@@ -598,7 +714,7 @@ mod tests {
     #[test]
     fn rejects_conflicting_content_length() {
         assert!(matches!(
-            parse_response_head(
+            response(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
                 &Method::GET,
                 &Limits::default()
@@ -609,8 +725,7 @@ mod tests {
 
     #[test]
     fn invalid_version_text_is_sanitized() {
-        let error = parse_response_head("HTTP/\u{202e}9 200 OK\r\n\r\n".as_bytes(), &Method::GET, &Limits::default())
-            .unwrap_err();
+        let error = response("HTTP/\u{202e}9 200 OK\r\n\r\n".as_bytes(), &Method::GET, &Limits::default()).unwrap_err();
         let text = error.to_string();
         assert!(!text.contains('\u{202e}'));
         assert!(text.contains("\\u{202e}"));
@@ -623,7 +738,7 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            parse_response_head(
+            response(
                 b"HTTP/1.1 200 OK\r\nX-A: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
                 &Method::GET,
                 &limits
@@ -634,11 +749,10 @@ mod tests {
 
     #[test]
     fn parses_request_head() {
-        let (head, _) = parse_request_head(
+        let head = request(
             b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
             &Limits::default(),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(head.method, Method::POST);
         assert_eq!(head.target.path(), "/submit");
@@ -646,7 +760,157 @@ mod tests {
     }
 
     #[test]
-    fn incremental_parse_does_not_reparse_or_reallocate_complete_lines() {
+    fn accepts_valid_request_heads() {
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"POST /a?b=1 HTTP/1.0\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
+            b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            b"GET //foo/admin HTTP/1.1\r\nHost: foo\r\nX-Empty:\r\n\r\n",
+        ];
+        for case in cases {
+            request(case, &Limits::default()).unwrap_or_else(|error| panic!("{case:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn owned_request_parser_rejects_malformed_heads() {
+        let cases: &[&[u8]] = &[
+            b"GET  / HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /  HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /a#b HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET foo HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET * HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Header: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nFolded: a\r\n b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\n",
+        ];
+        for case in cases {
+            assert!(request(case, &Limits::default()).is_err(), "accepted {case:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_valid_response_heads() {
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.0 404 Not Found\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        ];
+        for case in cases {
+            response(case, &Method::GET, &Limits::default()).unwrap_or_else(|error| panic!("{case:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn owned_head_parser_preserves_field_value_bytes() {
+        let head = Bytes::from_static(
+            b"GET / HTTP/1.1\r\nX-Mixed:  a\tb \r\nX-Empty:\r\nX-Upper: Value\r\nX-Obs: \xff\r\n\r\n",
+        );
+        let (parsed, _) = parse_request_head_bytes(head, &Limits::default()).unwrap();
+        assert_eq!(parsed.headers.get("x-mixed").unwrap().as_bytes(), b"a\tb");
+        assert_eq!(parsed.headers.get("x-empty").unwrap().as_bytes(), b"");
+        assert_eq!(parsed.headers.get("x-upper").unwrap().as_bytes(), b"Value");
+        assert_eq!(parsed.headers.get("x-obs").unwrap().as_bytes(), b"\xff");
+    }
+
+    #[test]
+    fn owned_request_parser_rejects_userinfo() {
+        for case in [
+            &b"GET http://user@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            &b"CONNECT user@example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+        ] {
+            assert!(request(case, &Limits::default()).is_err(), "accepted {case:?}");
+        }
+    }
+
+    #[test]
+    fn owned_head_parser_stops_at_the_head_terminator() {
+        let bytes = Bytes::from_static(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY");
+        let (head, consumed) = parse_request_head_bytes(bytes.clone(), &Limits::default()).unwrap();
+        assert_eq!(consumed, bytes.len() - 4);
+        assert_eq!(head.headers.get("host").unwrap(), "x");
+        assert_eq!(&bytes[consumed..], b"BODY");
+    }
+
+    #[test]
+    fn find_head_end_handles_crlf_and_bare_lf() {
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n\r\nrest", 1024, true).unwrap(), Some(18));
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\n\nrest", 1024, false).unwrap(), Some(16));
+        assert!(find_head_end(b"GET / HTTP/1.1\n\nrest", 16, true).is_err());
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n", 1024, true).unwrap(), None);
+    }
+
+    #[test]
+    fn head_end_scanner_matches_the_one_shot_search() {
+        let head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: yes\r\n\r\nBODY";
+        let expected = find_head_end(head, 4096, true).unwrap();
+        assert_eq!(expected, Some(head.len() - 4));
+
+        // Feeding one byte at a time must find the same boundary.
+        let mut scanner = HeadEndScanner::new();
+        let mut found = None;
+        for end in 1..=head.len() {
+            if let Some(length) = scanner.scan(&head[..end], 4096, true).unwrap() {
+                found = Some((length, end));
+                break;
+            }
+        }
+        assert_eq!(found, Some((head.len() - 4, head.len() - 4)));
+
+        // Chunked feeding with a boundary-splitting terminator.
+        let mut scanner = HeadEndScanner::new();
+        assert_eq!(scanner.scan(b"GET / HTTP/1.1\r\nHost: x\r", 4096, true).unwrap(), None);
+        assert_eq!(
+            scanner
+                .scan(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nrest", 4096, true)
+                .unwrap(),
+            Some(27)
+        );
+    }
+
+    #[test]
+    fn head_end_scanner_rejects_bare_lf_across_chunks() {
+        let mut scanner = HeadEndScanner::new();
+        assert_eq!(scanner.scan(b"GET / HTTP/1.1\r", 4096, true).unwrap(), None);
+        assert!(matches!(
+            scanner.scan(b"GET / HTTP/1.1\r\nHost: x\n", 4096, true),
+            Err(Error::BadHeader(_))
+        ));
+    }
+
+    #[test]
+    fn head_end_scanner_tolerates_a_shrunk_buffer() {
+        let mut scanner = HeadEndScanner::new();
+        assert_eq!(
+            scanner.scan(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 4096, true).unwrap(),
+            Some(27)
+        );
+        scanner.reset();
+        assert_eq!(scanner.scan(b"GET /", 4096, true).unwrap(), None);
+    }
+
+    #[test]
+    fn head_end_scanner_enforces_the_limit() {
+        let mut scanner = HeadEndScanner::new();
+        assert!(matches!(
+            scanner.scan(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 16, true),
+            Err(Error::HeaderTooLarge {
+                limit: 16
+            })
+        ));
+        let mut scanner = HeadEndScanner::new();
+        assert!(matches!(
+            scanner.scan(b"GET / HTTP/1.1\r\nHost: example.com", 16, true),
+            Err(Error::HeaderTooLarge {
+                limit: 16
+            })
+        ));
+    }
+
+    #[test]
+    fn incremental_scanner_is_allocation_free() {
         const HEADERS: usize = 100;
         let mut bytes = Vec::with_capacity(16 * 1024);
         bytes.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
@@ -655,25 +919,28 @@ mod tests {
         }
         bytes.extend_from_slice(b"\r\n");
 
-        let limits = Limits::default();
-        let mut parser = HeadParser::new();
-        let mut buf = Vec::with_capacity(bytes.len());
+        // Scanning a head one byte at a time must not allocate.
         let (consumed, counters) = alloc_counter::measure(|| {
-            for byte in &bytes {
-                buf.push(*byte);
-                if let Some((_, _, consumed)) = parser.parse(&buf, &limits, true).unwrap() {
-                    return consumed;
+            let mut scanner = HeadEndScanner::new();
+            let mut found = None;
+            for end in 1..=bytes.len() {
+                if let Some(length) = scanner.scan(&bytes[..end], bytes.len(), true).unwrap() {
+                    found = Some(length);
+                    break;
                 }
             }
-            panic!("head did not complete");
+            found.expect("head did not complete")
         });
-
         assert_eq!(consumed, bytes.len());
-        // One start line plus one or two allocations per header. Crucially this
-        // must not grow with the number of incremental reads.
+        assert_eq!(counters.calls, 0, "incremental scanning allocated {} times", counters.calls);
+
+        // Parsing the complete head builds the header map once.
+        let (parsed, counters) =
+            alloc_counter::measure(|| parse_response_head_bytes(Bytes::from(bytes), &Method::GET, &Limits::default()));
+        assert!(parsed.is_ok());
         assert!(
             counters.calls < (HEADERS * 2 + 32) as u64,
-            "incremental head parsing allocated {} times",
+            "head parsing allocated {} times",
             counters.calls
         );
     }

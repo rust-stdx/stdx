@@ -174,3 +174,50 @@ async fn http2_protocol_error_releases_connection_memory() {
     let growth = counters().live_bytes.saturating_sub(baseline);
     assert!(growth < 4 * 1024 * 1024, "HTTP/2 error paths grew live memory by {growth}");
 }
+
+#[test]
+fn owned_http1_head_parsing_is_low_allocation() {
+    use bytes::Bytes;
+    use http::{
+        Method,
+        http1::{Limits, parse_request_head_bytes, parse_response_head_bytes},
+    };
+
+    let request = Bytes::from_static(
+        b"POST /api/v1/things?x=1 HTTP/1.1\r\n\
+          Host: example.com\r\n\
+          User-Agent: audit/1.0\r\n\
+          Accept: application/json\r\n\
+          Content-Type: application/json\r\n\
+          Content-Length: 42\r\n\
+          X-Request-Id: 0123456789abcdef\r\n\
+          \r\n",
+    );
+    let (_, counters) = alloc_counter::measure(|| {
+        parse_request_head_bytes(request.clone(), &Limits::default()).unwrap();
+    });
+    assert!(
+        counters.calls <= 8,
+        "owned request head parsing allocated {} times",
+        counters.calls
+    );
+
+    let response = Bytes::from_static(
+        b"HTTP/1.1 200 OK\r\n\
+          Date: Mon, 01 Jan 2026 00:00:00 GMT\r\n\
+          Content-Type: application/json\r\n\
+          Content-Length: 42\r\n\
+          Server: audit\r\n\
+          Cache-Control: no-cache\r\n\
+          X-Request-Id: 0123456789abcdef\r\n\
+          \r\n",
+    );
+    let (_, counters) = alloc_counter::measure(|| {
+        parse_response_head_bytes(response.clone(), &Method::GET, &Limits::default()).unwrap();
+    });
+    assert!(
+        counters.calls <= 8,
+        "owned response head parsing allocated {} times",
+        counters.calls
+    );
+}

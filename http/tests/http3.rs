@@ -906,3 +906,116 @@ async fn http3_streaming_request_body_length_mismatch_is_rejected() {
         .unwrap_err();
     assert!(matches!(error, http::Error::Http3(http::Http3Error::InvalidResponse(_))));
 }
+
+#[tokio::test]
+async fn qpack_static_accordion_is_rejected_without_unbounded_growth() {
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+    use http::http3::frame::{self, FrameType};
+
+    // A one-byte static-table reference expands to the full
+    // `strict-transport-security` field (name + value + 32 bytes). The client
+    // advertises a finite decoded field-section limit and a finite field count.
+    let handler: H3Handler = Arc::new(|_request, mut stream| {
+        Box::pin(async move {
+            let mut block = vec![0x00, 0x00];
+            block.extend(std::iter::repeat_n(0xFAu8, 200));
+            let mut out = BytesMut::new();
+            frame::encode_frame(FrameType::Headers, &block, &mut out);
+            let _ = stream.send_raw(&out).await;
+            let _ = stream.finish().await;
+        })
+    });
+
+    let server = h3_server(handler).await;
+    let client = client_with_ca()
+        .dns_resolver(example_dns())
+        .http3(Http3::Required)
+        .build()
+        .unwrap();
+
+    let error = client
+        .send(request(
+            Method::GET,
+            format!("https://example.com:{}/accordion", server.addr.port()),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, http::Error::Http3(http::Http3Error::InvalidResponse(_))),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn stream_credit_is_replenished_for_many_requests() {
+    let server = h3_server(echo_handler()).await;
+    let client = client_with_ca()
+        .dns_resolver(example_dns())
+        .http3(Http3::Required)
+        .build()
+        .unwrap();
+
+    for index in 0..130 {
+        let response = client
+            .send(request(
+                Method::GET,
+                format!("https://example.com:{}/many/{index}", server.addr.port()),
+            ))
+            .await
+            .expect("request should stay within stream credit");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn qpack_trailer_accordion_is_rejected_without_unbounded_growth() {
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+    use http::{
+        Response,
+        http3::frame::{self, FrameType},
+    };
+
+    // The same static-table expansion as the header accordion test, but in a
+    // trailer field section after a normal response.
+    let handler: H3Handler = Arc::new(|_request, mut stream| {
+        Box::pin(async move {
+            if stream.send_response(Response::from_text("body")).await.is_err() {
+                return;
+            }
+            if stream.send_data(bytes::Bytes::from_static(b"body")).await.is_err() {
+                return;
+            }
+            let mut block = vec![0x00, 0x00];
+            block.extend(std::iter::repeat_n(0xFAu8, 200));
+            let mut out = BytesMut::new();
+            frame::encode_frame(FrameType::Headers, &block, &mut out);
+            let _ = stream.send_raw(&out).await;
+            let _ = stream.finish().await;
+        })
+    });
+
+    let server = h3_server(handler).await;
+    let client = client_with_ca()
+        .dns_resolver(example_dns())
+        .http3(Http3::Required)
+        .build()
+        .unwrap();
+
+    let response = client
+        .send(request(
+            Method::GET,
+            format!("https://example.com:{}/trailer-accordion", server.addr.port()),
+        ))
+        .await
+        .unwrap();
+    let error = response.bytes().await.unwrap_err();
+    assert!(
+        matches!(error, http::Error::Http3(http::Http3Error::InvalidResponse(_))),
+        "unexpected error: {error:?}"
+    );
+}

@@ -141,18 +141,25 @@ impl Sink<Message> for WebSocket {
         }
 
         match this.poll_flush_inner(cx) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut this.io).poll_shutdown(cx) {
-                Poll::Ready(Ok(())) => {
+            Poll::Ready(Ok(())) => match this.io.as_mut() {
+                Some(io) => match Pin::new(io).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => {
+                        this.state = State::Closed;
+                        this.read_done = true;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(error)) => {
+                        this.state = State::Closed;
+                        this.read_done = true;
+                        Poll::Ready(Err(WebSocketError::Io(error)))
+                    }
+                    Poll::Pending => Poll::Pending,
+                },
+                None => {
                     this.state = State::Closed;
                     this.read_done = true;
                     Poll::Ready(Ok(()))
                 }
-                Poll::Ready(Err(error)) => {
-                    this.state = State::Closed;
-                    this.read_done = true;
-                    Poll::Ready(Err(WebSocketError::Io(error)))
-                }
-                Poll::Pending => Poll::Pending,
             },
             Poll::Ready(Err(error)) => {
                 this.state = State::Closed;
@@ -241,7 +248,10 @@ impl WebSocket {
         let mut chunk = [0u8; 16 * 1024];
         let mut read_buf = ReadBuf::new(&mut chunk);
 
-        match Pin::new(&mut self.io).poll_read(cx, &mut read_buf) {
+        let Some(io) = self.io.as_mut() else {
+            return Poll::Ready(Err(WebSocketError::AlreadyClosed));
+        };
+        match Pin::new(io).poll_read(cx, &mut read_buf) {
             Poll::Ready(Ok(())) => {
                 let filled = read_buf.filled();
                 if filled.is_empty() {
@@ -284,6 +294,7 @@ impl WebSocket {
                 self.message_buf.clear();
                 self.message_len = 0;
                 self.message_fragments = 1;
+                self.utf8_tail_len = 0;
             }
             OpCode::Continuation => {
                 if self.message_opcode.is_none() {
@@ -321,9 +332,58 @@ impl WebSocket {
                 max: self.config.max_message_size,
             });
         }
+        if self.message_opcode == Some(OpCode::Text) {
+            self.validate_text_chunk(chunk)?;
+        }
         self.message_len = new_len;
         self.message_buf.extend_from_slice(chunk);
         Ok(())
+    }
+
+    fn validate_text_chunk(&mut self, chunk: &[u8]) -> Result<(), WebSocketError> {
+        let mut start = 0usize;
+        if self.utf8_tail_len > 0 {
+            let mut small = [0u8; 8];
+            let tail = self.utf8_tail_len;
+            small[..tail].copy_from_slice(&self.utf8_tail[..tail]);
+            let take = chunk.len().min(8 - tail);
+            small[tail..tail + take].copy_from_slice(&chunk[..take]);
+            match std::str::from_utf8(&small[..tail + take]) {
+                Ok(_) => {
+                    self.utf8_tail_len = 0;
+                    start = take;
+                }
+                Err(error) => {
+                    if error.error_len().is_some() {
+                        return Err(WebSocketError::InvalidUtf8);
+                    }
+                    let valid = error.valid_up_to();
+                    let remainder = &small[valid..tail + take];
+                    if remainder.len() > 3 {
+                        return Err(WebSocketError::InvalidUtf8);
+                    }
+                    self.utf8_tail[..remainder.len()].copy_from_slice(remainder);
+                    self.utf8_tail_len = remainder.len();
+                    return Ok(());
+                }
+            }
+        }
+        match std::str::from_utf8(&chunk[start..]) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err(WebSocketError::InvalidUtf8);
+                }
+                let valid = error.valid_up_to();
+                let remainder = &chunk[start + valid..];
+                if remainder.len() > 3 {
+                    return Err(WebSocketError::InvalidUtf8);
+                }
+                self.utf8_tail[..remainder.len()].copy_from_slice(remainder);
+                self.utf8_tail_len = remainder.len();
+                Ok(())
+            }
+        }
     }
 
     fn finish_frame(&mut self, header: FrameHeader) -> Result<Option<Message>, WebSocketError> {
@@ -417,7 +477,10 @@ impl WebSocket {
     pub(crate) fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WebSocketError>> {
         loop {
             if !self.write_buf.is_empty() {
-                match Pin::new(&mut self.io).poll_write(cx, &self.write_buf) {
+                let Some(io) = self.io.as_mut() else {
+                    return Poll::Ready(Err(WebSocketError::AlreadyClosed));
+                };
+                match Pin::new(io).poll_write(cx, &self.write_buf) {
                     Poll::Ready(Ok(0)) => {
                         self.state = State::Closed;
                         self.read_done = true;
@@ -461,6 +524,10 @@ impl WebSocket {
                 continue;
             }
 
+            if self.state != State::Open {
+                // Never encode DATA after a Close frame.
+                self.pending_send = None;
+            }
             if let Some(pending) = self.pending_send.take() {
                 let end = (pending.offset + self.config.write_frame_size).min(pending.data.len());
                 let chunk = pending.data.slice(pending.offset..end);
@@ -484,7 +551,10 @@ impl WebSocket {
                 continue;
             }
 
-            return match Pin::new(&mut self.io).poll_flush(cx) {
+            let Some(io) = self.io.as_mut() else {
+                return Poll::Ready(Err(WebSocketError::AlreadyClosed));
+            };
+            return match Pin::new(io).poll_flush(cx) {
                 Poll::Ready(Ok(())) => {
                     self.write_sleep = None;
                     Poll::Ready(Ok(()))

@@ -24,11 +24,11 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use http::{
     Client, DnsError, DnsResolver, HttpsRecord, Method, Request, Response, StatusCode, header,
-    http1::{BodyLength, ChunkedDecoder, ChunkedOutput, Limits, parse_request_head},
+    http1::{BodyLength, ChunkedDecoder, ChunkedOutput, HeadEndScanner, Limits, parse_request_head_bytes},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::{
@@ -185,10 +185,16 @@ pub(crate) async fn read_http1_request<S>(io: &mut S, buf: &mut BytesMut) -> Opt
 where
     S: AsyncRead + Unpin,
 {
+    let limits = Limits::default();
+    let mut scanner = HeadEndScanner::new();
     loop {
-        match parse_request_head(buf, &Limits::default()) {
-            Ok(Some((head, consumed))) => {
-                buf.advance(consumed);
+        match scanner.scan(buf, limits.max_header_bytes, limits.require_crlf) {
+            Ok(Some(end)) => {
+                let head = buf.split_to(end).freeze();
+                let head = match parse_request_head_bytes(head, &limits) {
+                    Ok((head, _)) => head,
+                    Err(_) => return None,
+                };
                 let body = match head.body {
                     BodyLength::None => Bytes::new(),
                     BodyLength::Fixed(length) => {

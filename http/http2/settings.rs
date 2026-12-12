@@ -122,7 +122,12 @@ impl Settings {
     /// windows when `INITIAL_WINDOW_SIZE` changes.
     pub fn apply(&mut self, pairs: &[(u16, u32)]) -> Result<Settings, Error> {
         let previous = *self;
+        let mut seen: small_collections::SmallVec<u16, 8> = small_collections::SmallVec::new();
         for (id, value) in pairs {
+            if seen.contains(id) {
+                return Err(Error::Protocol("duplicate SETTINGS identifier".into()));
+            }
+            seen.push(*id);
             match SettingId::from_u16(*id) {
                 SettingId::HeaderTableSize => self.header_table_size = *value,
                 SettingId::EnablePush => {

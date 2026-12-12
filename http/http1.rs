@@ -15,7 +15,10 @@ pub mod encode;
 
 pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, ChunkedOutput};
 pub use conn::{IncomingBody, IncomingResponse, SendRequest, Upgrade, Upgraded, handshake};
-pub use decode::{BodyLength, HeadParser, Limits, RequestHead, ResponseHead, parse_request_head, parse_response_head};
+pub use decode::{
+    BodyLength, HeadEndScanner, Limits, RequestHead, ResponseHead, find_head_end, parse_request_head_bytes,
+    parse_response_head_bytes,
+};
 pub use encode::{RequestFraming, encode_request, encode_request_head};
 
 /// Errors produced by the HTTP/1.1 codec.

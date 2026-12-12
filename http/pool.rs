@@ -37,6 +37,7 @@ struct PoolInner {
     connector: Arc<Connector>,
     settings: PoolSettings,
     hosts: Mutex<HashMap<String, HashMap<(bool, u16), Arc<HostPool>>>>,
+    host_count: AtomicUsize,
     idle_total: AtomicUsize,
     reaper_started: Once,
     _closed: AtomicBool,
@@ -186,6 +187,7 @@ impl Pool {
                 connector,
                 settings,
                 hosts: Mutex::new(HashMap::new()),
+                host_count: AtomicUsize::new(0),
                 idle_total: AtomicUsize::new(0),
                 reaper_started: Once::new(),
                 _closed: AtomicBool::new(false),
@@ -462,17 +464,20 @@ impl Pool {
         {
             return host;
         }
-        if Self::host_count(&hosts) >= MAX_HOSTS {
-            evict_unused_hosts(&mut hosts, &self.inner.idle_total);
+        if self.inner.host_count.load(Ordering::Acquire) >= MAX_HOSTS {
+            evict_unused_hosts(&mut hosts, &self.inner.idle_total, &self.inner.host_count);
+            self.inner.host_count.store(Self::host_count(&hosts), Ordering::Release);
         }
         let max_permits = if self.inner.settings.max_connections_per_host == 0 {
             Semaphore::MAX_PERMITS
         } else {
             self.inner.settings.max_connections_per_host
         };
-        hosts
-            .entry(target.host.as_ref().to_owned())
-            .or_default()
+        let by_port = hosts.entry(target.host.as_ref().to_owned()).or_default();
+        if !by_port.contains_key(&(target.tls, target.port)) {
+            self.inner.host_count.fetch_add(1, Ordering::AcqRel);
+        }
+        by_port
             .entry((target.tls, target.port))
             .or_insert_with(|| {
                 Arc::new(HostPool {
@@ -603,6 +608,7 @@ async fn reap_loop(inner: Weak<PoolInner>) {
         let timeout = inner.settings.pool_idle_timeout;
 
         let mut hosts = inner.hosts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed_hosts = 0usize;
         hosts.retain(|_, by_port| {
             by_port.retain(|_, host| {
                 {
@@ -648,21 +654,34 @@ async fn reap_loop(inner: Weak<PoolInner>) {
                 let empty_h2 = true;
                 let no_permits = host.sem.available_permits() == host.max_permits;
                 let no_waiters = Arc::strong_count(host) == 1;
-                !(empty_h1 && empty_h2 && no_permits && no_waiters)
+                let keep = !(empty_h1 && empty_h2 && no_permits && no_waiters);
+                if !keep {
+                    removed_hosts += 1;
+                }
+                keep
             });
             !by_port.is_empty()
         });
+        if removed_hosts > 0 {
+            inner.host_count.fetch_sub(removed_hosts, Ordering::AcqRel);
+        }
     }
 }
 
 /// Drops host pools that no caller is currently using and keeps the global
 /// idle-connection counter consistent with the dropped `IdleH1` entries.
-fn evict_unused_hosts(hosts: &mut HashMap<String, HashMap<(bool, u16), Arc<HostPool>>>, idle_total: &AtomicUsize) {
+fn evict_unused_hosts(
+    hosts: &mut HashMap<String, HashMap<(bool, u16), Arc<HostPool>>>,
+    idle_total: &AtomicUsize,
+    host_count: &AtomicUsize,
+) {
     let mut removed_idle = 0usize;
+    let mut removed_hosts = 0usize;
     hosts.retain(|_, by_port| {
         by_port.retain(|_, host| {
             let keep = Arc::strong_count(host) > 1;
             if !keep {
+                removed_hosts += 1;
                 removed_idle += host
                     .idle_h1
                     .lock()
@@ -675,6 +694,9 @@ fn evict_unused_hosts(hosts: &mut HashMap<String, HashMap<(bool, u16), Arc<HostP
     });
     if removed_idle > 0 {
         idle_total.fetch_sub(removed_idle, Ordering::AcqRel);
+    }
+    if removed_hosts > 0 {
+        host_count.fetch_sub(removed_hosts, Ordering::AcqRel);
     }
 }
 
@@ -717,10 +739,12 @@ mod tests {
         let mut hosts: HashMap<String, HashMap<(bool, u16), Arc<HostPool>>> = HashMap::new();
         hosts.insert("example.com".to_owned(), HashMap::from([((false, 80), host)]));
         let idle_total = AtomicUsize::new(1);
+        let host_count = AtomicUsize::new(1);
 
-        evict_unused_hosts(&mut hosts, &idle_total);
+        evict_unused_hosts(&mut hosts, &idle_total, &host_count);
 
         assert!(hosts.is_empty());
         assert_eq!(idle_total.load(Ordering::Acquire), 0);
+        assert_eq!(host_count.load(Ordering::Acquire), 0);
     }
 }

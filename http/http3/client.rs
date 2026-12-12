@@ -10,17 +10,17 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
 };
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
-use quinn::{Connection, RecvStream, SendStream, VarInt};
+use quic::{Connection, RecvStream, SendStream};
 use small_collections::SmallVec;
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
 use url::Url;
@@ -29,7 +29,7 @@ use super::{
     Http3Error,
     frame::{self, Frame, FrameType},
     qpack::{QpackDecoder, QpackError},
-    request,
+    qpack_failure, request,
     settings::Settings,
 };
 use crate::{
@@ -55,51 +55,48 @@ fn closed(reason: impl Into<String>) -> Error {
 }
 
 /// Bounds the total bytes reserved for concurrently-read HEADERS payloads.
+///
+/// Permits are byte-sized; waiting for a permit applies backpressure to a
+/// single response stream instead of closing the connection. Reserving is
+/// cancellation-aware: dropping the response body releases any waiter.
 struct HeaderBudget {
-    used: AtomicUsize,
+    permits: Arc<Semaphore>,
     max: usize,
+}
+
+#[derive(Debug)]
+enum HeaderBudgetError {
+    TooLarge,
+    Cancelled,
+    Closed,
 }
 
 impl HeaderBudget {
     fn new(max: usize) -> Self {
         HeaderBudget {
-            used: AtomicUsize::new(0),
+            permits: Arc::new(Semaphore::new(max)),
             max,
         }
     }
 
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<HeaderPermit> {
-        let mut current = self.used.load(Ordering::Acquire);
-        loop {
-            let next = current.checked_add(bytes)?;
-            if next > self.max {
-                return None;
-            }
-            match self
-                .used
-                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    return Some(HeaderPermit {
-                        budget: self.clone(),
-                        bytes,
-                    });
-                }
-                Err(actual) => current = actual,
-            }
+    async fn reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<HeaderPermit, HeaderBudgetError> {
+        if bytes > self.max || bytes > u32::MAX as usize {
+            return Err(HeaderBudgetError::TooLarge);
+        }
+        let acquire = self.permits.clone().acquire_many_owned(bytes as u32);
+        tokio::select! {
+            _ = cancel => Err(HeaderBudgetError::Cancelled),
+            result = acquire => result.map(|permit| HeaderPermit { _permit: permit }).map_err(|_| HeaderBudgetError::Closed),
         }
     }
 }
 
 struct HeaderPermit {
-    budget: Arc<HeaderBudget>,
-    bytes: usize,
-}
-
-impl Drop for HeaderPermit {
-    fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
+    _permit: OwnedSemaphorePermit,
 }
 
 /// Connection-wide QPACK decoder state and its decoder-stream channel.
@@ -197,13 +194,13 @@ pub(crate) struct Response {
 
 /// An in-tree HTTP/3 client connection.
 pub(crate) struct Client {
-    quinn: Connection,
+    connection: Connection,
     driver: JoinHandle<()>,
     qpack_writer: JoinHandle<()>,
     qpack: Arc<QpackShared>,
     header_budget: Arc<HeaderBudget>,
     closed: Arc<AtomicBool>,
-    goaway: Arc<AtomicBool>,
+    goaway: Arc<AtomicU64>,
     peer_max_field_section_size: Arc<AtomicU64>,
     local_max_field_section_size: usize,
     _control: SendStream,
@@ -213,17 +210,17 @@ pub(crate) struct Client {
 impl Client {
     /// Creates the HTTP/3 streams and starts the connection driver.
     pub(crate) async fn connect(
-        quinn: Connection,
+        connection: Connection,
         max_field_section_size: usize,
         qpack_max_table_capacity: usize,
     ) -> Result<Self, Error> {
         let closed = Arc::new(AtomicBool::new(false));
-        let goaway = Arc::new(AtomicBool::new(false));
+        let goaway = Arc::new(AtomicU64::new(u64::MAX));
         let peer_max = Arc::new(AtomicU64::new(u64::MAX));
 
-        let mut control = open_typed_uni(&quinn, 0x00).await?;
-        let qpack_encoder = open_typed_uni(&quinn, 0x02).await?;
-        let qpack_decoder = open_typed_uni(&quinn, 0x03).await?;
+        let mut control = open_typed_uni(&connection, 0x00).await?;
+        let qpack_encoder = open_typed_uni(&connection, 0x02).await?;
+        let qpack_decoder = open_typed_uni(&connection, 0x03).await?;
         let mut settings_frame = BytesMut::new();
         let mut settings_payload = BytesMut::new();
         for (id, value) in
@@ -239,27 +236,39 @@ impl Client {
         let qpack = Arc::new(QpackShared::new(
             QpackDecoder::with_table_capacity(max_field_section_size, 128, qpack_max_table_capacity),
             instructions_tx,
-            quinn.clone(),
+            connection.clone(),
         ));
         let header_budget = Arc::new(HeaderBudget::new(MAX_HEADER_FRAME_BUDGET));
         let qpack_writer = tokio::spawn(qpack_decoder_writer(
             qpack_decoder,
             instructions_rx,
-            quinn.clone(),
+            connection.clone(),
             closed.clone(),
         ));
 
-        let driver_quinn = quinn.clone();
+        let driver_connection = connection.clone();
         let driver_closed = closed.clone();
         let driver_goaway = goaway.clone();
         let driver_peer = peer_max.clone();
         let driver_qpack = qpack.clone();
         let driver = tokio::spawn(async move {
-            let _ = driver(driver_quinn, driver_closed, driver_goaway, driver_peer, driver_qpack).await;
+            if driver(
+                driver_connection.clone(),
+                driver_closed.clone(),
+                driver_goaway,
+                driver_peer,
+                driver_qpack,
+            )
+            .await
+            .is_err()
+            {
+                driver_closed.store(true, Ordering::Release);
+                close_with(&driver_connection, http3::H3_INTERNAL_ERROR, "HTTP/3 driver stopped");
+            }
         });
 
         Ok(Client {
-            quinn,
+            connection,
             driver,
             qpack_writer,
             qpack,
@@ -276,8 +285,7 @@ impl Client {
     /// Aborts the driver and closes the connection.
     pub(crate) fn close(&self, code: u64, reason: &str) {
         self.closed.store(true, Ordering::Release);
-        self.quinn
-            .close(VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0)), reason.as_bytes());
+        self.connection.close(code, reason.as_bytes());
         self.driver.abort();
         self.qpack_writer.abort();
     }
@@ -285,7 +293,7 @@ impl Client {
     /// Returns whether the peer sent a GOAWAY, meaning this connection must
     /// not be used for new requests.
     pub(crate) fn is_going_away(&self) -> bool {
-        self.goaway.load(Ordering::Acquire)
+        self.goaway.load(Ordering::Acquire) != u64::MAX
     }
 
     /// Sends one request and waits for the final response headers.
@@ -298,14 +306,14 @@ impl Client {
         body_done: Arc<Notify>,
         verbatim: bool,
     ) -> Result<Response, Error> {
-        if self.closed.load(Ordering::Acquire) || self.quinn.close_reason().is_some() {
+        if self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some() {
             return Err(closed("HTTP/3 connection is closed"));
         }
-        if self.goaway.load(Ordering::Acquire) {
-            return Err(closed("HTTP/3 GOAWAY received"));
+        if self.goaway.load(Ordering::Acquire) != u64::MAX {
+            return Err(err(Http3Error::GoAway));
         }
         let (mut send, recv) = self
-            .quinn
+            .connection
             .open_bi()
             .await
             .map_err(|error| closed(format!("open request stream: {error}")))?;
@@ -321,30 +329,34 @@ impl Client {
         } else {
             request::prepare_headers(headers, body.len())?
         };
-        let mut fields: SmallVec<(Vec<u8>, Vec<u8>), 12> = SmallVec::new();
-        fields.push((b":method".to_vec(), method.as_str().as_bytes().to_vec()));
-        fields.push((b":scheme".to_vec(), b"https".to_vec()));
-        fields.push((b":authority".to_vec(), authority.into_bytes()));
-        fields.push((b":path".to_vec(), path.as_bytes().to_vec()));
+        let mut fields: SmallVec<(&[u8], &[u8]), 12> = SmallVec::new();
+        fields.push((b":method", method.as_str().as_bytes()));
+        fields.push((b":scheme", b"https"));
+        fields.push((b":authority", authority.as_bytes()));
+        fields.push((b":path", path.as_bytes()));
         for (name, value) in &prepared {
             if name.as_str().starts_with(':') {
                 continue;
             }
-            fields.push((name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.as_str().as_bytes(), value.as_bytes()));
         }
-        let field_refs: SmallVec<(&[u8], &[u8]), 12> = fields
-            .iter()
-            .map(|(name, value)| (name.as_slice(), value.as_slice()))
-            .collect();
-        let block = super::qpack::QpackEncoder::new().encode(&field_refs);
+        // SETTINGS_MAX_FIELD_SECTION_SIZE is defined over the decoded field
+        // list (`name + value + 32` per field), not the compressed block.
+        let decoded_size = fields.iter().fold(0usize, |size, (name, value)| {
+            size.saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(32)
+        });
         let peer_limit = self.peer_max_field_section_size.load(Ordering::Acquire);
-        if block.len() as u64 > peer_limit || block.len() > self.local_max_field_section_size {
-            let _ = send.reset(VarInt::from_u32(http3::H3_REQUEST_CANCELLED as u32));
+        if decoded_size as u64 > peer_limit {
+            let _ = send.reset(http3::H3_REQUEST_CANCELLED);
             return Err(err(Http3Error::HeaderTooLarge {
-                size: block.len(),
-                max: self.local_max_field_section_size.min(peer_limit as usize),
+                size: decoded_size,
+                max: usize::try_from(peer_limit).unwrap_or(usize::MAX),
             }));
         }
+        let block = super::qpack::QpackEncoder::new().encode(&fields);
+        drop(fields);
         let mut out = BytesMut::with_capacity(block.len() + 32);
         frame::encode_frame(FrameType::Headers, &block, &mut out);
         write_all(&mut send, &out).await?;
@@ -352,6 +364,7 @@ impl Client {
         let declared = body.len();
         let mut sent = 0u64;
         let mut body = body;
+        let mut stopped = false;
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(Error::Io)?;
             if chunk.is_empty() {
@@ -367,27 +380,44 @@ impl Client {
             }
             let mut data_header = BytesMut::new();
             frame::encode_data_header(chunk.len() as u64, &mut data_header);
-            write_all(&mut send, &data_header).await?;
-            write_all(&mut send, &chunk).await?;
+            if let Err(error) = send.write_all(&data_header).await {
+                if is_stopped(&error) {
+                    stopped = true;
+                } else {
+                    return Err(closed(format!("HTTP/3 write: {error}")));
+                }
+            }
+            if !stopped && let Err(error) = send.write_bytes(chunk).await {
+                if is_stopped(&error) {
+                    stopped = true;
+                } else {
+                    return Err(closed(format!("HTTP/3 write: {error}")));
+                }
+            }
+            if stopped {
+                break;
+            }
         }
-        if let Some(declared) = declared
-            && sent != declared
-        {
-            return Err(err(Http3Error::InvalidResponse(
-                "request body is shorter than its declared Content-Length".into(),
-            )));
+        if !stopped {
+            if let Some(declared) = declared
+                && sent != declared
+            {
+                return Err(err(Http3Error::InvalidResponse(
+                    "request body is shorter than its declared Content-Length".into(),
+                )));
+            }
+            send.finish().map_err(|_| closed("request stream closed"))?;
         }
-        send.finish().map_err(|_| closed("request stream closed"))?;
         body_done.notify_one();
 
         let (head_tx, head_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(BODY_CHANNEL_CAPACITY);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let max_field = self.local_max_field_section_size;
-        let connection = self.quinn.clone();
+        let connection = self.connection.clone();
         let qpack = self.qpack.clone();
         let header_budget = self.header_budget.clone();
-        let stream_id = recv.id().index();
+        let stream_id = u64::from(recv.id());
         tokio::spawn(async move {
             response_task(
                 recv,
@@ -412,6 +442,10 @@ impl Client {
     }
 }
 
+fn is_stopped(error: &quic::WriteError) -> bool {
+    matches!(error, quic::WriteError::Stopped(_) | quic::WriteError::ClosedStream)
+}
+
 async fn write_all(send: &mut SendStream, data: &[u8]) -> Result<(), Error> {
     send.write_all(data)
         .await
@@ -423,8 +457,8 @@ fn authority(url: &Url) -> String {
 }
 
 /// Opens one unidirectional stream with its HTTP/3 stream type.
-async fn open_typed_uni(quinn: &Connection, stream_type: u64) -> Result<SendStream, Error> {
-    let mut send = quinn
+async fn open_typed_uni(connection: &Connection, stream_type: u64) -> Result<SendStream, Error> {
+    let mut send = connection
         .open_uni()
         .await
         .map_err(|error| closed(format!("open unidirectional stream: {error}")))?;
@@ -435,9 +469,9 @@ async fn open_typed_uni(quinn: &Connection, stream_type: u64) -> Result<SendStre
 }
 
 async fn driver(
-    quinn: Connection,
+    connection: Connection,
     closed_flag: Arc<AtomicBool>,
-    goaway: Arc<AtomicBool>,
+    goaway: Arc<AtomicU64>,
     peer_max: Arc<AtomicU64>,
     qpack: Arc<QpackShared>,
 ) -> Result<(), Error> {
@@ -447,7 +481,7 @@ async fn driver(
     let mut unknown_uni = 0u32;
     loop {
         tokio::select! {
-            uni = quinn.accept_uni() => {
+            uni = connection.accept_uni() => {
                 let Ok(mut recv) = uni else {
                     break;
                 };
@@ -457,13 +491,13 @@ async fn driver(
                 match stream_type {
                     0x00 => {
                         if control_seen {
-                            close_with(&quinn, http3::H3_STREAM_CREATION_ERROR, "duplicate control stream");
+                            close_with(&connection, http3::H3_STREAM_CREATION_ERROR, "duplicate control stream");
                             break;
                         }
                         control_seen = true;
                         // The control stream stays open for the connection's
                         // lifetime, so it must not block `accept_uni`.
-                        let task_quinn = quinn.clone();
+                        let task_connection = connection.clone();
                         let task_closed = closed_flag.clone();
                         let task_goaway = goaway.clone();
                         let task_peer_max = peer_max.clone();
@@ -472,17 +506,17 @@ async fn driver(
                                 control_stream(recv, task_goaway, task_peer_max).await
                             {
                                 task_closed.store(true, Ordering::Release);
-                                close_with(&task_quinn, code, &reason);
+                                close_with(&task_connection, code, &reason);
                             }
                         });
                     }
                     0x02 => {
                         if encoder_seen {
-                            close_with(&quinn, http3::H3_STREAM_CREATION_ERROR, "duplicate QPACK encoder stream");
+                            close_with(&connection, http3::H3_STREAM_CREATION_ERROR, "duplicate QPACK encoder stream");
                             break;
                         }
                         encoder_seen = true;
-                        let task_quinn = quinn.clone();
+                        let task_connection = connection.clone();
                         let task_closed = closed_flag.clone();
                         let task_qpack = qpack.clone();
                         tokio::spawn(async move {
@@ -490,31 +524,31 @@ async fn driver(
                                 qpack_encoder_stream(recv, task_qpack).await
                             {
                                 task_closed.store(true, Ordering::Release);
-                                close_with(&task_quinn, code, &reason);
+                                close_with(&task_connection, code, &reason);
                             }
                         });
                     }
                     0x03 => {
                         if decoder_seen {
-                            close_with(&quinn, http3::H3_STREAM_CREATION_ERROR, "duplicate QPACK decoder stream");
+                            close_with(&connection, http3::H3_STREAM_CREATION_ERROR, "duplicate QPACK decoder stream");
                             break;
                         }
                         decoder_seen = true;
-                        let task_quinn = quinn.clone();
+                        let task_connection = connection.clone();
                         let task_closed = closed_flag.clone();
                         tokio::spawn(async move {
                             if let Err((code, reason)) =
                                 drain_stream(recv, 64 * 1024, http3::QPACK_DECODER_STREAM_ERROR).await
                             {
                                 task_closed.store(true, Ordering::Release);
-                                close_with(&task_quinn, code, &reason);
+                                close_with(&task_connection, code, &reason);
                             }
                         });
                     }
                     0x01 => {
                         // Server push was never enabled: we never sent a
                         // MAX_PUSH_ID frame.
-                        close_with(&quinn, http3::H3_ID_ERROR, "unexpected push stream");
+                        close_with(&connection, http3::H3_ID_ERROR, "unexpected push stream");
                         break;
                     }
                     _ => {
@@ -524,7 +558,7 @@ async fn driver(
                         unknown_uni = unknown_uni.saturating_add(1);
                         if unknown_uni > 1024 {
                             close_with(
-                                &quinn,
+                                &connection,
                                 http3::H3_EXCESSIVE_LOAD,
                                 "too many unknown unidirectional streams",
                             );
@@ -534,9 +568,9 @@ async fn driver(
                     }
                 }
             }
-            bi = quinn.accept_bi() => {
+            bi = connection.accept_bi() => {
                 if bi.is_ok() {
-                    close_with(&quinn, http3::H3_STREAM_CREATION_ERROR, "server opened a bidirectional stream");
+                    close_with(&connection, http3::H3_STREAM_CREATION_ERROR, "server opened a bidirectional stream");
                     break;
                 }
                 break;
@@ -552,7 +586,7 @@ async fn driver(
 async fn qpack_decoder_writer(
     mut send: SendStream,
     mut rx: mpsc::Receiver<Bytes>,
-    quinn: Connection,
+    connection: Connection,
     closed: Arc<AtomicBool>,
 ) {
     while let Some(instructions) = rx.recv().await {
@@ -561,7 +595,7 @@ async fn qpack_decoder_writer(
         }
     }
     closed.store(true, Ordering::Release);
-    close_with(&quinn, http3::H3_NO_ERROR, "QPACK decoder stream stopped");
+    close_with(&connection, http3::H3_NO_ERROR, "QPACK decoder stream stopped");
 }
 
 /// Reads the peer's QPACK encoder stream and applies its instructions to the
@@ -592,10 +626,11 @@ async fn qpack_encoder_stream(mut recv: RecvStream, qpack: Arc<QpackShared>) -> 
 /// Errors on the control stream carry the HTTP/3 error code to send.
 type ControlResult<T> = Result<T, (u64, String)>;
 
-async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicBool>, peer_max: Arc<AtomicU64>) -> ControlResult<()> {
+async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicU64>, peer_max: Arc<AtomicU64>) -> ControlResult<()> {
     const CONTROL_MAX_FRAME: usize = 64 * 1024;
     let mut first = true;
     let mut unknown_frames = 0u32;
+    let mut known_frames = 0u32;
     loop {
         let Some((frame_type, length)) = frame::read_frame_header(&mut recv, CONTROL_MAX_FRAME)
             .await
@@ -605,6 +640,12 @@ async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicBool>, peer_max:
         };
         if matches!(frame_type, FrameType::Settings) && length > 16 * 1024 {
             return Err((http3::H3_SETTINGS_ERROR, "SETTINGS frame is too large".into()));
+        }
+        if matches!(frame_type, FrameType::Reserved(_)) {
+            return Err((http3::H3_FRAME_UNEXPECTED, "reserved HTTP/2 frame type".into()));
+        }
+        if matches!(frame_type, FrameType::Data) {
+            return Err((http3::H3_FRAME_UNEXPECTED, "DATA on the control stream".into()));
         }
         if matches!(frame_type, FrameType::Unknown(_)) {
             if first {
@@ -630,7 +671,7 @@ async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicBool>, peer_max:
         match frame {
             Frame::Settings(settings) => {
                 if !first {
-                    return Err((http3::H3_SETTINGS_ERROR, "duplicate SETTINGS on control stream".into()));
+                    return Err((http3::H3_FRAME_UNEXPECTED, "duplicate SETTINGS on control stream".into()));
                 }
                 first = false;
                 let mut parsed = Settings::default();
@@ -640,12 +681,20 @@ async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicBool>, peer_max:
                 peer_max.store(parsed.max_field_section_size, Ordering::Release);
             }
             Frame::GoAway(id) => {
+                known_frames = known_frames.saturating_add(1);
+                if known_frames > 10_000 {
+                    return Err((http3::H3_EXCESSIVE_LOAD, "too many control frames".into()));
+                }
                 // Server-to-client GOAWAY carries a client-initiated
                 // bidirectional stream ID.
                 if id & 0b11 != 0 {
                     return Err((http3::H3_ID_ERROR, "GOAWAY carries an invalid stream ID".into()));
                 }
-                goaway.store(true, Ordering::Release);
+                let previous = goaway.load(Ordering::Acquire);
+                if previous != u64::MAX && id > previous {
+                    return Err((http3::H3_ID_ERROR, "GOAWAY ID increased".into()));
+                }
+                goaway.store(id, Ordering::Release);
             }
             Frame::MaxPushId(_) => {
                 return Err((http3::H3_FRAME_UNEXPECTED, "server sent MAX_PUSH_ID".into()));
@@ -704,7 +753,7 @@ async fn drain_unknown(mut recv: RecvStream) {
             Ok(Some(n)) => {
                 total += n;
                 if total > 1024 * 1024 {
-                    let _ = recv.stop(VarInt::from_u32(http3::H3_STREAM_CREATION_ERROR as u32));
+                    let _ = recv.stop(http3::H3_STREAM_CREATION_ERROR);
                     return;
                 }
             }
@@ -712,45 +761,16 @@ async fn drain_unknown(mut recv: RecvStream) {
     }
 }
 
-fn close_with(quinn: &Connection, code: u64, reason: &str) {
-    quinn.close(VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0)), reason.as_bytes());
+fn close_with(connection: &Connection, code: u64, reason: &str) {
+    connection.close(code, reason.as_bytes());
 }
 
-fn h3_code(code: u64) -> VarInt {
-    VarInt::from_u64(code).unwrap_or(VarInt::from_u32(0))
+fn h3_code(code: u64) -> u64 {
+    code
 }
 
 /// Classifies a QPACK failure.
 ///
-/// Returns `(connection_error, code)`. Implementation limits are stream
-/// errors (RFC 9204 §7.4); malformed fields are HTTP message errors (RFC 9114
-/// §4.1.2); compression-context failures are connection errors.
-fn qpack_failure(error: &super::qpack::QpackError) -> (bool, u64) {
-    use super::qpack::QpackError;
-    match error {
-        QpackError::HeaderTooLarge {
-            ..
-        }
-        | QpackError::TooManyFields {
-            ..
-        } => (false, http3::QPACK_DECOMPRESSION_FAILED),
-        QpackError::InvalidHeader
-        | QpackError::InvalidStatus
-        | QpackError::MissingStatus
-        | QpackError::MissingMethod => (false, http3::H3_MESSAGE_ERROR),
-        QpackError::Truncated
-        | QpackError::BadInteger
-        | QpackError::BadPrefix
-        | QpackError::Huffman
-        | QpackError::InvalidIndex
-        | QpackError::Blocked {
-            ..
-        }
-        | QpackError::DynamicTableUnsupported => (true, http3::QPACK_DECOMPRESSION_FAILED),
-        QpackError::EncoderStream(_) => (true, http3::QPACK_ENCODER_STREAM_ERROR),
-    }
-}
-
 async fn read_payload_cancel(
     recv: &mut RecvStream,
     length: u64,
@@ -836,6 +856,12 @@ async fn response_task(
         };
         let Some((frame_type, length)) = (match header {
             Ok(value) => value,
+            Err(frame::FrameError::Reset(code)) => {
+                deliver!(err(Http3Error::StreamReset {
+                    code
+                }));
+                return;
+            }
             Err(error) => connection_fail!(
                 err(Http3Error::InvalidResponse(format!("frame: {error}"))),
                 http3::H3_FRAME_ERROR
@@ -844,18 +870,47 @@ async fn response_task(
             break;
         };
         match frame_type {
+            FrameType::Reserved(_) => {
+                connection_fail!(
+                    err(Http3Error::InvalidResponse("reserved HTTP/2 frame type".into())),
+                    http3::H3_FRAME_UNEXPECTED
+                );
+            }
             FrameType::Headers => {
-                let Some(header_permit) = header_budget.reserve(usize::try_from(length).unwrap_or(usize::MAX)) else {
-                    connection_fail!(
-                        err(Http3Error::InvalidResponse("too many concurrent header frames".into())),
-                        http3::H3_EXCESSIVE_LOAD
-                    );
+                let header_permit = match header_budget
+                    .reserve(usize::try_from(length).unwrap_or(usize::MAX), &mut cancel)
+                    .await
+                {
+                    Ok(permit) => permit,
+                    Err(HeaderBudgetError::Cancelled) => {
+                        qpack.cancel_stream(stream_id);
+                        let _ = recv.stop(h3_code(http3::H3_REQUEST_CANCELLED));
+                        return;
+                    }
+                    Err(HeaderBudgetError::TooLarge) => {
+                        stream_fail!(
+                            err(Http3Error::InvalidResponse("header frame exceeds the budget".into())),
+                            http3::H3_EXCESSIVE_LOAD
+                        );
+                    }
+                    Err(HeaderBudgetError::Closed) => {
+                        connection_fail!(
+                            err(Http3Error::InvalidResponse("header budget closed".into())),
+                            http3::H3_INTERNAL_ERROR
+                        );
+                    }
                 };
                 let payload = match read_payload_cancel(&mut recv, length, max_frame, &mut cancel).await {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
                         qpack.cancel_stream(stream_id);
                         let _ = recv.stop(h3_code(http3::H3_REQUEST_CANCELLED));
+                        return;
+                    }
+                    Err(frame::FrameError::Reset(code)) => {
+                        deliver!(err(Http3Error::StreamReset {
+                            code
+                        }));
                         return;
                     }
                     Err(error) => connection_fail!(
@@ -981,10 +1036,16 @@ async fn response_task(
                         };
                     let chunk = match chunk {
                         Ok(Some(chunk)) if !chunk.bytes.is_empty() => chunk.bytes,
-                        Ok(_) => stream_fail!(
+                        Ok(_) => connection_fail!(
                             err(Http3Error::InvalidResponse("truncated DATA frame".into())),
-                            http3::H3_MESSAGE_ERROR
+                            http3::H3_FRAME_ERROR
                         ),
+                        Err(quic::ReadError::Reset(code)) => {
+                            deliver!(err(Http3Error::StreamReset {
+                                code
+                            }));
+                            return;
+                        }
                         Err(error) => stream_fail!(
                             err(Http3Error::ConnectionClosed {
                                 code: 0,
@@ -1030,18 +1091,33 @@ async fn response_task(
             }
             FrameType::Unknown {
                 ..
-            } => match skip_payload_cancel(&mut recv, length, &mut cancel).await {
-                Ok(Some(())) => {}
-                Ok(None) => {
-                    qpack.cancel_stream(stream_id);
-                    let _ = recv.stop(h3_code(http3::H3_REQUEST_CANCELLED));
-                    return;
+            } => {
+                cheap_frames = cheap_frames.saturating_add(1);
+                if cheap_frames > 10_000 {
+                    connection_fail!(
+                        err(Http3Error::InvalidResponse("too many unknown frames".into())),
+                        http3::H3_EXCESSIVE_LOAD
+                    );
                 }
-                Err(error) => connection_fail!(
-                    err(Http3Error::InvalidResponse(format!("unknown frame: {error}"))),
-                    http3::H3_FRAME_ERROR
-                ),
-            },
+                match skip_payload_cancel(&mut recv, length, &mut cancel).await {
+                    Ok(Some(())) => {}
+                    Ok(None) => {
+                        qpack.cancel_stream(stream_id);
+                        let _ = recv.stop(h3_code(http3::H3_REQUEST_CANCELLED));
+                        return;
+                    }
+                    Err(frame::FrameError::Reset(code)) => {
+                        deliver!(err(Http3Error::StreamReset {
+                            code
+                        }));
+                        return;
+                    }
+                    Err(error) => connection_fail!(
+                        err(Http3Error::InvalidResponse(format!("unknown frame: {error}"))),
+                        http3::H3_FRAME_ERROR
+                    ),
+                }
+            }
         }
     }
 
@@ -1108,5 +1184,47 @@ mod tests {
         assert_eq!(super::authority(&url), "[::1]");
         let url = url::Url::parse("https://[2001:db8::1]:8443/").unwrap();
         assert_eq!(super::authority(&url), "[2001:db8::1]:8443");
+    }
+
+    #[tokio::test]
+    async fn header_budget_applies_backpressure_without_lost_wakeups() {
+        use std::{sync::Arc, time::Duration};
+
+        use tokio::{sync::oneshot, time::timeout};
+
+        let budget = Arc::new(super::HeaderBudget::new(8));
+        let (_tx, mut cancel) = oneshot::channel();
+        let first = budget.reserve(6, &mut cancel).await.unwrap();
+        let mut second = Box::pin(budget.reserve(4, &mut cancel));
+        assert!(
+            timeout(Duration::from_millis(20), &mut second).await.is_err(),
+            "the second reservation must wait"
+        );
+        drop(first);
+        let second = timeout(Duration::from_secs(1), &mut second)
+            .await
+            .expect("dropping a permit must wake the waiter")
+            .unwrap();
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn header_budget_cancellation_releases_waiters() {
+        use std::{sync::Arc, time::Duration};
+
+        use tokio::{sync::oneshot, time::timeout};
+
+        let budget = Arc::new(super::HeaderBudget::new(4));
+        let (_tx, mut cancel) = oneshot::channel();
+        let permit = budget.reserve(4, &mut cancel).await.unwrap();
+        let (cancel_tx, mut cancel) = oneshot::channel();
+        let mut waiter = Box::pin(budget.reserve(1, &mut cancel));
+        assert!(timeout(Duration::from_millis(20), &mut waiter).await.is_err());
+        drop(cancel_tx);
+        let result = timeout(Duration::from_secs(1), &mut waiter)
+            .await
+            .expect("cancellation must wake the waiter");
+        assert!(matches!(result, Err(super::HeaderBudgetError::Cancelled)));
+        drop(permit);
     }
 }

@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use quinn::{Endpoint, IdleTimeout, VarInt};
+use quic::{Endpoint, IdleTimeout, VarInt};
 use random::RngExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
@@ -147,7 +147,7 @@ const MAX_ORIGINS: usize = 4096;
 
 /// A pooled HTTP/3 connection for one origin.
 pub(crate) struct H3Conn {
-    quinn: quinn::Connection,
+    connection: quic::Connection,
     client: Client,
     target: Target,
     stream_sem: Arc<Semaphore>,
@@ -158,7 +158,7 @@ pub(crate) struct H3Conn {
 
 impl H3Conn {
     fn is_closed(&self) -> bool {
-        self.quinn.close_reason().is_some()
+        self.connection.close_reason().is_some()
     }
 
     fn is_going_away(&self) -> bool {
@@ -228,7 +228,7 @@ struct Http3PoolInner {
     pool: Pool,
     config: Http3Config,
     endpoint: Mutex<Option<Endpoint>>,
-    client_config: Mutex<Option<quinn::ClientConfig>>,
+    client_config: Mutex<Option<quic::ClientConfig>>,
     origins: Mutex<HashMap<String, HashMap<u16, Arc<OriginState>>>>,
     alt_svc: Mutex<AltSvcCache>,
     discovery: Mutex<HashMap<String, HashMap<u16, DiscoveryCache>>>,
@@ -336,7 +336,9 @@ impl Http3Pool {
             })
         }
         .await;
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, Error::Http3(Http3Error::GoAway))
+        {
             self.note_failure(&origin);
         }
         result
@@ -354,6 +356,7 @@ impl Http3Pool {
         framing: crate::FramingPolicy,
     ) -> Result<H3Response, Error> {
         let origin = Origin::from_url(url)?;
+        let failed = connection.conn.clone();
         let result = self
             .send_on_inner(connection, url, method, headers, body, deadlines, framing)
             .await;
@@ -369,9 +372,13 @@ impl Http3Pool {
                 )
             );
             if connection_level {
-                self.note_failure(&origin);
+                // GOAWAY is graceful: do not penalize the origin and do not
+                // close connections that still have in-flight requests.
+                if !matches!(error, Error::Http3(Http3Error::GoAway)) {
+                    self.note_failure(&origin);
+                }
                 if matches!(error, Error::Http3(Http3Error::ConnectionClosed { .. })) {
-                    self.invalidate_origin(&origin);
+                    self.invalidate_origin(&origin, &failed);
                 }
             }
         }
@@ -413,32 +420,66 @@ impl Http3Pool {
         }
 
         let body_done = Arc::new(tokio::sync::Notify::new());
-        let request = conn.client.send_request(
-            url,
-            method.clone(),
-            headers,
-            body,
-            body_done.clone(),
-            framing == crate::FramingPolicy::Verbatim,
-        );
-        let headers_timer = async {
-            body_done.notified().await;
-            match deadlines.headers {
-                Some(timeout) => tokio::time::sleep(timeout).await,
-                None => std::future::pending::<()>().await,
+        let wait_for_response = async {
+            let request = conn.client.send_request(
+                url,
+                method.clone(),
+                headers,
+                body,
+                body_done.clone(),
+                framing == crate::FramingPolicy::Verbatim,
+            );
+            tokio::pin!(request);
+            let body_ready = body_done.notified();
+            tokio::pin!(body_ready);
+            let total_timer = async {
+                match deadlines.total {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(total_timer);
+
+            // Bound the pre-body phase: opening a stream and writing a body
+            // that the peer refuses to accept must not hang forever.
+            let write_deadline = min_deadline(deadline_after(deadlines.write), deadlines.total);
+            match write_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        result = &mut request => return result,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            return Err(Error::Timeout { phase: TimeoutPhase::Write });
+                        }
+                        _ = &mut body_ready => {}
+                        _ = &mut total_timer => {
+                            return Err(Error::Timeout { phase: TimeoutPhase::Total });
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        result = &mut request => return result,
+                        _ = &mut body_ready => {}
+                        _ = &mut total_timer => {
+                            return Err(Error::Timeout { phase: TimeoutPhase::Total });
+                        }
+                    }
+                }
+            }
+
+            let headers_timer = async {
+                match deadlines.headers {
+                    Some(timeout) => tokio::time::sleep(timeout).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                result = &mut request => result,
+                _ = headers_timer => Err(Error::Timeout { phase: TimeoutPhase::Headers }),
+                _ = total_timer => Err(Error::Timeout { phase: TimeoutPhase::Total }),
             }
         };
-        let total_timer = async {
-            match deadlines.total {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let response = tokio::select! {
-            result = request => result?,
-            _ = headers_timer => return Err(Error::Timeout { phase: TimeoutPhase::Headers }),
-            _ = total_timer => return Err(Error::Timeout { phase: TimeoutPhase::Total }),
-        };
+        let response = wait_for_response.await?;
 
         let declared_length = request::validate_response(&response.parts, self.inner.config.max_field_section_size)
             .map_err(Error::Http3)?;
@@ -602,6 +643,11 @@ impl Http3Pool {
         if addrs.is_empty() {
             return Err(Error::Http3(Http3Error::Connect("DNS returned no addresses".into())));
         }
+        if target.host != origin.host && addrs.iter().copied().any(is_private_or_local) {
+            return Err(Error::Http3(Http3Error::Connect(
+                "alternative service resolves to a private or local address".into(),
+            )));
+        }
         let mut addrs = shuffle(addrs);
         addrs.truncate(16);
 
@@ -645,7 +691,7 @@ impl Http3Pool {
             .and_then(|data| data.downcast::<tls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         if negotiated.as_deref() != Some(b"h3") {
-            connection.close(VarInt::from_u32(0), b"http/3 not negotiated");
+            connection.close(0, b"http/3 not negotiated");
             return Err(Error::Http3(Http3Error::NoSupportedProtocol));
         }
 
@@ -661,7 +707,7 @@ impl Http3Pool {
         .await??;
 
         Ok(Arc::new(H3Conn {
-            quinn: connection,
+            connection,
             client,
             target: target.clone(),
             stream_sem: Arc::new(Semaphore::new(self.inner.config.max_concurrent_streams.max(1))),
@@ -685,7 +731,7 @@ impl Http3Pool {
         Ok(endpoint)
     }
 
-    fn client_config(&self) -> Result<quinn::ClientConfig, Error> {
+    fn client_config(&self) -> Result<quic::ClientConfig, Error> {
         let mut slot = self
             .inner
             .client_config
@@ -699,18 +745,18 @@ impl Http3Pool {
         Ok(config)
     }
 
-    fn build_client_config(&self) -> Result<quinn::ClientConfig, Error> {
+    fn build_client_config(&self) -> Result<quic::ClientConfig, Error> {
         let mut tls = (**self.inner.connector.tls()).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.enable_early_data = false;
 
         let crypto = tls::QuicClientConfig::new(Arc::new(tls))
             .map_err(|error| Error::Http3(Http3Error::Connect(error.to_string())))?;
-        let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut client_config = quic::ClientConfig::new(Arc::new(crypto));
 
         let idle = IdleTimeout::try_from(self.inner.config.idle_timeout)
             .map_err(|error| Error::Http3(Http3Error::Connect(error.to_string())))?;
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quic::TransportConfig::default();
         transport.max_idle_timeout(Some(idle));
         transport.keep_alive_interval(None);
         transport.datagram_receive_buffer_size(None);
@@ -808,15 +854,13 @@ impl Http3Pool {
         cache.values().map(HashMap::len).sum()
     }
 
-    fn invalidate_origin(&self, origin: &Origin) {
+    fn invalidate_origin(&self, origin: &Origin, failed: &Arc<H3Conn>) {
         let state = self.origin_state(origin);
-        let conn = state
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(conn) = conn {
-            conn.close();
+        let mut slot = state.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, failed)) {
+            *slot = None;
+            drop(slot);
+            failed.close();
         }
     }
 
@@ -859,15 +903,10 @@ fn build_endpoint() -> Result<Endpoint, String> {
                 continue;
             }
         };
-        let Some(runtime) = quinn::default_runtime() else {
+        let Some(runtime) = quic::default_runtime() else {
             return Err("no async runtime for QUIC".to_string());
         };
-        match Endpoint::new(
-            quinn::EndpointConfig::new(Arc::new(tls::ResetKey::new()?)),
-            None,
-            socket,
-            runtime,
-        ) {
+        match Endpoint::new(quic::EndpointConfig::new(tls::reset_key()?), None, socket, runtime) {
             Ok(endpoint) => return Ok(endpoint),
             Err(error) => last_error = Some(error.to_string()),
         }
@@ -916,6 +955,13 @@ async fn reap_loop(inner: Weak<Http3PoolInner>) {
             });
             !by_port.is_empty()
         });
+    }
+}
+
+fn is_private_or_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 

@@ -1,14 +1,37 @@
 //! HTTP-date formatting.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-/// Returns the current time formatted as an RFC 9110 IMF-fixdate.
-pub(crate) fn http_date() -> String {
-    let seconds = SystemTime::now()
+use bytes::Bytes;
+
+use crate::http_types::HeaderValue;
+
+/// Returns the current date as a cached header value.
+///
+/// Formatting is performed at most once per second; cloning the resulting
+/// `Bytes` is refcounted.
+pub(crate) fn http_date_value() -> HeaderValue {
+    static CACHE: Mutex<Option<(u64, Bytes)>> = Mutex::new(None);
+    let seconds = now_seconds();
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_seconds, value)) = cache.as_ref()
+        && *cached_seconds == seconds
+    {
+        return HeaderValue::from_maybe_shared(value.clone()).expect("cached date is valid");
+    }
+    let value = Bytes::from(format_date(seconds));
+    *cache = Some((seconds, value.clone()));
+    HeaderValue::from_maybe_shared(value).expect("formatted date is valid")
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    format_date(seconds)
+        .unwrap_or(0)
 }
 
 pub(crate) fn format_date(seconds: u64) -> String {

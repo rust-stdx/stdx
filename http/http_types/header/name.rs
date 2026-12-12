@@ -86,6 +86,30 @@ impl HeaderName {
         })
     }
 
+    /// Parses a header name from an owned buffer, sharing it when possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHeaderName`] under the same conditions as
+    /// [`from_bytes`](Self::from_bytes). Uppercase input is copied and
+    /// lowercased; already-lowercase input is stored without a copy.
+    pub fn from_maybe_shared(src: Bytes) -> Result<HeaderName, InvalidHeaderName> {
+        if src.is_empty() || src.len() > 1024 || !src.iter().all(|byte| is_token_byte(*byte)) {
+            return Err(InvalidHeaderName::new());
+        }
+        if src.iter().any(|byte| byte.is_ascii_uppercase()) {
+            return HeaderName::from_bytes(&src);
+        }
+        if let Some(name) = standard_lowercase_name(&src) {
+            return Ok(HeaderName {
+                inner: Bytes::from_static(name.as_bytes()),
+            });
+        }
+        Ok(HeaderName {
+            inner: src,
+        })
+    }
+
     /// Returns the lowercased name.
     pub fn as_str(&self) -> &str {
         // `from_bytes` validates token bytes and only stores ASCII.
@@ -330,6 +354,42 @@ mod tests {
             b"bad\xff".as_slice(),
         ] {
             assert!(HeaderName::from_bytes(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn owned_names_share_lowercase_input() {
+        let bytes = Bytes::from_static(b"x-owned-name");
+        let expected = bytes.as_ptr();
+        let name = HeaderName::from_maybe_shared(bytes).unwrap();
+        assert_eq!(name.as_str(), "x-owned-name");
+        assert_eq!(name.as_bytes().as_ptr(), expected);
+    }
+
+    #[test]
+    fn owned_names_lowercase_uppercase_input() {
+        assert_eq!(
+            HeaderName::from_maybe_shared(Bytes::from_static(b"X-Owned"))
+                .unwrap()
+                .as_str(),
+            "x-owned"
+        );
+        assert_eq!(
+            HeaderName::from_maybe_shared(Bytes::from_static(b"Content-Length")).unwrap(),
+            crate::http_types::header::CONTENT_LENGTH
+        );
+    }
+
+    #[test]
+    fn owned_names_are_validated() {
+        for name in [
+            b"".as_slice(),
+            b"bad name".as_slice(),
+            b"bad:name".as_slice(),
+            b"bad\r\n".as_slice(),
+            b"bad\xff".as_slice(),
+        ] {
+            assert!(HeaderName::from_maybe_shared(Bytes::copy_from_slice(name)).is_err(), "{name:?}");
         }
     }
 

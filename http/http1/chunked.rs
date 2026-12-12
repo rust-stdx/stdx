@@ -19,6 +19,8 @@ pub struct ChunkedLimits {
     pub max_trailer_bytes: usize,
     /// Largest accepted number of trailer fields.
     pub max_trailer_fields: usize,
+    /// Require CRLF line endings instead of accepting bare LF.
+    pub require_crlf: bool,
 }
 
 impl Default for ChunkedLimits {
@@ -28,6 +30,7 @@ impl Default for ChunkedLimits {
             max_line: 1024,
             max_trailer_bytes: 16 * 1024,
             max_trailer_fields: 64,
+            require_crlf: false,
         }
     }
 }
@@ -50,6 +53,9 @@ pub enum ChunkedError {
     /// The trailer section or header line exceeds a limit.
     #[error("chunked/trailer section exceeds its limit")]
     TooLarge,
+    /// A bare LF was used where CRLF is required.
+    #[error("bare LF is not accepted")]
+    BareLf,
     /// The chunk size exceeds the configured maximum.
     #[error("chunk size {size} exceeds the maximum of {max}")]
     ChunkTooLarge {
@@ -114,7 +120,7 @@ impl ChunkedDecoder {
         loop {
             match &mut self.state {
                 State::Size => {
-                    let Some((line_end, consumed)) = find_line(buf, limits.max_line)? else {
+                    let Some((line_end, consumed)) = find_line(buf, limits.max_line, limits.require_crlf)? else {
                         return Ok(None);
                     };
                     let line = trim_line(&buf[..line_end]);
@@ -149,7 +155,7 @@ impl ChunkedDecoder {
                     }
                     return Ok(Some(ChunkedOutput::Data(data)));
                 }
-                State::DataTerminator => match consume_crlf(buf) {
+                State::DataTerminator => match consume_crlf(buf, limits.require_crlf) {
                     Ok(true) => self.state = State::Size,
                     Ok(false) => return Ok(None),
                     Err(error) => return Err(error),
@@ -158,7 +164,7 @@ impl ChunkedDecoder {
                     headers,
                     bytes,
                 } => {
-                    let Some((line_end, consumed)) = find_line(buf, limits.max_line)? else {
+                    let Some((line_end, consumed)) = find_line(buf, limits.max_line, limits.require_crlf)? else {
                         return Ok(None);
                     };
                     if *bytes + consumed > limits.max_trailer_bytes {
@@ -200,7 +206,6 @@ fn parse_chunk_size(line: &[u8], max: u64) -> Result<u64, ChunkedError> {
         }
         None => line,
     };
-    let size_part = trim_ows(size_part);
     if size_part.is_empty() || size_part.len() > 16 {
         return Err(ChunkedError::BadChunkSize);
     }
@@ -242,14 +247,14 @@ fn parse_trailer_line(line: &[u8]) -> Result<(HeaderName, HeaderValue), ChunkedE
     Ok((name, value))
 }
 
-fn find_line(buf: &[u8], max_line: usize) -> Result<Option<(usize, usize)>, ChunkedError> {
+fn find_line(buf: &[u8], max_line: usize, require_crlf: bool) -> Result<Option<(usize, usize)>, ChunkedError> {
     for (index, byte) in buf.iter().enumerate() {
         if *byte == b'\n' {
-            let line_end = if index > 0 && buf[index - 1] == b'\r' {
-                index - 1
-            } else {
-                index
-            };
+            let had_cr = index > 0 && buf[index - 1] == b'\r';
+            if require_crlf && !had_cr {
+                return Err(ChunkedError::BareLf);
+            }
+            let line_end = if had_cr { index - 1 } else { index };
             if line_end > max_line {
                 return Err(ChunkedError::TooLarge);
             }
@@ -276,10 +281,13 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn consume_crlf(buf: &mut BytesMut) -> Result<bool, ChunkedError> {
+fn consume_crlf(buf: &mut BytesMut, require_crlf: bool) -> Result<bool, ChunkedError> {
     match buf.first().copied() {
         None => Ok(false),
         Some(b'\n') => {
+            if require_crlf {
+                return Err(ChunkedError::BareLf);
+            }
             buf.advance(1);
             Ok(true)
         }

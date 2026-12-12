@@ -7,9 +7,10 @@
 //! peer can only shrink the effective size with a dynamic table size update;
 //! updates larger than the advertised limit are rejected.
 
-use std::{borrow::Cow, collections::VecDeque};
+use std::collections::VecDeque;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use small_collections::SmallVec;
 
 use crate::{
     http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
@@ -479,18 +480,14 @@ impl HpackDecoder {
         self.decode_fields_inner(block, false).map(|_| ())
     }
 
-    fn decode_fields(&mut self, block: &[u8]) -> Result<Vec<(Cow<'static, [u8]>, Bytes)>, HpackError> {
+    fn decode_fields(&mut self, block: &[u8]) -> Result<SmallVec<(Bytes, Bytes), 16>, HpackError> {
         self.decode_fields_inner(block, true)
     }
 
-    fn decode_fields_inner(
-        &mut self,
-        block: &[u8],
-        collect: bool,
-    ) -> Result<Vec<(Cow<'static, [u8]>, Bytes)>, HpackError> {
+    fn decode_fields_inner(&mut self, block: &[u8], collect: bool) -> Result<SmallVec<(Bytes, Bytes), 16>, HpackError> {
         let mut pos = 0usize;
         let mut size = 0usize;
-        let mut fields = Vec::with_capacity(if collect { self.max_fields.min(16) } else { 0 });
+        let mut fields: SmallVec<(Bytes, Bytes), 16> = SmallVec::new();
         let mut saw_field = false;
 
         while pos < block.len() {
@@ -522,7 +519,7 @@ impl HpackDecoder {
                 let name = if index == 0 {
                     let (name, consumed) = decode_string(block, cursor, max_string)?;
                     cursor += consumed;
-                    Cow::Owned(name)
+                    Bytes::from(name)
                 } else {
                     self.lookup_name(index)?
                 };
@@ -531,7 +528,7 @@ impl HpackDecoder {
                 let value = Bytes::from(value);
 
                 if incremental {
-                    self.table.insert(Bytes::copy_from_slice(name.as_ref()), value.clone());
+                    self.table.insert(name.clone(), value.clone());
                 }
 
                 (name, value, cursor - pos)
@@ -564,34 +561,34 @@ impl HpackDecoder {
         Ok(fields)
     }
 
-    fn lookup(&self, index: u64) -> Result<(Cow<'static, [u8]>, Bytes), HpackError> {
+    fn lookup(&self, index: u64) -> Result<(Bytes, Bytes), HpackError> {
         let index = usize::try_from(index).map_err(|_| HpackError::BadInteger)?;
         if index == 0 {
             return Err(HpackError::BadPrefix);
         }
         if index <= HPACK_STATIC.len() {
             let (name, value) = HPACK_STATIC[index - 1];
-            return Ok((Cow::Borrowed(name.as_bytes()), Bytes::from_static(value.as_bytes())));
+            return Ok((Bytes::from_static(name.as_bytes()), Bytes::from_static(value.as_bytes())));
         }
         let dynamic_index = index - HPACK_STATIC.len() - 1;
         self.table
             .get(dynamic_index)
-            .map(|(name, value)| (Cow::Owned(name.to_vec()), value.clone()))
+            .map(|(name, value)| (name.clone(), value.clone()))
             .ok_or(HpackError::InvalidIndex)
     }
 
-    fn lookup_name(&self, index: u64) -> Result<Cow<'static, [u8]>, HpackError> {
+    fn lookup_name(&self, index: u64) -> Result<Bytes, HpackError> {
         let index = usize::try_from(index).map_err(|_| HpackError::BadInteger)?;
         if index == 0 {
             return Err(HpackError::BadPrefix);
         }
         if index <= HPACK_STATIC.len() {
-            return Ok(Cow::Borrowed(HPACK_STATIC[index - 1].0.as_bytes()));
+            return Ok(Bytes::from_static(HPACK_STATIC[index - 1].0.as_bytes()));
         }
         let dynamic_index = index - HPACK_STATIC.len() - 1;
         self.table
             .get(dynamic_index)
-            .map(|(name, _)| Cow::Owned(name.to_vec()))
+            .map(|(name, _)| name.clone())
             .ok_or(HpackError::InvalidIndex)
     }
 
@@ -600,24 +597,21 @@ impl HpackDecoder {
     }
 }
 
-fn header_name(name: Cow<'static, [u8]>) -> Result<HeaderName, HpackError> {
-    match name {
-        Cow::Borrowed(bytes) => {
-            let name = std::str::from_utf8(bytes).expect("static HPACK names are ASCII");
-            Ok(HeaderName::from_static(name))
-        }
-        Cow::Owned(bytes) => HeaderName::from_bytes(&bytes).map_err(|_| HpackError::InvalidHeader),
-    }
+fn header_name(name: Bytes) -> Result<HeaderName, HpackError> {
+    HeaderName::from_maybe_shared(name).map_err(|_| HpackError::InvalidHeader)
 }
 
-fn validate_header(name: &[u8], value: &[u8], forbidden: fn(&[u8]) -> bool) -> Result<(), HpackError> {
+fn validate_header(name: &[u8], value: &[u8], forbidden: fn(&[u8], &[u8]) -> bool) -> Result<(), HpackError> {
     if name.is_empty() || name.iter().any(|byte| byte.is_ascii_uppercase()) || !is_valid_name(name) {
         return Err(HpackError::InvalidHeader);
     }
-    if forbidden(name) {
+    if forbidden(name, value) {
         return Err(HpackError::InvalidHeader);
     }
-    if HeaderValue::from_bytes(value).is_err() {
+    if value.first().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || value.last().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || HeaderValue::from_bytes(value).is_err()
+    {
         return Err(HpackError::InvalidHeader);
     }
     Ok(())
@@ -695,18 +689,18 @@ fn is_valid_name(name: &[u8]) -> bool {
     })
 }
 
-fn is_forbidden_response_header(name: &[u8]) -> bool {
+fn is_forbidden_response_header(name: &[u8], _value: &[u8]) -> bool {
     matches!(
         name,
         b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"te"
     )
 }
 
-fn is_forbidden_request_header(name: &[u8]) -> bool {
+fn is_forbidden_request_header(name: &[u8], value: &[u8]) -> bool {
     matches!(
         name,
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"te"
-    )
+        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
+    ) || (name == b"te" && !value.eq_ignore_ascii_case(b"trailers"))
 }
 
 fn static_full_match(name: &[u8], value: &[u8]) -> Option<usize> {
@@ -970,6 +964,36 @@ mod tests {
     }
 
     #[test]
+    fn request_te_trailers_is_allowed() {
+        let block = response(&[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/svc"),
+            (b"te", b"trailers"),
+        ]);
+        let mut decoder = HpackDecoder::default();
+        decoder.decode_request(&block).unwrap();
+
+        let block = response(&[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/svc"),
+            (b"te", b"gzip"),
+        ]);
+        let mut decoder = HpackDecoder::default();
+        assert!(matches!(decoder.decode_request(&block), Err(HpackError::InvalidHeader)));
+    }
+
+    #[test]
+    fn rejects_leading_and_trailing_whitespace() {
+        let block = response(&[(b":status", b"200"), (b"x-padded", b" value ")]);
+        let mut decoder = HpackDecoder::default();
+        assert!(matches!(decoder.decode_response(&block), Err(HpackError::InvalidHeader)));
+    }
+
+    #[test]
     fn rejects_uppercase_name() {
         let wire = response(&[(b":status", b"200"), (b"X-Upper", b"value")]);
         let mut decoder = HpackDecoder::default();
@@ -1010,6 +1034,26 @@ mod tests {
             "HPACK decoded a typical response with {} allocations",
             counters.calls
         );
+    }
+
+    #[test]
+    fn dynamic_name_references_do_not_copy_the_name() {
+        let mut decoder = HpackDecoder::default();
+        let mut first = BytesMut::new();
+        first.extend_from_slice(&[0x88, 0x40]);
+        encode_string(&mut first, b"x-dynamic-name");
+        encode_string(&mut first, b"value");
+        decoder.decode_response(&first).unwrap();
+
+        let mut second = BytesMut::new();
+        second.extend_from_slice(&[0x88]);
+        for _ in 0..8 {
+            second.extend_from_slice(&[0xBE]);
+        }
+        let (_, counters) = alloc_counter::measure(|| {
+            decoder.decode_response(&second).unwrap();
+        });
+        assert!(counters.calls <= 12, "dynamic references allocated {} times", counters.calls);
     }
 
     #[test]
