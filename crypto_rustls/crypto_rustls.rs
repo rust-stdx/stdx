@@ -152,6 +152,23 @@ pub fn default_provider() -> CryptoProvider {
     }
 }
 
+/// Returns [`default_provider`] with NIST P-256 appended as the last key
+/// exchange group.
+///
+/// This is a compatibility profile for peers that support none of the default
+/// groups, such as a PostgreSQL server left at its default
+/// `ssl_ecdh_curve = prime256v1`. P-256 is classical 128-bit security and
+/// removes the post-quantum downgrade resistance of [`default_provider`] for
+/// that connection.
+///
+/// Pass it to a single client configuration; do not install it as the process
+/// default.
+pub fn p256_provider() -> CryptoProvider {
+    let mut provider = default_provider();
+    provider.kx_groups.push(&key_exchange::SECP256R1);
+    provider
+}
+
 /// Installs [`default_provider`] as the process-default rustls
 /// [`CryptoProvider`].
 ///
@@ -168,4 +185,18 @@ pub fn install_default_rustls_provider() {
     ONCE.call_once(|| {
         let _ = default_provider().install_default();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p256_provider_only_appends_secp256r1() {
+        let default: Vec<_> = default_provider().kx_groups.iter().map(|group| group.name()).collect();
+        let names: Vec<_> = p256_provider().kx_groups.iter().map(|group| group.name()).collect();
+        assert_eq!(&names[..default.len()], &default[..]);
+        assert_eq!(names.last(), Some(&rustls::NamedGroup::secp256r1));
+        assert!(!default.contains(&rustls::NamedGroup::secp256r1));
+    }
 }

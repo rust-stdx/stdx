@@ -79,8 +79,8 @@
 //! ```
 //!
 //! Only `postgres://` and `postgresql://` URLs are accepted. Supported query
-//! parameters are `sslmode`, `sslrootcert`, `connect_timeout` (seconds),
-//! `application_name`, `options`, and the pool settings `pool_size`,
+//! parameters are `sslmode`, `tlsprofile`, `sslrootcert`, `connect_timeout`
+//! (seconds), `application_name`, `options`, and the pool settings `pool_size`,
 //! `min_connections`, `acquire_timeout`, `idle_timeout` and `max_lifetime`
 //! (seconds). `timezone` sets the IANA zone used for zone-less
 //! `timestamp`/`date`/`time` values (default UTC), and `statement_cache_size`
@@ -121,6 +121,13 @@
 //! | `verify-full` | TLS, chain and hostname verified |
 //!
 //! TLS uses rustls with the stdx `crypto_rustls` provider (TLS 1.3 only).
+//!
+//! `tlsprofile` selects the key-exchange groups. `default` prefers the
+//! post-quantum hybrids and falls back to X448 and NIST P-521. `p256` appends
+//! NIST P-256 as the last resort, for servers that support no stronger group
+//! (for example PostgreSQL's default `ssl_ecdh_curve = prime256v1`). P-256 is
+//! classical 128-bit security and removes the post-quantum downgrade
+//! resistance for that connection; use it only when the server requires it.
 //!
 //! # Transactions
 //!
@@ -460,7 +467,7 @@ mod transaction;
 pub mod types;
 
 pub use array::{Array, array};
-pub use config::{Config, PoolConfig, SslMode};
+pub use config::{Config, PoolConfig, SslMode, TlsProfile};
 pub use connection::{CancelToken, Connection, Notification, RowStream, encode_copy_row};
 pub use copy::{CopyIn, CopyOut, FromCopyRow, ToRow};
 pub use decode::FromSql;

@@ -48,6 +48,7 @@ struct Config {
     password: Option<String>,
     database: Option<String>,
     sslmode: String,
+    tls_profile: String,
     sslrootcert: Option<String>,
     connect_timeout: Duration,
     max_scram_iterations: u32,
@@ -78,6 +79,7 @@ fn parse_config(url: &str) -> Result<Config, String> {
         if path.is_empty() { None } else { Some(decode(path)?) }
     };
     let mut sslmode = "require".to_string();
+    let mut tls_profile = "default".to_string();
     let mut sslrootcert = None;
     let mut connect_timeout = Duration::from_secs(10);
     let mut max_scram_iterations = postgresql_protocol::scram::DEFAULT_MAX_SCRAM_ITERATIONS;
@@ -90,6 +92,12 @@ fn parse_config(url: &str) -> Result<Config, String> {
                         return Err(format!("sslmode `{value}` is not supported: the client always requires TLS"));
                     }
                     other => return Err(format!("unsupported sslmode `{other}`")),
+                };
+            }
+            "tlsprofile" => {
+                tls_profile = match value.as_ref() {
+                    "default" | "p256" => value.into_owned(),
+                    other => return Err(format!("unsupported tlsprofile `{other}`")),
                 };
             }
             "sslrootcert" => sslrootcert = Some(value.into_owned()),
@@ -116,6 +124,7 @@ fn parse_config(url: &str) -> Result<Config, String> {
         password,
         database,
         sslmode,
+        tls_profile,
         sslrootcert,
         connect_timeout,
         max_scram_iterations,
@@ -235,7 +244,10 @@ fn negotiate_tls(mut tcp: TcpStream, config: &Config) -> Result<Box<dyn ReadWrit
 
     match response[0] {
         b'S' => {
-            let provider = Arc::new(crypto_rustls::default_provider());
+            let provider = Arc::new(match config.tls_profile.as_str() {
+                "p256" => crypto_rustls::p256_provider(),
+                _ => crypto_rustls::default_provider(),
+            });
             let builder = ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|e| e.to_string())?;

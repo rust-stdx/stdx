@@ -236,6 +236,10 @@ fn client_config_with_roots(provider: CryptoProvider, roots: RootCertStore) -> A
 }
 
 fn client_interop_with_openssl(group_name: &str, group_code: u16) {
+    client_interop_with_openssl_and_provider(group_name, group_code, provider_with_only(group_code));
+}
+
+fn client_interop_with_openssl_and_provider(group_name: &str, group_code: u16, provider: CryptoProvider) {
     if !openssl_available() {
         eprintln!("skipping: openssl unavailable");
         return;
@@ -277,7 +281,7 @@ fn client_interop_with_openssl(group_name: &str, group_code: u16) {
         return;
     }
 
-    let config = client_config(provider_with_only(group_code));
+    let config = client_config(provider);
     let mut stream = StreamOwned::new(
         ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap(),
         TcpStream::connect(("127.0.0.1", port)).unwrap(),
@@ -840,6 +844,11 @@ fn x448_server_interop_with_openssl() {
 #[test]
 fn secp521r1_client_interop_with_openssl() {
     client_interop_with_openssl("P-521", 0x0019);
+}
+
+#[test]
+fn p256_fallback_client_interop_with_openssl() {
+    client_interop_with_openssl_and_provider("P-256", 0x0017, crypto_rustls::p256_provider());
 }
 
 #[test]

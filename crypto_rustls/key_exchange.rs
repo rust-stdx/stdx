@@ -14,7 +14,11 @@
 //! `MLKEM1024X448`; `X25519` and `secp384r1` remain internal components of the
 //! other hybrids and are deliberately **not** offered as standalone TLS
 //! groups. A peer that supports none of the five offered groups cannot
-//! complete a handshake with this provider.
+//! complete a handshake with [`crate::default_provider`].
+//!
+//! `secp256r1` (NIST P-256) is implemented here but is not part of the default
+//! list. It is only added by [`crate::p256_provider`], a compatibility profile
+//! for peers that support no stronger group.
 
 use core::marker::PhantomData;
 
@@ -200,6 +204,31 @@ impl NistCurve for crypto::p384::SecretKey {
     }
 }
 
+impl NistCurve for crypto::p256::SecretKey {
+    type PublicKey = crypto::p256::PublicKey;
+    type PublicBytes = [u8; 65];
+    type SharedSecret = [u8; 32];
+
+    const NAME: NamedGroup = NamedGroup::secp256r1;
+    const PUBLIC_KEY_LEN: usize = 65;
+
+    fn generate() -> Result<Self, Error> {
+        crypto::p256::SecretKey::generate().map_err(|_| RANDOM_FAILURE)
+    }
+
+    fn public_bytes(&self) -> [u8; 65] {
+        self.public_key().to_bytes()
+    }
+
+    fn parse_public(bytes: &[u8]) -> Result<Self::PublicKey, Error> {
+        crypto::p256::PublicKey::from_bytes(bytes).map_err(|_| INVALID_KEY_SHARE)
+    }
+
+    fn ecdh(&self, peer: &Self::PublicKey) -> Result<[u8; 32], Error> {
+        crypto::p256::SecretKey::ecdh(self, peer).map_err(|_| INVALID_KEY_SHARE)
+    }
+}
+
 impl NistCurve for crypto::p521::SecretKey {
     type PublicKey = crypto::p521::PublicKey;
     type PublicBytes = [u8; 133];
@@ -294,6 +323,13 @@ pub(crate) static SECP384R1: NistGroup<crypto::p384::SecretKey> = NistGroup(Phan
 /// secp521r1 (NIST P-521) ECDHE, offered last as the classical fallback for
 /// peers that support none of the post-quantum hybrids or X448.
 pub(crate) static SECP521R1: NistGroup<crypto::p521::SecretKey> = NistGroup(PhantomData);
+
+/// secp256r1 (NIST P-256) ECDHE.
+///
+/// Not offered by [`crate::default_provider`]; only
+/// [`crate::p256_provider`] appends it, as a last-resort compatibility
+/// fallback.
+pub(crate) static SECP256R1: NistGroup<crypto::p256::SecretKey> = NistGroup(PhantomData);
 
 /// ML-KEM-768 (FIPS 203) as a key-encapsulation component.
 ///

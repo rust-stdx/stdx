@@ -53,7 +53,10 @@ pub(crate) mod tls {
         pki_types::{CertificateDer, ServerName, UnixTime},
     };
 
-    use crate::{config::SslMode, error::Error};
+    use crate::{
+        config::{SslMode, TlsProfile},
+        error::Error,
+    };
 
     /// A verifier that accepts any certificate.
     ///
@@ -162,16 +165,20 @@ pub(crate) mod tls {
         }
     }
 
-    /// The shared TLS crypto provider.
+    /// The shared TLS crypto provider for one [`TlsProfile`].
     ///
-    /// Building it sets up the post-quantum key exchange and signature
-    /// algorithms, which is not free; it is done once per process so that
-    /// opening a connection does not repeat it.
-    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-        PROVIDER
-            .get_or_init(|| Arc::new(crypto_rustls::default_provider()))
-            .clone()
+    /// Building it sets up the key exchange and signature algorithms, which is
+    /// not free; each profile is built once per process. The providers are
+    /// passed to `ClientConfig` explicitly and are never installed as the
+    /// process default.
+    fn provider(profile: TlsProfile) -> Arc<rustls::crypto::CryptoProvider> {
+        static DEFAULT: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        static P256: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        match profile {
+            TlsProfile::Default => DEFAULT.get_or_init(|| Arc::new(crypto_rustls::default_provider())),
+            TlsProfile::P256 => P256.get_or_init(|| Arc::new(crypto_rustls::p256_provider())),
+        }
+        .clone()
     }
 
     /// Loads and caches trusted roots under `key`.
@@ -303,7 +310,7 @@ pub(crate) mod tls {
     /// crypto provider behind it are cached), so different connections may use
     /// different verification levels.
     pub(crate) fn connector(config: &crate::config::Config) -> Result<tokio_rustls::TlsConnector, Error> {
-        let provider = provider();
+        let provider = provider(config.tls_profile);
 
         let client_config = match config.sslmode {
             SslMode::Require => {

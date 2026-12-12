@@ -45,6 +45,34 @@ impl SslMode {
     }
 }
 
+/// Key-exchange profile used for the TLS connection.
+///
+/// The default profile prefers post-quantum hybrids and only falls back to
+/// X448 and NIST P-521. See [`crate::Config::parse`] for the URL parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsProfile {
+    /// The provider's default groups.
+    #[default]
+    Default,
+    /// The default groups plus NIST P-256 as the last resort.
+    ///
+    /// This is a compatibility profile for peers that support none of the
+    /// default groups, such as a PostgreSQL server left at its default
+    /// `ssl_ecdh_curve = prime256v1`. P-256 is classical 128-bit security and
+    /// removes the post-quantum downgrade resistance for that connection.
+    P256,
+}
+
+impl TlsProfile {
+    fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "default" => Ok(TlsProfile::Default),
+            "p256" => Ok(TlsProfile::P256),
+            other => Err(Error::Config(format!("unsupported tlsprofile `{other}`"))),
+        }
+    }
+}
+
 /// A parsed `postgres://` connection URL.
 #[derive(Clone)]
 pub struct Config {
@@ -64,6 +92,8 @@ pub struct Config {
     pub options: Option<String>,
     /// TLS mode.
     pub sslmode: SslMode,
+    /// TLS key-exchange profile.
+    pub tls_profile: TlsProfile,
     /// Path to a PEM file of trusted root certificates.
     pub sslrootcert: Option<String>,
     /// Timeout applied to establishing a connection.
@@ -105,6 +135,7 @@ impl fmt::Debug for Config {
             .field("application_name", &self.application_name)
             .field("options", &self.options)
             .field("sslmode", &self.sslmode)
+            .field("tls_profile", &self.tls_profile)
             .field("sslrootcert", &self.sslrootcert)
             .field("connect_timeout", &self.connect_timeout)
             .field("timezone", &self.timezone)
@@ -157,8 +188,8 @@ impl Drop for Config {
 impl Config {
     /// Parses a `postgres://` or `postgresql://` URL.
     ///
-    /// Supported query parameters: `sslmode`, `sslrootcert`, `connect_timeout`
-    /// (seconds), `application_name`, `options`, `timezone`,
+    /// Supported query parameters: `sslmode`, `tlsprofile`, `sslrootcert`,
+    /// `connect_timeout` (seconds), `application_name`, `options`, `timezone`,
     /// `statement_cache_size`, `max_message_len` (bytes),
     /// `max_buffered_bytes` (bytes), `max_scram_iterations`, `pool_size`,
     /// `min_connections`, `acquire_timeout`, `idle_timeout` and
@@ -215,6 +246,7 @@ impl Config {
         };
 
         let mut sslmode = SslMode::default();
+        let mut tls_profile = TlsProfile::default();
         let mut sslrootcert = None;
         let mut application_name = None;
         let mut options = None;
@@ -229,6 +261,7 @@ impl Config {
         for (key, value) in parsed.query_pairs() {
             match key.as_ref() {
                 "sslmode" => sslmode = SslMode::parse(&value)?,
+                "tlsprofile" => tls_profile = TlsProfile::parse(&value)?,
                 "sslrootcert" => sslrootcert = Some(value.into_owned()),
                 "application_name" => application_name = Some(value.into_owned()),
                 "options" => options = Some(value.into_owned()),
@@ -291,6 +324,7 @@ impl Config {
             application_name,
             options,
             sslmode,
+            tls_profile,
             sslrootcert,
             connect_timeout,
             timezone,
@@ -497,6 +531,20 @@ mod tests {
         assert_eq!(config.port, 5432);
         assert_eq!(config.sslmode, SslMode::Require);
         assert_eq!(config.password, None);
+    }
+
+    #[test]
+    fn parses_the_tls_profile() {
+        let config = Config::parse("postgres://bob@localhost/db?tlsprofile=p256").unwrap();
+        assert_eq!(config.tls_profile, TlsProfile::P256);
+        let config = Config::parse("postgres://bob@localhost/db?tlsprofile=default").unwrap();
+        assert_eq!(config.tls_profile, TlsProfile::Default);
+    }
+
+    #[test]
+    fn rejects_unknown_tls_profiles() {
+        let error = Config::parse("postgres://bob@localhost/db?tlsprofile=weak").unwrap_err();
+        assert!(format!("{error}").contains("tlsprofile"), "{error}");
     }
 
     #[test]
