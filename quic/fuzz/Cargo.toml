@@ -1,0 +1,49 @@
+[package]
+name = "quic-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+quic = { path = ".." }
+
+bytes = "1"
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "varint"
+path = "fuzz_targets/varint.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "transport_params"
+path = "fuzz_targets/transport_params.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "assembler"
+path = "fuzz_targets/assembler.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1

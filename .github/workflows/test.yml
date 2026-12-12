@@ -121,7 +121,6 @@ jobs:
       - run: node tools/wasm_test/wasm_test.js
       - run: make test_wasm_simd
 
-
   fuzz_cache:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -133,6 +132,82 @@ jobs:
       - run: cargo +nightly install cargo-fuzz
       - run: cargo +nightly fuzz run state -- -max_total_time=180 -print_final_stats=1
         working-directory: cache/fuzz
+
+
+  fuzz_dns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - run: rustup update nightly
+      - run: cargo +nightly install cargo-fuzz
+      # Each target is time-boxed so a hang is attributed to one parser and
+      # the job still reports the final statistics.
+      - run: cargo +nightly fuzz run wire -- -max_total_time=60 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: dns/fuzz
+      - run: cargo +nightly fuzz run name -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: dns/fuzz
+      - run: cargo +nightly fuzz run hosts -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: dns/fuzz
+      - run: cargo +nightly fuzz run resolv_conf -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: dns/fuzz
+
+
+
+
+  interop_quinn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y lld
+      - run: rustup update stable
+      - run: make interop
+
+
+  interop_quiche:
+    # quiche builds BoringSSL through CMake, which needs CMake and Perl.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y lld cmake perl libclang-dev
+      - run: rustup update stable
+      - run: make interop-quiche
+
+
+
+  fuzz_quic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      # quiche builds BoringSSL through CMake, which needs CMake and Perl.
+      - run: sudo apt-get update && sudo apt-get install -y lld cmake perl libclang-dev
+      - run: rustup update stable && rustup update nightly
+      - run: make interop
+      - run: make interop-quiche
+      - run: cargo +nightly install cargo-fuzz
+      # Each target is time-boxed so a hang is attributed to one parser and
+      # the job still reports the final statistics.
+      - run: cargo +nightly fuzz run varint -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: quic/fuzz
+      - run: cargo +nightly fuzz run frame -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: quic/fuzz
+      - run: cargo +nightly fuzz run packet -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: quic/fuzz
+      - run: cargo +nightly fuzz run transport_params -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: quic/fuzz
+      - run: cargo +nightly fuzz run assembler -- -max_total_time=30 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+        working-directory: quic/fuzz
 
 
   # fuzz_columnar:

@@ -1,0 +1,39 @@
+[package]
+name = "quic"
+version = "0.1.0"
+description = "A sans-IO QUIC transport with an optional Tokio driver."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./quic.rs"
+
+[features]
+default = ["std", "rustls"]
+std = ["crypto/std", "small_collections/std", "constant_time_eq/std", "dep:random"]
+rustls = ["std", "dep:rustls"]
+tokio = ["std", "dep:tokio"]
+
+[dependencies]
+constant_time_eq = { path = "../constant_time_eq", default-features = false }
+crypto = { path = "../crypto", default-features = false, features = ["alloc"] }
+small_collections = { path = "../small_collections", default-features = false }
+
+bytes = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher", "inline-more"] }
+heapless = { workspace = true }
+
+random = { path = "../random", default-features = false, features = ["std"], optional = true }
+rustls = { workspace = true, features = ["std"], optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+alloc_counter = { path = "../alloc_counter" }
+crypto_rustls = { path = "../crypto_rustls" }
+
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
