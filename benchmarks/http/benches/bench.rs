@@ -5,7 +5,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use http::{
     Method,
     http1::{
-        ChunkedDecoder, ChunkedLimits, HeadParser, Limits, RequestFraming, encode_request_head, parse_response_head,
+        ChunkedDecoder, ChunkedLimits, HeadEndScanner, Limits, RequestFraming, encode_request_head,
+        parse_response_head_bytes,
     },
     http2::{FrameDecoder, HpackDecoder, HpackEncoder},
     http3::qpack::{QpackDecoder, QpackEncoder},
@@ -29,13 +30,14 @@ fn h1_head_parse(c: &mut Criterion) {
     for step in [1usize, 64, 1024, 16 * 1024] {
         group.bench_with_input(BenchmarkId::from_parameter(step), &step, |b, step| {
             b.iter(|| {
-                let mut buf = Vec::with_capacity(bytes.len());
-                let mut parser = HeadParser::new();
+                let mut buf = BytesMut::with_capacity(bytes.len());
+                let mut scanner = HeadEndScanner::new();
                 let mut total = 0;
                 for chunk in bytes.chunks(*step) {
                     buf.extend_from_slice(chunk);
-                    if let Ok(Some((_, _, consumed))) = parser.parse(&buf, &limits, true) {
-                        total = consumed;
+                    if let Ok(Some(end)) = scanner.scan(&buf, limits.max_header_bytes, true) {
+                        let head = buf.split_to(end).freeze();
+                        total = parse_response_head_bytes(head, &Method::GET, &limits).unwrap().1;
                     }
                 }
                 black_box(total);
@@ -95,8 +97,7 @@ fn h1_head_parse_one_shot(c: &mut Criterion) {
     c.bench_function("h1_head_parse_one_shot", |b| {
         b.iter(|| {
             black_box(
-                parse_response_head(black_box(&bytes), &Method::GET, &limits)
-                    .unwrap()
+                parse_response_head_bytes(Bytes::copy_from_slice(black_box(&bytes)), &Method::GET, &limits)
                     .unwrap()
                     .1,
             );

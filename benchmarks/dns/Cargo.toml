@@ -15,7 +15,6 @@ dns = { path = "../../dns" }
 
 bytes = { workspace = true }
 criterion = { workspace = true }
-hickory-proto = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [[bench]]

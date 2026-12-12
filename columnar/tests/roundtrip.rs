@@ -1034,19 +1034,19 @@ struct DeltaOfDeltaFloat {
 fn delta_encodings_reject_wide_integers_and_floats() {
     assert!(matches!(
         columnar::to_vec(&[DeltaRleWide {
-            value: 1,
+            value: 1
         }]),
         Err(Error::UnsupportedEncoding(Encoding::DeltaRle))
     ));
     assert!(matches!(
         columnar::to_vec(&[DeltaOfDeltaWide {
-            value: 1,
+            value: 1
         }]),
         Err(Error::UnsupportedEncoding(Encoding::DeltaOfDelta))
     ));
     assert!(matches!(
         columnar::to_vec(&[DeltaOfDeltaFloat {
-            value: 1.0,
+            value: 1.0
         }]),
         Err(Error::UnsupportedEncoding(Encoding::DeltaOfDelta))
     ));

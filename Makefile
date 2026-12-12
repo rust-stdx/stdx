@@ -38,15 +38,30 @@ s3_integration_test:
 lint: lock_check
 	cargo +$(NIGHTLY) fmt -- --check
 	cargo +$(NIGHTLY) fmt --manifest-path benchmarks/Cargo.toml -- --check
+	cargo +$(NIGHTLY) fmt --manifest-path interoperability/Cargo.toml -- --check
+	cargo +$(NIGHTLY) fmt --manifest-path quic/fuzz/Cargo.toml -- --check
 	cargo clippy $(LOCKED) --target=$(HOST_TARGET) --workspace --all-targets -- -Dwarnings
 	cargo clippy $(LOCKED) --target=$(HOST_TARGET) --workspace --all-targets --all-features -- -Dwarnings
 
 
-# Verify that both committed lockfiles match their manifests without building.
+# Verify that the committed lockfiles match their manifests without building.
 .PHONY: lock_check
 lock_check:
 	cargo metadata $(LOCKED) --format-version 1 > /dev/null
 	cargo metadata $(LOCKED) --manifest-path benchmarks/Cargo.toml --format-version 1 > /dev/null
+	cargo metadata $(LOCKED) --manifest-path interoperability/Cargo.toml --format-version 1 > /dev/null
+	cargo metadata $(LOCKED) --manifest-path quic/fuzz/Cargo.toml --format-version 1 > /dev/null
+
+
+.PHONY: interop
+interop:
+	cargo test $(LOCKED) --manifest-path interoperability/Cargo.toml
+
+
+# quiche interoperability needs CMake and Perl to build BoringSSL.
+.PHONY: interop-quiche
+interop-quiche:
+	cargo test $(LOCKED) --manifest-path interoperability/Cargo.toml --features quiche
 
 
 # Check the workspace against the host target.

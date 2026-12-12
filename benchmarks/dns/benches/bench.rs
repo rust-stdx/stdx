@@ -3,12 +3,8 @@ use std::{hint::black_box, net::IpAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use dns::{
-    BoxFuture, CacheConfig, DohEndpoint, DohResponse, DohTransport, Error, IpStrategy, NameServer, Resolver,
-    ResolverConfig, ResolverOptions,
-};
-use hickory_proto::{
-    op::{Message, OpCode, Query},
-    rr::{Name, RData, Record, RecordType, rdata::A},
+    A, BoxFuture, CacheConfig, DohEndpoint, DohResponse, DohTransport, Error, IpStrategy, Message, Name, NameServer,
+    OpCode, Query, RData, Record, RecordType, Resolver, ResolverConfig, ResolverOptions,
 };
 
 fn name(value: &str) -> Name {

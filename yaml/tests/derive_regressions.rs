@@ -135,7 +135,7 @@ fn skip_ignores_input_and_omits_output() {
         yaml::from_str::<Skipped>("hidden: 5\nshown: 7\n").unwrap(),
         Skipped {
             hidden: 0,
-            shown: 7,
+            shown: 7
         }
     );
 }

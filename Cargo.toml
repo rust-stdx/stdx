@@ -67,6 +67,7 @@ members = [
     "postgresql/postgresql_macros",
     "postgresql/postgresql_protocol",
     "postmark",
+    "quic",
     "random",
     "retry",
     "s3",
@@ -177,6 +178,7 @@ too_many_arguments = "allow"
 new_without_default = "allow"
 needless_range_loop = "allow"
 manual_c_str_literals = "allow"
+await_holding_lock = "deny"
 
 [workspace.dependencies]
 antlr4rust = { version = "=0.3.0-rc2", default-features = false }
@@ -185,15 +187,13 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 heapless = { version = "0.9.4", default-features = false }
-hickory-proto = { version = "0.26.2", default-features = false }
+idna = { version = "1", default-features = false }
 js-sys = { version = "0.3", default-features = false }
 libc = { version = "0.2", default-features = false }
 memchr = { version = "2", default-features = false }
 nom = { version = "8", default-features = false }
 proc-macro2 = { version = "1", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
-quinn = { version = "0.11.12", default-features = false }
-quinn-proto = { version = "0.11.19", default-features = false }
 quote = { version = "1", default-features = false }
 regex = { version = "1", default-features = false }
 rustls = { version = "0.23", default-features = false }

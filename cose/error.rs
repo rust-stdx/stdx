@@ -129,7 +129,9 @@ impl fmt::Display for Error {
             Error::AlgorithmMismatch {
                 header,
                 key,
-            } => write!(f, "message algorithm {header} does not match key algorithm {key}"),
+            } => {
+                write!(f, "message algorithm {header} does not match key algorithm {key}")
+            }
             Error::UnsupportedAlgorithm(alg) => write!(f, "unsupported algorithm: {alg}"),
             Error::AlgorithmNotAllowed(alg) => write!(f, "algorithm not allowed: {alg}"),
             Error::AlgorithmNotProtected => f.write_str("alg must be in the protected header"),
@@ -149,7 +151,9 @@ impl fmt::Display for Error {
             Error::BufferTooSmall {
                 required,
                 available,
-            } => write!(f, "buffer is too small: need {required} bytes, have {available}"),
+            } => {
+                write!(f, "buffer is too small: need {required} bytes, have {available}")
+            }
             Error::EllipticCurve(err) => write!(f, "{err}"),
             Error::MlDsa(err) => write!(f, "{err}"),
             Error::MlDsaComposite(err) => write!(f, "{err}"),
