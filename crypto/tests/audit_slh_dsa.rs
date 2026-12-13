@@ -11,6 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -25,22 +26,76 @@ fn openssl_supports(algorithm: &str) -> bool {
     return String::from_utf8_lossy(&output.stdout).contains(algorithm);
 }
 
-fn run_openssl(args: &[&str]) -> bool {
-    return Command::new("openssl")
+/// Runs `openssl` with `args` and describes the command in the error when it
+/// fails, including the output the tool printed.
+fn run_openssl(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("openssl")
         .args(args)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
+        .output()
+        .map_err(|err| format!("openssl could not be spawned: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    return Err(format!(
+        "openssl {} failed ({}): {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ));
 }
 
-fn temp_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("stdx-slhdsa-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    return dir;
+/// Runs `openssl` with `args` and additionally requires that it wrote `path`.
+///
+/// `genpkey` reports an unwritable `-out` file on stderr but still exits with
+/// status 0, so its exit status alone cannot be trusted.
+fn run_openssl_to(args: &[&str], path: &Path) -> Result<(), String> {
+    run_openssl(args)?;
+    if !path.is_file() {
+        return Err(format!("openssl {} did not write {}", args.join(" "), path.display()));
+    }
+    return Ok(());
+}
+
+/// Writes `bytes` to `path`, naming the file in the error when it fails.
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    return fs::write(path, bytes).map_err(|err| format!("cannot write {}: {err}", path.display()));
+}
+
+/// A scratch directory, tagged with `tag`, that is removed when dropped.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    /// Creates an empty scratch directory unique to this call.
+    ///
+    /// The name combines the process id, a clock stamp and a per-process
+    /// counter, so tests running in parallel inside the same process never
+    /// share a directory even when they start within the same clock tick
+    /// (macOS reports wall-clock nanoseconds in microsecond steps). Anything
+    /// left behind by an earlier run that crashed with a recycled pid is
+    /// removed first, so stale files cannot be mistaken for output.
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("stdx-slhdsa-{tag}-{}-{nanos}-{count}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("cannot create scratch directory");
+        return Self(dir);
+    }
+
+    fn path(&self) -> &Path {
+        return &self.0;
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn spki(oid: &[u8], public_key: &[u8]) -> Vec<u8> {
@@ -60,7 +115,10 @@ fn spki(oid: &[u8], public_key: &[u8]) -> Vec<u8> {
     return der;
 }
 
-fn check_one<Key>(dir: &Path, algorithm: &str, seed: &[u8]) -> bool
+/// Interoperates with OpenSSL for one parameter set.
+///
+/// Returns a description of the first disagreement with OpenSSL.
+fn check_one<Key>(dir: &Path, algorithm: &str, seed: &[u8]) -> Result<(), String>
 where
     Key: SecretKeyLike,
 {
@@ -76,66 +134,62 @@ where
     let local_sig_path = dir.join("local.sig");
 
     let hex_seed = hex::encode(seed);
-    if !run_openssl(&[
-        "genpkey",
-        "-algorithm",
-        algorithm,
-        "-pkeyopt",
-        &format!("hexseed:{hex_seed}"),
-        "-out",
-        key_path.to_str().unwrap(),
-    ]) {
-        eprintln!("skipping {algorithm}: openssl genpkey failed");
-        return false;
-    }
+    run_openssl_to(
+        &[
+            "genpkey",
+            "-algorithm",
+            algorithm,
+            "-pkeyopt",
+            &format!("hexseed:{hex_seed}"),
+            "-out",
+            key_path.to_str().unwrap(),
+        ],
+        &key_path,
+    )?;
 
-    fs::write(&msg_path, message).unwrap();
-    if !run_openssl(&[
-        "pkeyutl",
-        "-sign",
-        "-inkey",
-        key_path.to_str().unwrap(),
-        "-rawin",
-        "-in",
-        msg_path.to_str().unwrap(),
-        "-out",
-        sig_path.to_str().unwrap(),
-        "-pkeyopt",
-        "deterministic:1",
-    ]) {
-        eprintln!("skipping {algorithm}: openssl deterministic signing failed");
-        return false;
-    }
-
-    let openssl_signature = fs::read(&sig_path).unwrap();
-    assert_eq!(
-        openssl_signature.as_slice(),
-        local_signature.as_slice(),
-        "{algorithm}: deterministic signatures differ"
-    );
-
-    let oid = Key::oid();
-    fs::write(&pub_path, spki(oid, &public)).unwrap();
-    fs::write(&local_sig_path, &local_signature).unwrap();
-    assert!(
-        run_openssl(&[
+    write(&msg_path, message)?;
+    run_openssl_to(
+        &[
             "pkeyutl",
-            "-verify",
-            "-pubin",
+            "-sign",
             "-inkey",
-            pub_path.to_str().unwrap(),
-            "-keyform",
-            "DER",
+            key_path.to_str().unwrap(),
             "-rawin",
             "-in",
             msg_path.to_str().unwrap(),
-            "-sigfile",
-            local_sig_path.to_str().unwrap(),
-        ]),
-        "{algorithm}: OpenSSL rejected our signature"
-    );
+            "-out",
+            sig_path.to_str().unwrap(),
+            "-pkeyopt",
+            "deterministic:1",
+        ],
+        &sig_path,
+    )?;
 
-    return true;
+    let openssl_signature = fs::read(&sig_path).map_err(|err| format!("cannot read {}: {err}", sig_path.display()))?;
+    if openssl_signature != local_signature {
+        return Err(format!("{algorithm}: deterministic signatures differ"));
+    }
+
+    let oid = Key::oid();
+    write(&pub_path, &spki(oid, &public))?;
+    write(&local_sig_path, &local_signature)?;
+    run_openssl(&[
+        "pkeyutl",
+        "-verify",
+        "-pubin",
+        "-inkey",
+        pub_path.to_str().unwrap(),
+        "-keyform",
+        "DER",
+        "-rawin",
+        "-in",
+        msg_path.to_str().unwrap(),
+        "-sigfile",
+        local_sig_path.to_str().unwrap(),
+    ])
+    .map_err(|err| format!("{algorithm}: OpenSSL rejected our signature: {err}"))?;
+
+    return Ok(());
 }
 
 trait SecretKeyLike {
@@ -186,11 +240,9 @@ macro_rules! interop_test {
                 eprintln!("skipping {}: openssl lacks SLH-DSA support", $algorithm);
                 return;
             }
-            let dir = temp_dir();
+            let dir = ScratchDir::new(stringify!($name));
             let seed = [0x11u8; $seed_size];
-            let result = check_one::<$ty>(&dir, $algorithm, &seed);
-            let _ = fs::remove_dir_all(&dir);
-            assert!(result);
+            check_one::<$ty>(dir.path(), $algorithm, &seed).unwrap();
         }
     };
 }
@@ -199,6 +251,33 @@ interop_test!(openssl_sha2_128f, SlhDsaSha2_128fSecretKey, "SLH-DSA-SHA2-128f", 
 interop_test!(openssl_sha2_256f, SlhDsaSha2_256fSecretKey, "SLH-DSA-SHA2-256f", 96);
 interop_test!(openssl_shake_128f, SlhDsaShake_128fSecretKey, "SLH-DSA-SHAKE-128f", 48);
 interop_test!(openssl_shake_256f, SlhDsaShake_256fSecretKey, "SLH-DSA-SHAKE-256f", 96);
+
+/// Guards the invariant that broke the macOS CI run: parallel tests that start
+/// at the same instant must still get distinct scratch directories.
+#[test]
+fn scratch_dirs_are_unique_under_concurrency() {
+    use std::sync::{Arc, Barrier};
+
+    let barrier = Arc::new(Barrier::new(4));
+    let dirs: Vec<PathBuf> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let dir = ScratchDir::new("concurrent");
+                    return dir.path().to_path_buf();
+                })
+            })
+            .collect();
+        return handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    });
+
+    let mut sorted = dirs.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), dirs.len(), "scratch directories collided: {dirs:?}");
+}
 
 #[test]
 fn malformed_inputs_do_not_panic() {
