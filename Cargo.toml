@@ -109,6 +109,7 @@ members = [
     "tools/slh_dsa_vectors",
     "tpm",
     "unicode_width",
+    "url",
     "utf8",
     "uuid",
     "xxhash",
@@ -195,6 +196,5 @@ syn = { version = "3", default-features = false }
 tokio = { version = "1", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }
 tracing = { version = "0.1", default-features = false }
-url = { version = "2", default-features = false }
 walkdir = { version = "2", default-features = false }
 webpki-roots = { version = "1", default-features = false }

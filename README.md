@@ -126,7 +126,7 @@ Any contribution submitted for inclusion in this project shall be licensed as ab
 | `crc32` | https://github.com/srijs/rust-crc32fast | 479ecdf0174dd3a0f7d48b2f66a386d8d2369963 | MIT |
 | `embed` | https://github.com/pyrossh/rust-embed | 105fdfebab5820ea0628149ee62b34f6d2df3bb8 | MIT |
 | `derivative` | https://github.com/mcarton/rust-derivative | 5179a968ca6d70792f62dfe6727ab8d5b8b5cf5e | MIT |
-| `form_urlencoded` | https://github.com/servo/rust-url | 54346fa288e16b25b71c45149d7067c752b450e0 | MIT |
+| `form_urlencoded` | https://github.com/servo/rust-url | ad1c66cbff6e318393d872641e30589ff9687b9c | MIT |
 | `indexmap` | https://github.com/indexmap-rs/indexmap | 41a870887c4c77adf665886e63df08f406bfe37a | MIT |
 | `ipnetwork` | https://github.com/achanda/ipnetwork | f01575cbf2fc596c0a1761c122aa92525cbb7974 | MIT |
 | `libyaml_unsafe` | https://crates.io/crates/unsafe-libyaml | 417668ce6565ece14bbd9b4a73137d9241ea1365 | MIT |
@@ -135,9 +135,10 @@ Any contribution submitted for inclusion in this project shall be licensed as ab
 | `memmem` | https://github.com/jneem/memmem | d6e6a0b1fb391539cf8511e7a2de76016d86a870 | MIT |
 | `num_cpus` | https://github.com/seanmonstar/num_cpus | 7c03fc930cc47a9b94e8ca66ca44ef1a454c8f51 | MIT |
 | `paste` | https://github.com/dtolnay/paste | 6a302522990cbfd9de4e0c61d91854622f7b2999 | MIT |
-| `percent_encoding` | https://github.com/servo/rust-url | 54346fa288e16b25b71c45149d7067c752b450e0 | MIT |
+| `percent_encoding` | https://github.com/servo/rust-url | 828b28c95034953e353c1559fd28520a2f01ca80 | MIT |
 | `tld` | https://github.com/rushmorem/publicsuffix | 47958d65a3eab3a01e4a9cf46ccf40c11a7e8052 | MIT |
 | `thiserror` | https://github.com/dtolnay/thiserror | b1827ee06f81a7d7f954e676771e19a97f9f8e3b | MIT |
 | `unicode_width` | https://github.com/unicode-rs/unicode-width | f8c8b20d0ef0102dc4c136bcd5a1b39d2aef8a69 | MIT |
+| `url` | https://github.com/servo/rust-url | ca8e7ca1e0840251799aeae2b9b53ce4a9aba293 | MIT |
 | `zeroize` | https://github.com/RustCrypto/utils | 34a6ebcb9b920ec7ae5809e470fce94fe7c0cb55 | MIT |
 | `zmij` | https://github.com/dtolnay/zmij | 35355256734db2c69a19aba4cae98c7fd8e14adf | MIT |

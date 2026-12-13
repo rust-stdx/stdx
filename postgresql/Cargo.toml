@@ -32,6 +32,7 @@ postgresql_protocol = { path = "postgresql_protocol" }
 small_collections = { path = "../small_collections" }
 thiserror = { path = "../thiserror" }
 time = { path = "../time" }
+url = { path = "../url", default-features = false, features = ["std"] }
 uuid = { path = "../uuid" }
 xxhash = { path = "../xxhash" }
 zeroize = { path = "../zeroize", default-features = false, features = ["derive", "alloc"] }
@@ -43,7 +44,6 @@ rustls = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time", "io-util"] }
 tokio-rustls = { workspace = true, features = ["logging"] }
 tracing = { workspace = true, features = ["std"] }
-url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 alloc_counter = { path = "../alloc_counter" }

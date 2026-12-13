@@ -1,0 +1,33 @@
+[package]
+name = "url"
+version = "2.5.9"
+description = "URL library for Rust, based on the WHATWG URL Standard."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "./url.rs"
+
+[features]
+default = ["std"]
+std = ["idna/std", "percent_encoding/std", "form_urlencoded/std"]
+expose_internals = []
+
+[dependencies]
+form_urlencoded = { path = "../form_urlencoded", default-features = false, features = ["alloc"] }
+percent_encoding = { path = "../percent_encoding", default-features = false, features = ["alloc"] }
+
+idna = { workspace = true, features = ["alloc", "compiled_data"] }
+
+[dev-dependencies]
+json = { path = "../json", default-features = false, features = ["std"] }
+
+[[test]]
+name = "url_wpt"
+path = "tests/wpt.rs"
+harness = false

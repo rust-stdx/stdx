@@ -34,6 +34,7 @@ json = { path = "../json", optional = true }
 random = { path = "../random" }
 small_collections = { path = "../small_collections" }
 thiserror = { path = "../thiserror" }
+url = { path = "../url", default-features = false, features = ["std"] }
 utf8 = { path = "../utf8", optional = true }
 
 bytes = { workspace = true }
@@ -42,7 +43,6 @@ memchr = { workspace = true }
 rustls = { workspace = true, features = ["logging", "std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["logging"] }
-url = { workspace = true, features = ["std"] }
 webpki-roots = { workspace = true }
 
 

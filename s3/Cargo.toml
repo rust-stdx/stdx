@@ -22,11 +22,11 @@ base64 = { path = "../base64" }
 crypto = { path = "../crypto" }
 hex = { path = "../hex" }
 http = { path = "../http", optional = true }
+url = { path = "../url", default-features = false, features = ["std"] }
 
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 quick-xml = { workspace = true }
-url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
