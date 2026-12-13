@@ -1654,6 +1654,7 @@ impl<const K: usize, const L: usize, const PK_SIZE: usize> MlDsaKeyMaterial<K, L
     }
 }
 
+#[inline(never)]
 fn verify_internal<const K: usize, const L: usize, const PK_SIZE: usize, const SIG_SIZE: usize>(
     params: &MlDsaParams,
     pk: &[u8; PK_SIZE],

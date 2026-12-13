@@ -558,6 +558,11 @@ fn parse_mldsa_private_key_seed(der: &[u8]) -> Result<[u8; 32], Pkcs8Error> {
 
 /// Decodes a PKCS#8 `PrivateKeyInfo` DER containing an ML-DSA private key.
 ///
+/// Decoding expands the key from its seed and therefore uses transient stack
+/// proportional to the parameter set (tens of kilobytes). Each parameter set
+/// is expanded in its own frame, so the decoder does not need room for all
+/// three at once.
+///
 /// Supports ML-DSA-44, ML-DSA-65 and ML-DSA-87 in the seed and `both` forms
 /// defined by RFC 9881. If the optional `[1]` public key is present it is
 /// checked against the key derived from the seed. When the `both` form is
@@ -568,6 +573,7 @@ fn parse_mldsa_private_key_seed(der: &[u8]) -> Result<[u8; 32], Pkcs8Error> {
 /// purely in expanded form (the seed cannot be recovered), and other
 /// [`Pkcs8Error`] variants when the structure is malformed or the algorithm is
 /// not ML-DSA.
+#[inline(never)]
 pub fn decode_mldsa_pkcs8_der(der: &[u8]) -> Result<MlDsaPrivateKey, Pkcs8Error> {
     let mut outer = Reader::new(der);
     let mut seq = outer.read_sequence()?;
@@ -603,23 +609,36 @@ pub fn decode_mldsa_pkcs8_der(der: &[u8]) -> Result<MlDsaPrivateKey, Pkcs8Error>
     let seed = parse_mldsa_private_key_seed(private_key)?;
 
     match oid {
-        OID_ML_DSA_44 => {
-            let key = crate::mldsa::MlDsa44SecretKey::new(&seed);
-            check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
-            Ok(MlDsaPrivateKey::Dsa44(key))
-        }
-        OID_ML_DSA_65 => {
-            let key = crate::mldsa::MlDsa65SecretKey::new(&seed);
-            check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
-            Ok(MlDsaPrivateKey::Dsa65(key))
-        }
-        OID_ML_DSA_87 => {
-            let key = crate::mldsa::MlDsa87SecretKey::new(&seed);
-            check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
-            Ok(MlDsaPrivateKey::Dsa87(key))
-        }
+        OID_ML_DSA_44 => decode_mldsa44(seed, public_key),
+        OID_ML_DSA_65 => decode_mldsa65(seed, public_key),
+        OID_ML_DSA_87 => decode_mldsa87(seed, public_key),
         _ => Err(Pkcs8Error::UnsupportedAlgorithm),
     }
+}
+
+// Each helper owns exactly one expanded key. Keeping them separate stops the
+// debug build from allocating stack for all three parameter sets in the
+// decoder's frame, which would otherwise be large enough to overflow a small
+// thread stack.
+#[inline(never)]
+fn decode_mldsa44(seed: [u8; 32], public_key: Option<&[u8]>) -> Result<MlDsaPrivateKey, Pkcs8Error> {
+    let key = crate::mldsa::MlDsa44SecretKey::new(&seed);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(MlDsaPrivateKey::Dsa44(key))
+}
+
+#[inline(never)]
+fn decode_mldsa65(seed: [u8; 32], public_key: Option<&[u8]>) -> Result<MlDsaPrivateKey, Pkcs8Error> {
+    let key = crate::mldsa::MlDsa65SecretKey::new(&seed);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(MlDsaPrivateKey::Dsa65(key))
+}
+
+#[inline(never)]
+fn decode_mldsa87(seed: [u8; 32], public_key: Option<&[u8]>) -> Result<MlDsaPrivateKey, Pkcs8Error> {
+    let key = crate::mldsa::MlDsa87SecretKey::new(&seed);
+    check_mldsa_public_key(public_key, &key.public_key().to_bytes())?;
+    Ok(MlDsaPrivateKey::Dsa87(key))
 }
 
 /// Object identifier for `id-MLDSA44-Ed25519-SHA512` (1.3.6.1.5.5.7.6.39).

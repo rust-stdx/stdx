@@ -200,6 +200,7 @@ macro_rules! define_slh_dsa {
             /// be at most 255 bytes. Returns [`SlhDsaError::Random`] if the
             /// operating system's random number generator fails.
             #[cfg(feature = "random")]
+            #[inline(never)]
             pub fn sign(&self, message: &[u8], ctx: &[u8]) -> Result<[u8; $sig_size], SlhDsaError> {
                 let opt_rand: [u8; $n] = crate::random::bytes()?;
                 let mut signature = [0u8; $sig_size];
@@ -212,6 +213,7 @@ macro_rules! define_slh_dsa {
             /// This is the hedged FIPS 205 variant and the recommended
             /// no-copy signing method.
             #[cfg(feature = "random")]
+            #[inline(never)]
             pub fn sign_into(
                 &self,
                 signature: &mut [u8; $sig_size],
@@ -259,6 +261,7 @@ macro_rules! define_slh_dsa {
             ///
             /// `ctx` must be at most 255 bytes. On error, `signature` is left
             /// unchanged.
+            #[inline(never)]
             pub fn sign_with_rand_into(
                 &self,
                 signature: &mut [u8; $sig_size],
