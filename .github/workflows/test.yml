@@ -22,7 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TARGET: x86_64-unknown-linux-gnu
-      # RUST_BACKTRACE: '1'
+      RUST_BACKTRACE: '1'
+      # Error backtraces would leak into anyerr's Debug output and break
+      # upstream_test_fmt; keep them for panics only.
+      RUST_LIB_BACKTRACE: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,7 +58,10 @@ jobs:
     runs-on: ubuntu-26.04-arm
     env:
       TARGET: aarch64-unknown-linux-gnu
-      # RUST_BACKTRACE: '1'
+      RUST_BACKTRACE: '1'
+      # Error backtraces would leak into anyerr's Debug output and break
+      # upstream_test_fmt; keep them for panics only.
+      RUST_LIB_BACKTRACE: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +86,10 @@ jobs:
     runs-on: macos-latest
     env:
       TARGET: aarch64-apple-darwin
-      # RUST_BACKTRACE: '1'
+      RUST_BACKTRACE: '1'
+      # Error backtraces would leak into anyerr's Debug output and break
+      # upstream_test_fmt; keep them for panics only.
+      RUST_LIB_BACKTRACE: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,8 +119,11 @@ jobs:
 
   test_wasm:
     runs-on: ubuntu-latest
-    # env:
-      # RUST_BACKTRACE: '1'
+    env:
+      RUST_BACKTRACE: '1'
+      # Error backtraces would leak into anyerr's Debug output and break
+      # upstream_test_fmt; keep them for panics only.
+      RUST_LIB_BACKTRACE: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
