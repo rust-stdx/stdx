@@ -7,11 +7,6 @@ members = [
     "anyerr",
     "base32",
     "base64",
-    "bel",
-    "bel/bel_derive",
-    # "bel/benchmarks",
-    "bel/examples",
-    # "bel/fuzz",
     "big_number",
     "cache",
     "cbor",
@@ -181,7 +176,6 @@ manual_c_str_literals = "allow"
 await_holding_lock = "deny"
 
 [workspace.dependencies]
-antlr4rust = { version = "=0.3.0-rc2", default-features = false }
 bytes = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", default-features = false }

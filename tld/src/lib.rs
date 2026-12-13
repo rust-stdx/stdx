@@ -223,7 +223,8 @@ impl FromStr for List {
                         list.append(rule, typ)?;
                         #[cfg(feature = "punycode")]
                         {
-                            let ascii = idna::domain_to_ascii(rule).map_err(|_| Error::InvalidRule(rule.to_owned()))?;
+                            let ascii = idna::domain_to_ascii_cow(rule.as_bytes(), idna::AsciiDenyList::URL)
+                                .map_err(|_| Error::InvalidRule(rule.to_owned()))?;
                             list.append(&ascii, typ)?;
                         }
                     }

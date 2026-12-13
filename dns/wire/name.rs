@@ -121,7 +121,8 @@ impl Name {
         if value.is_ascii() {
             return Self::from_ascii(value);
         }
-        let ascii = idna::domain_to_ascii(value).map_err(|_| NameError::new("invalid internationalized name"))?;
+        let ascii = idna::domain_to_ascii_cow(value.as_bytes(), idna::AsciiDenyList::URL)
+            .map_err(|_| NameError::new("invalid internationalized name"))?;
         Self::from_ascii(&ascii)
     }
 
