@@ -9,14 +9,14 @@ use core::{
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, oneshot};
 
-pub use crate::proto::{
+pub use crate::protocol::{
     assembler::Chunk,
     crypto::HandshakeData,
     error::{ConnectionError, ReadError, ReadExactError, SendDatagramError, WriteError},
 };
 use crate::{
     endpoint::{ActorEvent, ActorHandle, Clock, ConnectionShared, Endpoint, lock},
-    proto::{
+    protocol::{
         self,
         endpoint::ConnectionHandle,
         stream::{StreamId, StreamOpError},
@@ -39,9 +39,9 @@ impl core::error::Error for ClosedStream {}
 /// Everything the actor needs to recreate a client connection after Version
 /// Negotiation.
 pub(crate) struct ClientFactory {
-    pub(crate) config: Arc<proto::config::ClientConfig>,
+    pub(crate) config: Arc<protocol::config::ClientConfig>,
     pub(crate) server_name: String,
-    pub(crate) endpoint_config: proto::config::EndpointConfig,
+    pub(crate) endpoint_config: protocol::config::EndpointConfig,
 }
 
 pub(crate) enum Command {
@@ -114,6 +114,22 @@ pub struct Connection {
     pub(crate) handle: ConnectionHandle,
     pub(crate) commands: mpsc::UnboundedSender<Command>,
     pub(crate) shared: Arc<ConnectionShared>,
+    _lifetime: Arc<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Only the last handle closes the connection. This makes dropping a
+        // `Connecting` future (for example the loser of a happy-eyeballs race)
+        // cancel the handshake immediately instead of leaving the actor alive
+        // until the handshake or idle timeout.
+        if Arc::strong_count(&self._lifetime) == 1 {
+            let _ = self.commands.send(Command::Close {
+                code: 0,
+                reason: Bytes::from_static(b"connection handle dropped"),
+            });
+        }
+    }
 }
 
 impl core::fmt::Debug for Connection {
@@ -132,6 +148,7 @@ impl Connection {
             handle,
             commands: actor.commands.clone(),
             shared: actor.shared.clone(),
+            _lifetime: Arc::new(()),
         }
     }
 
@@ -208,6 +225,11 @@ impl Connection {
     }
 
     /// Closes the connection.
+    ///
+    /// Dropping the last [`Connection`] handle also closes it. Before the
+    /// handshake completes there are no 1-RTT keys, so the close is sent as a
+    /// transport-level `NO_ERROR` in the highest packet number space that has
+    /// keys and `code`/`reason` are not used.
     pub fn close(&self, code: u64, reason: &[u8]) {
         let _ = self.commands.send(Command::Close {
             code,
@@ -487,7 +509,7 @@ impl Connection {
 }
 
 pub(crate) async fn run_actor(
-    mut core: proto::connection::Connection,
+    mut core: protocol::connection::Connection,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut datagrams: mpsc::Receiver<(SocketAddr, Bytes)>,
     shared: Arc<ConnectionShared>,
@@ -497,6 +519,7 @@ pub(crate) async fn run_actor(
     mut factory: Option<ClientFactory>,
 ) {
     let mut last_cids = core.route_cids();
+    let mut established_sent = false;
     let mut read_waiters = ReadWaiters::new();
     loop {
         let timeout = core.poll_timeout();
@@ -578,12 +601,20 @@ pub(crate) async fn run_actor(
                     }
                     Command::KeyUpdate => core.initiate_key_update(),
                     Command::Close { code, reason } => {
-                        core.close(code, &reason);
+                        if core.is_handshake_confirmed() {
+                            core.close(code, &reason);
+                        } else {
+                            // An application close needs 1-RTT keys. Before the
+                            // handshake is confirmed, send a transport close in
+                            // the highest space that has keys so the peer stops
+                            // waiting immediately.
+                            core.close_handshake("connection closed before the handshake completed");
+                        }
                     }
                     Command::VersionNegotiate { src_cid, versions } => {
                         if let Some(factory) = factory.as_mut()
                             && let Some(version) = choose_version(&core, factory, &src_cid, &versions)
-                            && let Ok(connection) = proto::connection::Connection::new_client_with_version(
+                            && let Ok(connection) = protocol::connection::Connection::new_client_with_version(
                                 clock.now(),
                                 core.remote_address(),
                                 &factory.server_name,
@@ -607,6 +638,18 @@ pub(crate) async fn run_actor(
         flush_read_waiters(&mut core, &mut read_waiters);
 
         sync_info(&core, &shared);
+        if !established_sent && core.is_handshake_confirmed() {
+            if events
+                .send(ActorEvent::Established {
+                    handle,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            established_sent = true;
+        }
         if let Some(data) = shared.pop_send() {
             if core.send_datagram(data.clone()).is_err() {
                 shared.requeue_send(data);
@@ -660,7 +703,7 @@ pub(crate) async fn run_actor(
         if wake_waiters {
             shared.wake();
         }
-        if core.is_closing() {
+        if core.is_closing() && core.close_complete() {
             shared.set_closed(core.close_reason().unwrap_or(ConnectionError::LocallyClosed));
             let _ = events
                 .send(ActorEvent::Closed {
@@ -672,7 +715,7 @@ pub(crate) async fn run_actor(
     }
 }
 
-fn read_once(core: &mut proto::connection::Connection, id: StreamId, max: usize) -> Option<ReadReply> {
+fn read_once(core: &mut protocol::connection::Connection, id: StreamId, max: usize) -> Option<ReadReply> {
     match core.read(id, max) {
         Ok(Some(chunk)) => Some(ReadReply::Chunk(chunk)),
         Ok(None) if core.is_recv_finished(id) => Some(ReadReply::Eof),
@@ -681,7 +724,7 @@ fn read_once(core: &mut proto::connection::Connection, id: StreamId, max: usize)
     }
 }
 
-fn flush_read_waiters(core: &mut proto::connection::Connection, waiters: &mut ReadWaiters) {
+fn flush_read_waiters(core: &mut protocol::connection::Connection, waiters: &mut ReadWaiters) {
     if waiters.is_empty() {
         return;
     }
@@ -705,7 +748,7 @@ fn flush_read_waiters(core: &mut proto::connection::Connection, waiters: &mut Re
     }
 }
 
-fn sync_info(core: &proto::connection::Connection, shared: &ConnectionShared) {
+fn sync_info(core: &protocol::connection::Connection, shared: &ConnectionShared) {
     let mut info = lock(&shared.info);
     info.remote = core.remote_address();
     info.remote_cid = Some(core.remote_cid().clone());
@@ -721,11 +764,11 @@ fn sync_info(core: &proto::connection::Connection, shared: &ConnectionShared) {
 }
 
 fn choose_version(
-    core: &proto::connection::Connection,
+    core: &protocol::connection::Connection,
     factory: &ClientFactory,
     src_cid: &crate::ConnectionId,
     versions: &Bytes,
-) -> Option<proto::version::Version> {
+) -> Option<protocol::version::Version> {
     if core.is_handshake_confirmed() || core.is_closed() || src_cid != core.remote_cid() {
         return None;
     }
@@ -742,14 +785,14 @@ fn choose_version(
         }
         seen.push(value);
         if chosen.is_none()
-            && proto::version::Version::from_u32(value).is_some()
+            && protocol::version::Version::from_u32(value).is_some()
             && factory.config.supported_versions.contains(&value)
         {
             chosen = Some(value);
         }
     }
     let value = chosen?;
-    Some(proto::version::Version::from_u32(value).expect("checked above"))
+    Some(protocol::version::Version::from_u32(value).expect("checked above"))
 }
 
 use tokio::time::Instant as TokioInstant;

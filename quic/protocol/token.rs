@@ -5,7 +5,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use ::crypto::{Aead, aes::Aes128Gcm, hmac::Hmac, sha2::Sha256};
 
-use crate::proto::{cid::ConnectionId, random::RandomSource, version::Version};
+use crate::protocol::{cid::ConnectionId, random::RandomSource, version::Version};
 
 /// Maximum length of an address-validation token.
 pub const MAX_TOKEN_LEN: usize = 1024;
@@ -31,7 +31,7 @@ impl ResetKey {
     }
 
     /// Creates a random key.
-    pub fn new(rng: &mut dyn RandomSource) -> Result<Self, crate::proto::random::RandomError> {
+    pub fn new(rng: &mut dyn RandomSource) -> Result<Self, crate::protocol::random::RandomError> {
         let mut key = [0u8; 32];
         rng.fill(&mut key)?;
         Ok(Self {
@@ -79,7 +79,7 @@ pub struct Token {
     /// The original destination connection ID.
     pub original_destination_connection_id: ConnectionId,
     /// Per-token random bytes.
-    pub nonce: [u8; 8],
+    pub nonce: [u8; 12],
 }
 
 /// A key used to seal and open address-validation tokens.
@@ -103,7 +103,7 @@ impl TokenKey {
     }
 
     /// Creates a random key.
-    pub fn new(rng: &mut dyn RandomSource) -> Result<Self, crate::proto::random::RandomError> {
+    pub fn new(rng: &mut dyn RandomSource) -> Result<Self, crate::protocol::random::RandomError> {
         let mut key = [0u8; 32];
         rng.fill(&mut key)?;
         Ok(Self {
@@ -121,11 +121,11 @@ impl TokenKey {
         issued_at: u64,
         address: SocketAddr,
         original_destination_connection_id: ConnectionId,
-    ) -> Result<Option<Vec<u8>>, crate::proto::random::RandomError> {
-        let mut nonce = [0u8; 8];
+    ) -> Result<Option<Vec<u8>>, crate::protocol::random::RandomError> {
+        let mut nonce = [0u8; 12];
         rng.fill(&mut nonce)?;
-        let mut plaintext = Vec::with_capacity(64);
-        plaintext.push(version.to_u32() as u8);
+        let mut plaintext = Vec::with_capacity(68);
+        plaintext.extend_from_slice(&version.to_u32().to_be_bytes());
         plaintext.push(match kind {
             TokenKind::Retry => 0,
             TokenKind::NewToken => 1,
@@ -146,16 +146,13 @@ impl TokenKey {
         plaintext.extend_from_slice(original_destination_connection_id.as_bytes());
         plaintext.extend_from_slice(&nonce);
 
-        let mut aead_nonce = [0u8; 12];
-        aead_nonce[..8].copy_from_slice(&nonce);
-        aead_nonce[8..].copy_from_slice(&nonce[..4]);
         let key = self.aead_key();
         let mut ciphertext = plaintext;
         let tag = Aes128Gcm::new(&key)
-            .encrypt_in_place(&mut ciphertext, &aead_nonce, &[])
+            .encrypt_in_place(&mut ciphertext, &nonce, &[])
             .expect("AES-GCM encryption cannot fail for a bounded buffer");
         let mut token = Vec::with_capacity(12 + ciphertext.len() + 16);
-        token.extend_from_slice(&aead_nonce);
+        token.extend_from_slice(&nonce);
         token.extend_from_slice(&ciphertext);
         token.extend_from_slice(tag.as_ref());
         if token.len() > MAX_TOKEN_LEN {
@@ -178,9 +175,9 @@ impl TokenKey {
             .decrypt_in_place(&mut plaintext, nonce, &[], tag)
             .ok()?;
         let mut cursor = 0usize;
-        let version = *plaintext.get(cursor)?;
-        cursor += 1;
-        let version = Version::from_u32(u32::from(version))?;
+        let version = u32::from_be_bytes(plaintext.get(cursor..cursor + 4)?.try_into().ok()?);
+        cursor += 4;
+        let version = Version::from_u32(version)?;
         let kind = match *plaintext.get(cursor)? {
             0 => TokenKind::Retry,
             1 => TokenKind::NewToken,
@@ -208,13 +205,13 @@ impl TokenKey {
         cursor += 2;
         let cid_len = *plaintext.get(cursor)? as usize;
         cursor += 1;
-        if cid_len > crate::proto::cid::MAX_CID_LEN {
+        if cid_len > crate::protocol::cid::MAX_CID_LEN {
             return None;
         }
         let original_destination_connection_id = ConnectionId::new(plaintext.get(cursor..cursor + cid_len)?)?;
         cursor += cid_len;
-        let nonce_bytes: [u8; 8] = plaintext.get(cursor..cursor + 8)?.try_into().ok()?;
-        cursor += 8;
+        let nonce_bytes: [u8; 12] = plaintext.get(cursor..cursor + 12)?.try_into().ok()?;
+        cursor += 12;
         if cursor != plaintext.len() {
             return None;
         }
@@ -238,7 +235,7 @@ impl TokenKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::random::TestRandom;
+    use crate::protocol::random::TestRandom;
 
     #[test]
     fn token_round_trip() {
@@ -246,15 +243,17 @@ mod tests {
         let key = TokenKey::new(&mut rng).unwrap();
         let cid = ConnectionId::new(&[1, 2, 3, 4]).unwrap();
         let addr = "127.0.0.1:4433".parse().unwrap();
-        let token = key
-            .seal(&mut rng, Version::V1, TokenKind::Retry, 123, addr, cid.clone())
-            .unwrap()
-            .unwrap();
-        let opened = key.open(&token).unwrap();
-        assert_eq!(opened.version, Version::V1);
-        assert_eq!(opened.kind, TokenKind::Retry);
-        assert_eq!(opened.address, addr);
-        assert_eq!(opened.original_destination_connection_id, cid);
+        for version in [Version::V1, Version::V2] {
+            let token = key
+                .seal(&mut rng, version, TokenKind::Retry, 123, addr, cid.clone())
+                .unwrap()
+                .unwrap();
+            let opened = key.open(&token).unwrap();
+            assert_eq!(opened.version, version);
+            assert_eq!(opened.kind, TokenKind::Retry);
+            assert_eq!(opened.address, addr);
+            assert_eq!(opened.original_destination_connection_id, cid);
+        }
     }
 
     #[test]

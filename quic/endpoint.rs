@@ -5,7 +5,7 @@ use core::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -19,10 +19,10 @@ use tokio::{
     time::sleep,
 };
 
-pub(crate) use crate::proto::config::TransportConfig;
+pub(crate) use crate::protocol::config::TransportConfig;
 use crate::{
     connection::{ClientFactory, Command, Connection},
-    proto::{
+    protocol::{
         self, config as proto_config, crypto,
         endpoint::ConnectionHandle,
         error::{ConnectionError, SendDatagramError},
@@ -66,6 +66,11 @@ impl EndpointConfig {
         self.inner.max_connections = value;
     }
 
+    /// Sets the maximum number of pre-handshake connections.
+    pub fn max_incoming(&mut self, value: usize) {
+        self.inner.max_incoming = value;
+    }
+
     /// Enables or disables Retry.
     pub fn retry(&mut self, value: bool) {
         self.inner.retry = value;
@@ -102,7 +107,7 @@ impl ClientConfig {
     }
 
     /// Sets the preferred QUIC version.
-    pub fn version(&mut self, version: crate::proto::version::Version) {
+    pub fn version(&mut self, version: crate::protocol::version::Version) {
         self.inner.version = version;
     }
 
@@ -143,16 +148,6 @@ impl ServerConfig {
     pub fn max_incoming(&mut self, value: usize) {
         self.inner.max_incoming = value;
     }
-
-    /// Sets the per-connection incoming buffer cap.
-    pub fn incoming_buffer_size(&mut self, value: usize) {
-        self.inner.incoming_buffer_size = value;
-    }
-
-    /// Sets the global incoming buffer cap.
-    pub fn incoming_buffer_size_total(&mut self, value: usize) {
-        self.inner.incoming_buffer_size_total = value;
-    }
 }
 
 pub(crate) struct ConnectionInfo {
@@ -168,7 +163,7 @@ pub(crate) struct ConnectionInfo {
 }
 
 impl ConnectionInfo {
-    fn new(connection: &proto::connection::Connection) -> Self {
+    fn new(connection: &protocol::connection::Connection) -> Self {
         Self {
             remote: connection.remote_address(),
             remote_cid: Some(connection.remote_cid().clone()),
@@ -195,7 +190,7 @@ pub(crate) struct ConnectionShared {
 }
 
 impl ConnectionShared {
-    fn new(connection: &proto::connection::Connection) -> Self {
+    fn new(connection: &protocol::connection::Connection) -> Self {
         Self {
             watch: watch::channel(0).0,
             closed: AtomicBool::new(false),
@@ -290,12 +285,16 @@ pub(crate) struct ActorHandle {
 struct ActorEntry {
     actor: Arc<ActorHandle>,
     cids: alloc::vec::Vec<crate::ConnectionId>,
+    established: AtomicBool,
 }
 
 pub(crate) enum ActorEvent {
     Routes {
         handle: ConnectionHandle,
         cids: alloc::vec::Vec<crate::ConnectionId>,
+    },
+    Established {
+        handle: ConnectionHandle,
     },
     Transmit {
         destination: SocketAddr,
@@ -307,7 +306,7 @@ pub(crate) enum ActorEvent {
 }
 
 pub(crate) struct EndpointInner {
-    pub(crate) router: StdMutex<proto::endpoint::Endpoint>,
+    pub(crate) router: StdMutex<protocol::endpoint::Endpoint>,
     pub(crate) socket: Arc<UdpSocket>,
     pub(crate) cid_len: usize,
     pub(crate) grease_quic_bit: bool,
@@ -325,6 +324,7 @@ pub(crate) struct EndpointInner {
     pub(crate) local_addr: SocketAddr,
     pub(crate) clock: Clock,
     max_udp: core::sync::atomic::AtomicUsize,
+    handshaking: AtomicUsize,
 }
 
 impl EndpointInner {
@@ -345,11 +345,11 @@ impl Clock {
         }
     }
 
-    pub(crate) fn now(self) -> proto::time::Instant {
-        proto::time::Instant::from_micros(self.base.elapsed().as_micros() as u64)
+    pub(crate) fn now(self) -> protocol::time::Instant {
+        protocol::time::Instant::from_micros(self.base.elapsed().as_micros() as u64)
     }
 
-    pub(crate) fn duration_until(self, instant: proto::time::Instant) -> Duration {
+    pub(crate) fn duration_until(self, instant: protocol::time::Instant) -> Duration {
         instant.duration_since(self.now())
     }
 }
@@ -359,6 +359,16 @@ impl Clock {
 pub struct Endpoint {
     pub(crate) inner: Arc<EndpointInner>,
     _driver: Arc<JoinHandle<()>>,
+    _lifetime: Arc<()>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // Cloning an endpoint must not close it; only the last handle does.
+        if Arc::strong_count(&self._lifetime) == 1 {
+            self.close(0, b"endpoint dropped");
+        }
+    }
 }
 
 impl Endpoint {
@@ -392,6 +402,9 @@ impl Endpoint {
             .unwrap_or(2048)
             .max(2048);
         let mut core_config = config.inner;
+        if let Some(server) = &server {
+            core_config.max_incoming = server.inner.max_incoming;
+        }
         let cid_len = core_config.cid_len;
         let grease_quic_bit = core_config.grease_quic_bit;
         let proto_server = server.map(|server| {
@@ -399,7 +412,7 @@ impl Endpoint {
             Arc::new(server.inner)
         });
         let core =
-            proto::endpoint::Endpoint::new(core_config, None, proto_server, Box::new(crate::SystemRandom::new()));
+            protocol::endpoint::Endpoint::new(core_config, None, proto_server, Box::new(crate::SystemRandom::new()));
         let (event_tx, event_rx) = mpsc::channel(2048);
         let inner = Arc::new(EndpointInner {
             router: StdMutex::new(core),
@@ -416,11 +429,13 @@ impl Endpoint {
             local_addr,
             clock: Clock::new(),
             max_udp: core::sync::atomic::AtomicUsize::new(max_udp),
+            handshaking: AtomicUsize::new(0),
         });
         let driver = tokio::spawn(driver(inner.clone(), event_rx));
         Ok(Self {
             inner,
             _driver: Arc::new(driver),
+            _lifetime: Arc::new(()),
         })
     }
 
@@ -443,6 +458,7 @@ impl Endpoint {
                         handle,
                         actor,
                         remote,
+                        consumed: false,
                     });
                 }
                 continue;
@@ -535,6 +551,21 @@ pub struct Incoming {
     handle: ConnectionHandle,
     actor: Arc<ActorHandle>,
     remote: SocketAddr,
+    consumed: bool,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        // An incoming connection that is never accepted has no way to be used
+        // or closed by the application. Closing it here frees the handshaking
+        // slot immediately instead of waiting for the idle timeout.
+        if !self.consumed {
+            let _ = self.actor.commands.send(Command::Close {
+                code: 0,
+                reason: Bytes::from_static(b"incoming connection dropped"),
+            });
+        }
+    }
 }
 
 impl Incoming {
@@ -554,8 +585,10 @@ impl Incoming {
     }
 
     /// Accepts the connection and waits for the handshake.
-    pub fn accept(self) -> Result<Connecting, ConnectionError> {
-        let connection = Connection::from_actor(self.endpoint, self.handle, self.actor);
+    pub fn accept(mut self) -> Result<Connecting, ConnectionError> {
+        self.consumed = true;
+        let endpoint = self.endpoint.clone();
+        let connection = Connection::from_actor(endpoint, self.handle, self.actor.clone());
         Ok(Connecting::new(connection))
     }
 }
@@ -601,7 +634,7 @@ impl Future for Connecting {
 fn spawn_actor(
     inner: &Arc<EndpointInner>,
     handle: ConnectionHandle,
-    connection: proto::connection::Connection,
+    connection: protocol::connection::Connection,
     factory: Option<ClientFactory>,
     accept: bool,
 ) -> Arc<ActorHandle> {
@@ -626,9 +659,11 @@ fn spawn_actor(
         ActorEntry {
             actor: actor.clone(),
             cids,
+            established: AtomicBool::new(false),
         },
     );
     if accept {
+        inner.handshaking.fetch_add(1, Ordering::AcqRel);
         lock(&inner.accepts).push_back(handle);
         inner.wake_accepts();
     }
@@ -668,7 +703,7 @@ async fn driver(inner: Arc<EndpointInner>, mut events: mpsc::Receiver<ActorEvent
 }
 
 async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: Bytes) {
-    if let Ok((header, _)) = proto::packet::parse_invariant(&data, inner.cid_len, inner.grease_quic_bit)
+    if let Ok((header, _)) = protocol::packet::parse_invariant(&data, inner.cid_len, inner.grease_quic_bit)
         && let Some(actor) = inner
             .routes
             .read()
@@ -676,7 +711,7 @@ async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: By
             .get(header.dst_cid())
             .cloned()
     {
-        if let proto::packet::PacketHeader::VersionNegotiate {
+        if let protocol::packet::PacketHeader::VersionNegotiate {
             src_cid,
             versions,
             ..
@@ -693,18 +728,33 @@ async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: By
     }
 
     let now = inner.clock.now();
+    if matches!(
+        protocol::packet::parse_invariant(&data, inner.cid_len, inner.grease_quic_bit),
+        Ok((
+            protocol::packet::PacketHeader::Long {
+                packet_type: protocol::packet::PacketType::Initial,
+                ..
+            },
+            _
+        ))
+    ) {
+        let max_incoming = lock(&inner.router).endpoint_config().max_incoming;
+        if inner.handshaking.load(Ordering::Acquire) >= max_incoming {
+            return;
+        }
+    }
     let route = {
         let mut router = lock(&inner.router);
         router.route_datagram(now, remote, &data)
     };
     match route {
-        Ok(proto::endpoint::Route::Existing(handle)) => {
+        Ok(protocol::endpoint::Route::Existing(handle)) => {
             let actor = lock(&inner.actors).get(&handle).map(|entry| entry.actor.clone());
             if let Some(actor) = actor {
                 let _ = actor.datagrams.try_send((remote, data));
             }
         }
-        Ok(proto::endpoint::Route::VersionNegotiate {
+        Ok(protocol::endpoint::Route::VersionNegotiate {
             handle,
             src_cid,
             versions,
@@ -719,14 +769,14 @@ async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: By
                 });
             }
         }
-        Ok(proto::endpoint::Route::Created {
+        Ok(protocol::endpoint::Route::Created {
             handle,
             connection,
         }) => {
             let actor = spawn_actor(inner, handle, *connection, None, true);
             let _ = actor.datagrams.try_send((remote, data));
         }
-        Ok(proto::endpoint::Route::Handled) => {}
+        Ok(protocol::endpoint::Route::Handled) => {}
         Err(_) => {}
     }
 
@@ -772,6 +822,16 @@ async fn handle_event(inner: &Arc<EndpointInner>, event: ActorEvent) {
             }
             lock(&inner.router).update_routes(handle, &cids);
         }
+        ActorEvent::Established {
+            handle,
+        } => {
+            let newly = lock(&inner.actors)
+                .get(&handle)
+                .is_some_and(|entry| !entry.established.swap(true, Ordering::AcqRel));
+            if newly {
+                inner.handshaking.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         ActorEvent::Transmit {
             destination,
             packet,
@@ -781,10 +841,16 @@ async fn handle_event(inner: &Arc<EndpointInner>, event: ActorEvent) {
         ActorEvent::Closed {
             handle,
         } => {
-            let cids = lock(&inner.actors)
-                .remove(&handle)
-                .map(|entry| entry.cids)
-                .unwrap_or_default();
+            let (cids, established) = {
+                let mut actors = lock(&inner.actors);
+                match actors.remove(&handle) {
+                    Some(entry) => (entry.cids, entry.established.load(Ordering::Acquire)),
+                    None => (alloc::vec::Vec::new(), true),
+                }
+            };
+            if !established {
+                inner.handshaking.fetch_sub(1, Ordering::AcqRel);
+            }
             if !cids.is_empty() {
                 let mut routes = inner.routes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
                 for cid in cids {
@@ -802,13 +868,13 @@ pub(crate) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn map_connect(error: proto::endpoint::EndpointError) -> ConnectionError {
+fn map_connect(error: protocol::endpoint::EndpointError) -> ConnectionError {
     match error {
-        proto::endpoint::EndpointError::TooManyConnections => ConnectionError::ConnectionClosed {
+        protocol::endpoint::EndpointError::TooManyConnections => ConnectionError::ConnectionClosed {
             code: 0,
             reason: String::from("too many connections"),
         },
-        proto::endpoint::EndpointError::Closed => ConnectionError::LocallyClosed,
+        protocol::endpoint::EndpointError::Closed => ConnectionError::LocallyClosed,
         other => ConnectionError::Handshake(other.to_string()),
     }
 }

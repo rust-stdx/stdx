@@ -45,5 +45,11 @@ path = "fuzz_targets/assembler.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "connection"
+path = "fuzz_targets/connection.rs"
+test = false
+doc = false
+
 [profile.release]
 debug = 1

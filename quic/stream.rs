@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     connection::{ClosedStream, Connection},
-    proto::{
+    protocol::{
         assembler::Chunk,
         error::{ReadError, WriteError},
         stream::StreamId,
@@ -12,6 +12,7 @@ use crate::{
 };
 
 /// The sending half of a QUIC stream.
+#[derive(Clone)]
 pub struct SendStream {
     connection: Connection,
     id: StreamId,
@@ -63,6 +64,7 @@ impl core::fmt::Debug for SendStream {
 }
 
 /// The receiving half of a QUIC stream.
+#[derive(Clone)]
 pub struct RecvStream {
     connection: Connection,
     id: StreamId,

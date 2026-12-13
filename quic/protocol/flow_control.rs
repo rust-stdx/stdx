@@ -1,6 +1,6 @@
 //! Connection and stream flow control (RFC 9000 §4).
 
-use crate::proto::varint::MAX;
+use crate::protocol::varint::MAX;
 
 /// Outgoing flow-control credit.
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +132,92 @@ impl RecvControl {
     }
 }
 
+/// Incoming connection-level flow-control accounting.
+///
+/// Unlike [`RecvControl`], which tracks a single stream's highest offset, the
+/// connection limit is the sum of the highest offsets of every stream. Keeping
+/// this separate prevents a peer from receiving a full window on each of many
+/// streams while appearing to respect the connection window.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnRecvControl {
+    limit: u64,
+    window: u64,
+    received: u64,
+    consumed: u64,
+    update_pending: bool,
+}
+
+impl ConnRecvControl {
+    /// Creates a receiver with an initial limit and window.
+    pub fn new(limit: u64, window: u64) -> Self {
+        Self {
+            limit: limit.min(MAX),
+            window: window.max(1),
+            received: 0,
+            consumed: 0,
+            update_pending: false,
+        }
+    }
+
+    /// Returns the current advertised limit.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Returns the sum of the highest offsets received on all streams.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Returns the number of bytes consumed or discarded by the application.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Checks whether receiving `delta` additional bytes stays within the limit.
+    pub fn can_receive(&self, delta: u64) -> bool {
+        self.received.saturating_add(delta) <= self.limit
+    }
+
+    /// Records `delta` newly received bytes.
+    pub fn on_received(&mut self, delta: u64) {
+        self.received = self.received.saturating_add(delta);
+    }
+
+    /// Records bytes consumed or discarded by the application.
+    pub fn on_consumed(&mut self, bytes: u64) {
+        self.consumed = self.consumed.saturating_add(bytes);
+        if self.consumed.saturating_add(self.window / 2) >= self.limit {
+            self.update_pending = true;
+        }
+    }
+
+    /// Returns whether a MAX_DATA update should be sent.
+    pub fn update_pending(&self) -> bool {
+        self.update_pending
+    }
+
+    /// Builds the next advertised limit and clears the pending flag.
+    pub fn take_update(&mut self) -> Option<u64> {
+        if !self.update_pending {
+            return None;
+        }
+        self.update_pending = false;
+        let next = self.consumed.saturating_add(self.window).min(MAX);
+        if next > self.limit {
+            self.limit = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Forces a pending update (used after discarding buffered data).
+    pub fn force_update(&mut self) {
+        self.update_pending = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +244,32 @@ mod tests {
         let next = recv.take_update().unwrap();
         assert_eq!(next, 1600);
         assert!(!recv.update_pending());
+    }
+
+    #[test]
+    fn connection_receive_control_sums_every_stream() {
+        let mut recv = ConnRecvControl::new(100, 100);
+        assert!(recv.can_receive(60));
+        recv.on_received(60);
+        // A second stream must be charged against the same connection limit.
+        assert!(recv.can_receive(40));
+        assert!(!recv.can_receive(41));
+        recv.on_received(40);
+        assert_eq!(recv.received(), 100);
+        assert!(!recv.can_receive(1));
+    }
+
+    #[test]
+    fn connection_receive_control_credits_consumed_bytes() {
+        let mut recv = ConnRecvControl::new(100, 50);
+        recv.on_received(80);
+        assert!(!recv.update_pending());
+        // Consuming at least half the window schedules a larger limit.
+        recv.on_consumed(80);
+        assert!(recv.update_pending());
+        assert_eq!(recv.take_update(), Some(130));
+        assert!(!recv.update_pending());
+        // Nothing is pending until more data is consumed.
+        assert_eq!(recv.take_update(), None);
     }
 }

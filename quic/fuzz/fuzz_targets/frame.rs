@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use quic::proto::frame::FrameIter;
+use quic::protocol::frame::FrameIter;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 64 * 1024 {

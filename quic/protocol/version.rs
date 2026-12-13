@@ -1,6 +1,6 @@
 //! QUIC versions and long-header packet types (RFC 9000, RFC 9369).
 
-use crate::proto::packet::PacketType;
+use crate::protocol::packet::PacketType;
 
 /// QUIC version 1 (`0x00000001`).
 pub const VERSION_1: u32 = 0x0000_0001;

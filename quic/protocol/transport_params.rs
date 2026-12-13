@@ -5,7 +5,7 @@ use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use small_collections::SmallVec;
 
-use crate::proto::{
+use crate::protocol::{
     cid::{ConnectionId, MAX_CID_LEN},
     error::{TransportError, TransportErrorCode},
     varint::VarInt,
@@ -131,7 +131,7 @@ impl Default for TransportParameters {
 
 impl TransportParameters {
     /// Validates values and side-specific constraints.
-    pub fn validate(&self, side: crate::proto::Side) -> Result<(), TransportError> {
+    pub fn validate(&self, side: crate::protocol::Side) -> Result<(), TransportError> {
         if self.ack_delay_exponent > 20 {
             return Err(param_error("ack_delay_exponent exceeds 20"));
         }
@@ -156,7 +156,7 @@ impl TransportParameters {
         {
             return Err(param_error("max_datagram_frame_size is too large"));
         }
-        if side == crate::proto::Side::Client {
+        if side == crate::protocol::Side::Client {
             if self.original_destination_connection_id.is_some() {
                 return Err(param_error("client sent original_destination_connection_id"));
             }
@@ -490,10 +490,10 @@ mod tests {
             ack_delay_exponent: 21,
             ..Default::default()
         };
-        assert!(params.validate(crate::proto::Side::Client).is_err());
+        assert!(params.validate(crate::protocol::Side::Client).is_err());
         params.ack_delay_exponent = 3;
         params.active_connection_id_limit = 1;
-        assert!(params.validate(crate::proto::Side::Client).is_err());
+        assert!(params.validate(crate::protocol::Side::Client).is_err());
     }
 
     #[test]

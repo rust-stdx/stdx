@@ -13,7 +13,7 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use small_collections::SmallVec;
 
-use crate::proto::{
+use crate::protocol::{
     Side,
     ack::{AckToSend, SentPacket, SentPackets, StreamFrameMeta},
     assembler::Chunk,
@@ -23,7 +23,7 @@ use crate::proto::{
     crypto::{HandshakeData, Keys, Session},
     crypto_stream::{CryptoBufferError, CryptoStream},
     error::{ConnectionError, ReadError, TransportError, TransportErrorCode, WriteError},
-    flow_control::{RecvControl, SendControl},
+    flow_control::{ConnRecvControl, SendControl},
     frame::{self, Frame, FrameIter},
     loss::{LossState, RttEstimator},
     packet::{self, PacketHeader, PacketNumber, PacketType, SpaceId},
@@ -66,36 +66,36 @@ struct CloseState {
 #[derive(Debug)]
 struct SpaceState {
     keys: Option<Keys>,
-    ack: crate::proto::ack::AckState,
+    ack: crate::protocol::ack::AckState,
     sent: SentPackets,
     crypto_recv: CryptoStream,
     crypto_send: VecDeque<(u64, Bytes)>,
     crypto_in_flight: VecDeque<(u64, Bytes)>,
     crypto_next_offset: u64,
     crypto_acked: u64,
+    crypto_acked_extra: SmallVec<(u64, u64), 4>,
     next_pn: u64,
     largest_sent: Option<u64>,
     largest_acked: Option<u64>,
     pending_ping: bool,
-    pending_path_response: VecDeque<[u8; 8]>,
 }
 
 impl SpaceState {
-    fn new(crypto_buffer: usize) -> Self {
+    fn new(crypto_buffer: usize, crypto_chunks: usize) -> Self {
         Self {
             keys: None,
-            ack: crate::proto::ack::AckState::new(),
+            ack: crate::protocol::ack::AckState::new(),
             sent: SentPackets::new(64, 8192),
-            crypto_recv: CryptoStream::new(crypto_buffer),
+            crypto_recv: CryptoStream::with_chunks(crypto_buffer, crypto_chunks),
             crypto_send: VecDeque::new(),
             crypto_in_flight: VecDeque::new(),
             crypto_next_offset: 0,
             crypto_acked: 0,
+            crypto_acked_extra: SmallVec::new(),
             next_pn: 0,
             largest_sent: None,
             largest_acked: None,
             pending_ping: false,
-            pending_path_response: VecDeque::new(),
         }
     }
 }
@@ -145,7 +145,7 @@ struct PendingPathFrame {
 }
 
 struct PrevCrypto {
-    crypto: crate::proto::crypto::KeyPair<alloc::boxed::Box<dyn crate::proto::crypto::PacketKey>>,
+    crypto: crate::protocol::crypto::KeyPair<alloc::boxed::Box<dyn crate::protocol::crypto::PacketKey>>,
     /// The packet number that confirmed the key update, once observed.
     end_packet: Option<u64>,
 }
@@ -191,7 +191,7 @@ pub struct Connection {
     pending_max_streams_bidi: bool,
     pending_max_streams_uni: bool,
     conn_send: SendControl,
-    conn_recv: RecvControl,
+    conn_recv: ConnRecvControl,
     handshake_data: Option<HandshakeData>,
     handshake_data_ready: bool,
     handshake_confirmed: bool,
@@ -212,7 +212,11 @@ pub struct Connection {
     loss: [LossState; 3],
     cc: Box<dyn Controller>,
     idle_deadline: Option<Instant>,
+    /// Negotiated idle timeout (the minimum of the local and peer values).
+    idle_timeout: Option<Duration>,
     last_activity: Instant,
+    /// Last time an ack-eliciting packet was sent, used by keep-alives.
+    last_keep_alive: Instant,
     peer_reset_tokens: SmallVec<[u8; 16], 4>,
     pending_retire_cids: SmallVec<u64, 8>,
     local_cids: SmallVec<LocalCid, 8>,
@@ -223,18 +227,18 @@ pub struct Connection {
     candidate: Option<CandidatePath>,
     pending_path_frames: VecDeque<PendingPathFrame>,
     pending_migration: Option<SocketAddr>,
-    preferred_address: Option<crate::proto::transport_params::PreferredAddress>,
+    preferred_address: Option<crate::protocol::transport_params::PreferredAddress>,
     preferred_tried: bool,
     peer_disable_migration: bool,
     path_challenge_counter: u64,
+    path_challenge_seed: [u8; 16],
     retired_cid_watermark: u64,
     sent_since_key_update: u64,
     key_phase: bool,
-    next_crypto: Option<crate::proto::crypto::KeyPair<alloc::boxed::Box<dyn crate::proto::crypto::PacketKey>>>,
+    next_crypto: Option<crate::protocol::crypto::KeyPair<alloc::boxed::Box<dyn crate::protocol::crypto::PacketKey>>>,
     prev_crypto: Option<PrevCrypto>,
     key_update_size: u64,
     failed_decrypts: u64,
-    path_challenges: SmallVec<[u8; 8], 4>,
     retry_token: Option<Bytes>,
     deferred: [VecDeque<(Instant, Bytes)>; 3],
     send_buf: Vec<u8>,
@@ -262,9 +266,9 @@ impl Connection {
         remote: SocketAddr,
         server_name: &str,
         config: Arc<ClientConfig>,
-        endpoint_config: &crate::proto::config::EndpointConfig,
+        endpoint_config: &crate::protocol::config::EndpointConfig,
         rng: &mut dyn RandomSource,
-    ) -> Result<Self, crate::proto::crypto::ConnectError> {
+    ) -> Result<Self, crate::protocol::crypto::ConnectError> {
         let version = config.version;
         Self::new_client_with_version(now, remote, server_name, config, version, endpoint_config, rng)
     }
@@ -279,11 +283,14 @@ impl Connection {
         server_name: &str,
         config: Arc<ClientConfig>,
         version: Version,
-        endpoint_config: &crate::proto::config::EndpointConfig,
+        endpoint_config: &crate::protocol::config::EndpointConfig,
         rng: &mut dyn RandomSource,
-    ) -> Result<Self, crate::proto::crypto::ConnectError> {
+    ) -> Result<Self, crate::protocol::crypto::ConnectError> {
         let local_cid = random_cid(rng, endpoint_config.cid_len)?;
         let remote_cid = random_cid(rng, endpoint_config.cid_len)?;
+        let mut challenge_seed = [0u8; 16];
+        rng.fill(&mut challenge_seed)
+            .map_err(|_| crate::protocol::crypto::ConnectError::Tls("random source failed".into()))?;
         let local_params = local_params_for_client(&config.transport, &local_cid, version, &config.supported_versions);
         let params = local_params.encode();
         let session = config.tls.start_session(version.to_u32(), server_name, &params)?;
@@ -301,10 +308,11 @@ impl Connection {
             config.transport.clone(),
             local_params,
             &endpoint_config.supported_versions,
+            challenge_seed,
         );
         conn.spaces[SpaceId::Initial.index()].keys = Some(keys);
         conn.write_crypto()
-            .map_err(|error| crate::proto::crypto::ConnectError::Tls(error.to_string()))?;
+            .map_err(|error| crate::protocol::crypto::ConnectError::Tls(error.to_string()))?;
         Ok(conn)
     }
 
@@ -323,7 +331,7 @@ impl Connection {
         migration: bool,
         reset_token: [u8; 16],
         rng: &mut dyn RandomSource,
-    ) -> Self {
+    ) -> Result<Self, crate::protocol::crypto::ConnectError> {
         let mut local_params = local_params_for_server(
             &config,
             &local_cid,
@@ -334,6 +342,9 @@ impl Connection {
             reset_token,
         );
         let _ = &mut local_params;
+        let mut challenge_seed = [0u8; 16];
+        rng.fill(&mut challenge_seed)
+            .map_err(|_| crate::protocol::crypto::ConnectError::Tls("random source failed".into()))?;
         let mut conn = Self::new(
             now,
             Side::Server,
@@ -347,6 +358,7 @@ impl Connection {
             config,
             local_params,
             &[VERSION_1, VERSION_2],
+            challenge_seed,
         );
         if let Some(first) = conn.local_cids.first_mut() {
             first.reset_token = reset_token;
@@ -362,7 +374,7 @@ impl Connection {
                 });
             }
         }
-        conn
+        Ok(conn)
     }
 
     /// Pre-generates local connection IDs and reset tokens that can be issued
@@ -373,7 +385,7 @@ impl Connection {
             return;
         }
         for sequence in 1..=MAX_ACTIVE_PEER_CIDS as u64 {
-            let mut cid = [0u8; crate::proto::cid::MAX_CID_LEN];
+            let mut cid = [0u8; crate::protocol::cid::MAX_CID_LEN];
             let mut token = [0u8; 16];
             if rng.fill(&mut cid[..len]).is_err() || rng.fill(&mut token).is_err() {
                 break;
@@ -403,6 +415,7 @@ impl Connection {
         config: Arc<TransportConfig>,
         local_params: TransportParameters,
         supported_versions: &[u32],
+        challenge_seed: [u8; 16],
     ) -> Self {
         let max_datagram = u64::from(config.max_udp_payload_size.max(1200));
         let cc: Box<dyn Controller> = match config.congestion {
@@ -426,9 +439,9 @@ impl Connection {
             retry_scid,
             session,
             spaces: [
-                SpaceState::new(config.crypto_buffer_size),
-                SpaceState::new(config.crypto_buffer_size),
-                SpaceState::new(config.crypto_buffer_size),
+                SpaceState::new(config.crypto_buffer_size, config.crypto_buffer_chunks),
+                SpaceState::new(config.crypto_buffer_size, config.crypto_buffer_chunks),
+                SpaceState::new(config.crypto_buffer_size, config.crypto_buffer_chunks),
             ],
             highest_space: SpaceId::Initial,
             streams: HashMap::new(),
@@ -447,7 +460,7 @@ impl Connection {
             pending_max_streams_bidi: false,
             pending_max_streams_uni: false,
             conn_send: SendControl::new(0),
-            conn_recv: RecvControl::new(local_params.initial_max_data, config.receive_window),
+            conn_recv: ConnRecvControl::new(local_params.initial_max_data, config.receive_window),
             local_params,
             peer_params: None,
             handshake_data: None,
@@ -478,7 +491,9 @@ impl Connection {
             loss: [LossState::new(), LossState::new(), LossState::new()],
             cc,
             idle_deadline: idle,
+            idle_timeout: config.max_idle_timeout,
             last_activity: now,
+            last_keep_alive: now,
             peer_reset_tokens: SmallVec::new(),
             pending_retire_cids: SmallVec::new(),
             local_cids: SmallVec::new(),
@@ -493,6 +508,7 @@ impl Connection {
             preferred_tried: false,
             peer_disable_migration: false,
             path_challenge_counter: 0,
+            path_challenge_seed: challenge_seed,
             retired_cid_watermark: 0,
             sent_since_key_update: 0,
             key_phase: false,
@@ -500,7 +516,6 @@ impl Connection {
             prev_crypto: None,
             key_update_size: u64::MAX,
             failed_decrypts: 0,
-            path_challenges: SmallVec::new(),
             retry_token: None,
             deferred: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             send_buf: Vec::new(),
@@ -620,6 +635,11 @@ impl Connection {
         self.state
     }
 
+    /// Returns which side of the connection this endpoint implements.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
     /// Returns whether the handshake is confirmed.
     pub fn is_handshake_confirmed(&self) -> bool {
         self.handshake_confirmed
@@ -633,6 +653,17 @@ impl Connection {
     /// Returns whether the connection is closing, draining, or closed.
     pub fn is_closing(&self) -> bool {
         matches!(self.state, State::Closing | State::Draining | State::Closed)
+    }
+
+    /// Returns whether a locally initiated close has been transmitted, or the
+    /// connection no longer needs to send anything (draining or closed).
+    ///
+    /// The actor must keep running until this is true: anti-amplification or
+    /// congestion limits can otherwise prevent the `CONNECTION_CLOSE` from
+    /// ever reaching the peer.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn close_complete(&self) -> bool {
+        self.close_sent || matches!(self.state, State::Draining | State::Closed)
     }
 
     /// Returns the close reason, if the connection is closing or closed.
@@ -843,15 +874,15 @@ impl Connection {
     }
 
     /// Sends a datagram.
-    pub fn send_datagram(&mut self, data: Bytes) -> Result<(), crate::proto::error::SendDatagramError> {
+    pub fn send_datagram(&mut self, data: Bytes) -> Result<(), crate::protocol::error::SendDatagramError> {
         if self.datagram_max_peer == 0 {
-            return Err(crate::proto::error::SendDatagramError::UnsupportedByPeer);
+            return Err(crate::protocol::error::SendDatagramError::UnsupportedByPeer);
         }
         if data.len() > self.datagram_max_peer {
-            return Err(crate::proto::error::SendDatagramError::TooLarge);
+            return Err(crate::protocol::error::SendDatagramError::TooLarge);
         }
         if self.datagrams_send_bytes + data.len() > self.config.datagram_send_buffer_size {
-            return Err(crate::proto::error::SendDatagramError::Full);
+            return Err(crate::protocol::error::SendDatagramError::Full);
         }
         self.datagrams_send_bytes += data.len();
         self.datagrams_send.push_back(data);
@@ -885,9 +916,13 @@ impl Connection {
             if let Some(deadline) = self.spaces[index].ack.deadline() {
                 timeout = Some(timeout.map_or(deadline, |value| value.min(deadline)));
             }
-            let pto = self.rtt.pto(space, self.loss[index].pto_count);
-            if let Some(last) = self.loss[index].last_ack_eliciting {
-                let deadline = last + pto;
+            // Once a probe is pending, do not keep returning an expired PTO
+            // deadline: the probe may be blocked by the congestion window and
+            // the actor would otherwise spin until an ACK or the idle timeout.
+            if !self.loss[index].probe_required
+                && let Some(last) = self.loss[index].last_ack_eliciting
+            {
+                let deadline = last + self.rtt.pto(space, self.loss[index].pto_count);
                 timeout = Some(timeout.map_or(deadline, |value| value.min(deadline)));
             }
         }
@@ -900,6 +935,18 @@ impl Connection {
         }
         if let Some(candidate) = &self.candidate {
             let deadline = candidate.last_sent + Duration::from_millis(300);
+            timeout = Some(timeout.map_or(deadline, |value| value.min(deadline)));
+        }
+        if let Some(interval) = self.config.keep_alive_interval.filter(|value| !value.is_zero())
+            && self.state == State::Established
+            && self.spaces[SpaceId::Data.index()].keys.is_some()
+            && !self.spaces[SpaceId::Data.index()]
+                .sent
+                .iter()
+                .any(|packet| packet.ack_eliciting)
+        {
+            let base = self.last_activity.max(self.last_keep_alive);
+            let deadline = base + interval;
             timeout = Some(timeout.map_or(deadline, |value| value.min(deadline)));
         }
         timeout
@@ -933,6 +980,10 @@ impl Connection {
             if self.spaces[index].ack.should_ack(now) {
                 // The ACK is emitted by poll_transmit.
             }
+            if !self.spaces[index].sent.iter().any(|packet| packet.ack_eliciting) {
+                self.loss[index].last_ack_eliciting = None;
+                continue;
+            }
             let pto = self.rtt.pto(space, self.loss[index].pto_count);
             if let Some(last) = self.loss[index].last_ack_eliciting
                 && now.saturating_sub(last) >= pto
@@ -943,9 +994,22 @@ impl Connection {
                 self.spaces[index].pending_ping = true;
             }
         }
+        if let Some(interval) = self.config.keep_alive_interval.filter(|value| !value.is_zero())
+            && self.state == State::Established
+            && self.spaces[SpaceId::Data.index()].keys.is_some()
+            && !self.spaces[SpaceId::Data.index()]
+                .sent
+                .iter()
+                .any(|packet| packet.ack_eliciting)
+        {
+            let base = self.last_activity.max(self.last_keep_alive);
+            if now.saturating_sub(base) >= interval {
+                self.spaces[SpaceId::Data.index()].pending_ping = true;
+                self.last_keep_alive = now;
+            }
+        }
     }
 
-    /// Closes the connection.
     /// Aborts the handshake locally without sending a packet.
     ///
     /// The connection enters the draining state and [`Self::close_reason`]
@@ -964,6 +1028,16 @@ impl Connection {
         self.draining_until = Some(self.last_activity + Duration::from_secs(3));
     }
 
+    /// Closes the connection locally with a transport-level `NO_ERROR`.
+    ///
+    /// Unlike [`close`](Self::close), this is valid before the handshake is
+    /// confirmed: the close frame can be carried in the Initial or Handshake
+    /// packet number space instead of requiring 1-RTT keys.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn close_handshake(&mut self, reason: &'static str) {
+        self.close_internal(TransportErrorCode::NO_ERROR, reason, None, false);
+    }
+
     /// Closes the connection with an application error code.
     pub fn close(&mut self, code: u64, reason: &[u8]) {
         if self.close.is_some() {
@@ -977,6 +1051,9 @@ impl Connection {
             application: true,
         });
         self.state = State::Closing;
+        // Bound how long the actor retries an un-sendable close (for example
+        // while anti-amplification credit is exhausted).
+        self.draining_until = Some(self.last_activity + Duration::from_secs(3));
     }
 
     fn close_internal(
@@ -996,6 +1073,7 @@ impl Connection {
             application,
         });
         self.state = State::Closing;
+        self.draining_until = Some(self.last_activity + Duration::from_secs(3));
     }
 
     fn transport_error(&mut self, error: TransportError) {
@@ -1009,6 +1087,7 @@ impl Connection {
             application: false,
         });
         self.state = State::Closing;
+        self.draining_until = Some(self.last_activity + Duration::from_secs(3));
     }
 
     fn refresh_limits(&mut self) {
@@ -1075,17 +1154,17 @@ impl Connection {
     }
 }
 
-fn random_cid(rng: &mut dyn RandomSource, len: usize) -> Result<ConnectionId, crate::proto::crypto::ConnectError> {
-    if len > crate::proto::cid::MAX_CID_LEN {
-        return Err(crate::proto::crypto::ConnectError::InvalidServerName(
+fn random_cid(rng: &mut dyn RandomSource, len: usize) -> Result<ConnectionId, crate::protocol::crypto::ConnectError> {
+    if len > crate::protocol::cid::MAX_CID_LEN {
+        return Err(crate::protocol::crypto::ConnectError::InvalidServerName(
             "connection ID length".into(),
         ));
     }
-    let mut bytes = [0u8; crate::proto::cid::MAX_CID_LEN];
+    let mut bytes = [0u8; crate::protocol::cid::MAX_CID_LEN];
     let slice = &mut bytes[..len];
     rng.fill(slice)
-        .map_err(|_| crate::proto::crypto::ConnectError::Tls("random source failed".into()))?;
-    ConnectionId::new(slice).ok_or_else(|| crate::proto::crypto::ConnectError::Tls("invalid connection ID".into()))
+        .map_err(|_| crate::protocol::crypto::ConnectError::Tls("random source failed".into()))?;
+    ConnectionId::new(slice).ok_or_else(|| crate::protocol::crypto::ConnectError::Tls("invalid connection ID".into()))
 }
 
 fn sanitize_reason(reason: &[u8]) -> String {

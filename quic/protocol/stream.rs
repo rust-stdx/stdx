@@ -6,7 +6,7 @@ use core::ops::Range;
 use bytes::Bytes;
 use small_collections::SmallVec;
 
-use crate::proto::{
+use crate::protocol::{
     Side,
     assembler::{Assembler, AssemblerError, Chunk},
     error::ReadError,
@@ -294,7 +294,10 @@ impl SendStreamState {
         let offset = offset.max(self.base_offset);
         let credit = self.flow.available();
         let max = if retransmit {
-            max_len
+            // Retransmission must never append new data beyond what was
+            // already sent: the new tail must be charged to stream and
+            // connection flow control separately.
+            max_len.min(usize::try_from(self.next_offset.saturating_sub(offset)).unwrap_or(usize::MAX))
         } else {
             max_len.min(usize::try_from(credit).unwrap_or(usize::MAX))
         };
@@ -548,6 +551,9 @@ impl RecvStreamState {
         {
             return Err(StreamError::FinalSize);
         }
+        if final_size < self.assembler.end() {
+            return Err(StreamError::FinalSize);
+        }
         if final_size > self.flow.limit() {
             return Err(StreamError::FlowControl);
         }
@@ -650,6 +656,11 @@ impl RecvStreamState {
     /// Returns the read offset.
     pub fn read_offset(&self) -> u64 {
         self.assembler.read_offset()
+    }
+
+    /// Returns the highest stream offset accepted by flow control.
+    pub fn highest_received(&self) -> u64 {
+        self.flow.received()
     }
 
     /// Clears buffered data.

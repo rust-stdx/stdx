@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quic::proto::transport_params::TransportParameters;
+use quic::protocol::transport_params::TransportParameters;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 64 * 1024 {

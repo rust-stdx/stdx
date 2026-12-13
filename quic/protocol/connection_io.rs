@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 
 use super::*;
-use crate::proto::varint::VarInt;
+use crate::protocol::varint::VarInt;
 
 /// Rotate keys this many packets before the AEAD confidentiality limit.
 const KEY_UPDATE_MARGIN: u64 = 32;
@@ -38,8 +38,6 @@ impl Connection {
         if self.is_closed() {
             return;
         }
-        self.last_activity = now;
-        self.refresh_idle_deadline();
         if remote != self.remote {
             if self
                 .candidate
@@ -53,7 +51,9 @@ impl Connection {
                 && self.handshake_confirmed
                 && self.candidate.is_none()
             {
-                self.start_server_path_validation(now, remote, datagram.len());
+                // Defer starting path validation until a packet from this
+                // address authenticates. Starting it here would let a spoofer
+                // trigger PATH_CHALLENGEs to arbitrary addresses with garbage.
             } else {
                 return;
             }
@@ -79,6 +79,7 @@ impl Connection {
                 return;
             }
         }
+        let datagram_len = datagram.len();
         let mut rest = datagram;
         while !rest.is_empty() {
             let Ok((header, consumed)) =
@@ -86,6 +87,11 @@ impl Connection {
             else {
                 break;
             };
+            if self.side == Side::Server && header.is_initial() && datagram_len < 1200 {
+                // Servers MUST discard Initial datagrams smaller than 1200
+                // bytes (RFC 9000 §14.1).
+                break;
+            }
             let packet = rest.split_to(consumed);
             match header {
                 PacketHeader::VersionNegotiate {
@@ -104,7 +110,7 @@ impl Connection {
                 | PacketHeader::Short {
                     ..
                 } => {
-                    if let Err(error) = self.process_packet(now, remote, &header, packet) {
+                    if let Err(error) = self.process_packet(now, remote, &header, packet, consumed) {
                         self.transport_error(error);
                         return;
                     }
@@ -122,6 +128,7 @@ impl Connection {
         from: SocketAddr,
         header: &PacketHeader,
         packet: BytesMut,
+        received: usize,
     ) -> Result<(), TransportError> {
         if header.is_0rtt() {
             // 0-RTT is deliberately unsupported.
@@ -168,12 +175,10 @@ impl Connection {
 
         let first = buf[0];
         let mask = if header.is_short() { 0x18 } else { 0x0c };
-        if first & mask != 0 {
-            return Err(TransportError::new(
-                TransportErrorCode::PROTOCOL_VIOLATION,
-                alloc::format!("reserved bits are non-zero: {first:#x} side {:?}", self.side),
-            ));
-        }
+        // Header protection is an unauthenticated XOR. Defer the connection
+        // error until AEAD succeeds; otherwise any on-path attacker who knows
+        // the connection ID can close the connection with a random packet.
+        let reserved_bits_set = first & mask != 0;
         let is_short = header.is_short();
         let pn_len = packet::packet_number_length(first);
         let Some(pn_truncated) = packet::PacketNumber::decode(&buf[pn_offset..], pn_len) else {
@@ -181,9 +186,10 @@ impl Connection {
         };
         let largest = self.spaces[index].ack.largest_received().unwrap_or(0);
         let pn = pn_truncated.expand(largest);
-        if pn >= crate::proto::varint::MAX {
-            return Err(protocol("packet number exceeds 2^62-1"));
-        }
+        // The packet number is not authenticated yet. Remember the violation
+        // and only fail the connection once AEAD has proven the header was
+        // sent by the peer.
+        let pn_out_of_range = pn > crate::protocol::varint::MAX;
         let header_len = pn_offset + pn_len;
 
         let packet_key_phase = is_short && first & 0x04 != 0;
@@ -205,7 +211,7 @@ impl Connection {
 
         let (plaintext_len, integrity_limit) = {
             let keys = self.spaces[index].keys.as_ref().expect("checked above");
-            let key: &dyn crate::proto::crypto::PacketKey = match key_choice {
+            let key: &dyn crate::protocol::crypto::PacketKey = match key_choice {
                 KeyChoice::Current => keys.packet.remote.as_ref(),
                 KeyChoice::Previous => self.prev_crypto.as_ref().expect("checked").crypto.remote.as_ref(),
                 KeyChoice::Next => self.next_crypto.as_ref().expect("checked").remote.as_ref(),
@@ -218,10 +224,7 @@ impl Connection {
             (key.decrypt(pn, aad, payload), key.integrity_limit())
         };
         let plaintext_len = match plaintext_len {
-            Ok(len) => {
-                self.failed_decrypts = 0;
-                len
-            }
+            Ok(len) => len,
             Err(_) => {
                 self.failed_decrypts = self.failed_decrypts.saturating_add(1);
                 if self.failed_decrypts >= integrity_limit.max(1) {
@@ -234,6 +237,33 @@ impl Connection {
             }
         };
         buf.truncate(header_len + plaintext_len);
+        if reserved_bits_set {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                alloc::format!("reserved bits are non-zero: {first:#x} side {:?}", self.side),
+            ));
+        }
+        if pn_out_of_range {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "packet number exceeds 2^62-1",
+            ));
+        }
+        // Only a successfully authenticated packet restarts the idle timer
+        // (RFC 9000 §10.1). Restarting on unauthenticated datagrams lets a
+        // spoofer keep dead state alive forever.
+        self.last_activity = now;
+        self.refresh_idle_deadline();
+        if self.side == Side::Server
+            && from != self.remote
+            && self.candidate.is_none()
+            && self.config.enable_migration
+            && self.handshake_confirmed
+        {
+            // Only an authenticated packet can trigger validation of a new
+            // path. This prevents reflection from spoofed source addresses.
+            self.start_server_path_validation(now, from, received);
+        }
         if self.spaces[index].ack.contains_pn(pn) {
             return Ok(());
         }
@@ -291,6 +321,21 @@ impl Connection {
         space: SpaceId,
         frame: Frame,
     ) -> Result<(), TransportError> {
+        if let Some(frame_type) = frame.frame_type() {
+            let allowed = match space {
+                SpaceId::Initial | SpaceId::Handshake => {
+                    matches!(frame_type, 0x00 | 0x01 | 0x02 | 0x03 | 0x06 | 0x1c | 0x1d)
+                }
+                SpaceId::Data => true,
+            };
+            if !allowed {
+                return Err(TransportError::new(
+                    TransportErrorCode::PROTOCOL_VIOLATION,
+                    "frame is not permitted in this packet number space",
+                )
+                .with_frame(frame_type));
+            }
+        }
         let index = space.index();
         match frame {
             Frame::Padding => {}
@@ -376,7 +421,7 @@ impl Connection {
                 sequence,
             } => self.on_retire_connection_id(sequence)?,
             Frame::PathChallenge(data) => {
-                if self.pending_path_frames.len() >= 8 {
+                if self.pending_path_frames.len() >= self.config.max_path_challenges.max(1) {
                     return Err(transport(TransportErrorCode::PROTOCOL_VIOLATION, "too many PATH_CHALLENGEs"));
                 }
                 self.pending_path_frames.push_back(PendingPathFrame {
@@ -386,7 +431,7 @@ impl Connection {
                 });
             }
             Frame::PathResponse(data) => {
-                self.on_path_response(now, data);
+                self.on_path_response(now, from, data);
             }
             Frame::ConnectionClose {
                 error_code,
@@ -561,6 +606,7 @@ impl Connection {
             (_, Some(b)) if b != 0 => Some(Duration::from_millis(b)),
             _ => None,
         };
+        self.idle_timeout = idle;
         self.idle_deadline = idle.map(|timeout| self.last_activity + timeout);
         self.peer_params = Some(params);
         self.maybe_issue_local_cids();
@@ -602,7 +648,11 @@ impl Connection {
         Ok(())
     }
 
-    fn install_keys(&mut self, space: SpaceId, change: crate::proto::crypto::KeyChange) -> Result<(), TransportError> {
+    fn install_keys(
+        &mut self,
+        space: SpaceId,
+        change: crate::protocol::crypto::KeyChange,
+    ) -> Result<(), TransportError> {
         let next = match space {
             SpaceId::Initial => SpaceId::Handshake,
             SpaceId::Handshake => SpaceId::Data,
@@ -669,10 +719,13 @@ impl Connection {
         });
         self.key_phase = !self.key_phase;
         self.sent_since_key_update = 0;
+        // The AEAD integrity limit is per key, so a new key phase starts with
+        // a fresh failure budget (RFC 9001 §6.6).
+        self.failed_decrypts = 0;
         self.derive_next_keys();
     }
 
-    fn on_ack(&mut self, now: Instant, space: SpaceId, ack: crate::proto::frame::Ack) -> Result<(), TransportError> {
+    fn on_ack(&mut self, now: Instant, space: SpaceId, ack: crate::protocol::frame::Ack) -> Result<(), TransportError> {
         let index = space.index();
         let Some(largest_sent) = self.spaces[index].largest_sent else {
             return Err(protocol("ACK received before any packet was sent"));
@@ -684,37 +737,37 @@ impl Connection {
         self.spaces[index].largest_acked = Some(largest_acked);
         let ack_delay = Duration::from_micros(ack.delay.saturating_mul(1u64 << self.config.ack_delay_exponent.min(20)));
         let mut largest_newly_acked = None;
-        for range in ack.ranges.iter().rev() {
-            let start = (*range.start()).max(self.spaces[index].sent.base());
-            let end = (*range.end()).min(largest_sent);
-            if start > end {
+        let mut acked_pns: SmallVec<u64, 64> = SmallVec::new();
+        for packet in self.spaces[index].sent.iter() {
+            if ack.ranges.iter().any(|range| range.contains(&packet.pn)) {
+                acked_pns.push(packet.pn);
+            }
+        }
+        acked_pns.sort_unstable();
+        for pn in acked_pns {
+            let Some(packet) = self.spaces[index].sent.remove(pn) else {
                 continue;
+            };
+            if packet.ack_eliciting
+                && largest_newly_acked
+                    .as_ref()
+                    .is_none_or(|largest: &SentPacket| packet.pn > largest.pn)
+            {
+                largest_newly_acked = Some(packet.clone());
             }
-            if end.saturating_sub(start) > 1_000_000 {
-                return Err(protocol("ACK range is implausibly large"));
+            for meta in &packet.stream_frames {
+                if let Some(stream) = self.streams.get_mut(&meta.stream_id)
+                    && let Some(send) = stream.send.as_mut()
+                {
+                    send.on_ack(meta.offset, meta.len, meta.fin);
+                }
             }
-            for pn in start..=end {
-                let Some(packet) = self.spaces[index].sent.remove(pn) else {
-                    continue;
-                };
-                if packet.ack_eliciting {
-                    largest_newly_acked = Some(packet.clone());
-                }
-                for meta in &packet.stream_frames {
-                    if let Some(stream) = self.streams.get_mut(&meta.stream_id)
-                        && let Some(send) = stream.send.as_mut()
-                    {
-                        send.on_ack(meta.offset, meta.len, meta.fin);
-                    }
-                }
-                if let Some((offset, len)) = packet.crypto_offset {
-                    let end_offset = offset.saturating_add(len);
-                    self.spaces[index].crypto_acked = self.spaces[index].crypto_acked.max(end_offset);
-                }
-                if packet.in_flight {
-                    self.cc
-                        .on_packet_acked(packet.size as u64, self.rtt.smoothed(), largest_sent);
-                }
+            if let Some((offset, len)) = packet.crypto_offset {
+                self.advance_crypto_acked(index, offset, offset.saturating_add(len));
+            }
+            if packet.in_flight {
+                self.cc
+                    .on_packet_acked(packet.size as u64, self.rtt.smoothed(), largest_sent);
             }
         }
         if let Some(packet) = largest_newly_acked {
@@ -726,7 +779,40 @@ impl Connection {
         self.loss[index].probe_required = false;
         self.detect_lost(now, space, largest_acked);
         self.cleanup_crypto(space);
+        if !self.spaces[index].sent.iter().any(|packet| packet.ack_eliciting) {
+            self.loss[index].last_ack_eliciting = None;
+        }
         Ok(())
+    }
+
+    /// Advances the contiguous CRYPTO ACK offset. A later packet can be
+    /// acknowledged before an earlier one is; only advancing on contiguity
+    /// prevents `cleanup_crypto` from forgetting CRYPTO data that may still be
+    /// lost and need retransmission.
+    fn advance_crypto_acked(&mut self, index: usize, start: u64, end: u64) {
+        let space = &mut self.spaces[index];
+        if start <= space.crypto_acked {
+            space.crypto_acked = space.crypto_acked.max(end);
+        } else {
+            space.crypto_acked_extra.push((start, end));
+        }
+        loop {
+            let mut merged = false;
+            let mut position = 0;
+            while position < space.crypto_acked_extra.len() {
+                let (range_start, range_end) = space.crypto_acked_extra[position];
+                if range_start <= space.crypto_acked {
+                    space.crypto_acked = space.crypto_acked.max(range_end);
+                    space.crypto_acked_extra.remove(position);
+                    merged = true;
+                } else {
+                    position += 1;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
     }
 
     fn cleanup_crypto(&mut self, space: SpaceId) {
@@ -739,8 +825,13 @@ impl Connection {
 
     fn detect_lost(&mut self, now: Instant, space: SpaceId, largest_acked: u64) {
         let index = space.index();
-        let lost =
-            crate::proto::loss::detect_lost(now, &self.spaces[index].sent, space, largest_acked, self.rtt.loss_delay());
+        let lost = crate::protocol::loss::detect_lost(
+            now,
+            &self.spaces[index].sent,
+            space,
+            largest_acked,
+            self.rtt.loss_delay(),
+        );
         for pn in lost {
             let Some(packet) = self.spaces[index].sent.remove(pn) else {
                 continue;
@@ -832,7 +923,9 @@ impl Connection {
                 self.spaces[index].crypto_next_offset = self.spaces[index].crypto_next_offset.min(lost_offset);
             }
             if packet.in_flight {
-                self.cc.on_packet_lost(packet.size as u64, pn);
+                // A PTO is not a congestion signal: drop the packet from the
+                // in-flight count without reducing the congestion window.
+                self.cc.on_packet_discarded(packet.size as u64);
             }
         }
     }
@@ -846,25 +939,27 @@ impl Connection {
             return Err(transport(TransportErrorCode::STREAM_STATE_ERROR, "STREAM on send-only stream"));
         };
         let end = offset.saturating_add(data.len() as u64);
-        if end > crate::proto::varint::MAX {
+        if end > crate::protocol::varint::MAX {
             return Err(transport(TransportErrorCode::FRAME_ENCODING_ERROR, "stream offset overflow"));
         }
-        if !self.conn_recv.can_receive(end) {
+        let previous = recv.highest_received();
+        let delta = end.saturating_sub(previous);
+        if !self.conn_recv.can_receive(delta) {
             return Err(transport(
                 TransportErrorCode::FLOW_CONTROL_ERROR,
                 "connection flow control exceeded",
             ));
         }
         recv.on_stream(offset, data, fin).map_err(|error| match error {
-            crate::proto::stream::StreamError::FlowControl => {
+            crate::protocol::stream::StreamError::FlowControl => {
                 transport(TransportErrorCode::FLOW_CONTROL_ERROR, "stream flow control exceeded")
             }
-            crate::proto::stream::StreamError::FinalSize => {
+            crate::protocol::stream::StreamError::FinalSize => {
                 transport(TransportErrorCode::FINAL_SIZE_ERROR, "final size changed")
             }
             _ => transport(TransportErrorCode::FRAME_ENCODING_ERROR, "invalid STREAM frame"),
         })?;
-        self.conn_recv.on_received(end);
+        self.conn_recv.on_received(delta);
         Ok(())
     }
 
@@ -879,16 +974,35 @@ impl Connection {
                 "RESET_STREAM on send-only stream",
             ));
         };
+        let was_reset = recv.is_reset();
+        let previous = recv.highest_received();
+        let delta = final_size.saturating_sub(previous);
+        if !self.conn_recv.can_receive(delta) {
+            return Err(transport(
+                TransportErrorCode::FLOW_CONTROL_ERROR,
+                "connection flow control exceeded",
+            ));
+        }
+        let read_offset = recv.read_offset();
         let result = recv.on_reset(code, final_size);
         result.map_err(|error| match error {
-            crate::proto::stream::StreamError::FlowControl => {
+            crate::protocol::stream::StreamError::FlowControl => {
                 transport(TransportErrorCode::FLOW_CONTROL_ERROR, "RESET_STREAM flow control")
             }
-            crate::proto::stream::StreamError::FinalSize => {
+            crate::protocol::stream::StreamError::FinalSize => {
                 transport(TransportErrorCode::FINAL_SIZE_ERROR, "RESET_STREAM final size")
             }
             _ => transport(TransportErrorCode::PROTOCOL_VIOLATION, "invalid RESET_STREAM"),
-        })
+        })?;
+        self.conn_recv.on_received(delta);
+        if !was_reset {
+            // The application will never read data buffered on a reset stream.
+            // Credit the discarded bytes so the connection window does not
+            // shrink permanently after a series of resets.
+            let unread = final_size.saturating_sub(read_offset);
+            self.conn_recv.on_consumed(unread);
+        }
+        Ok(())
     }
 
     fn create_remote_stream(&mut self, stream_id: u64) -> Result<(), TransportError> {
@@ -1068,6 +1182,7 @@ impl Connection {
         }
         let PacketHeader::Retry {
             version,
+            dst_cid,
             src_cid,
             token,
             ..
@@ -1075,7 +1190,12 @@ impl Connection {
         else {
             return;
         };
-        if *version != self.version {
+        if *version != self.version || *dst_cid != self.local_cid {
+            return;
+        }
+        if self.spaces[SpaceId::Initial.index()].ack.largest_received().is_some() {
+            // A Retry must be discarded after any Initial packet from the
+            // server has been processed (RFC 9000 §17.2.5.2).
             return;
         }
         let Some(original) = self.original_dcid.as_ref() else {
@@ -1105,6 +1225,7 @@ impl Connection {
         self.spaces[SpaceId::Initial.index()].crypto_in_flight.clear();
         self.spaces[SpaceId::Initial.index()].crypto_next_offset = 0;
         self.spaces[SpaceId::Initial.index()].crypto_acked = 0;
+        self.spaces[SpaceId::Initial.index()].crypto_acked_extra.clear();
         self.spaces[SpaceId::Initial.index()].ack = Default::default();
         if let Some(hello) = self.client_hello.clone() {
             self.spaces[SpaceId::Initial.index()].crypto_next_offset = hello.len() as u64;
@@ -1120,6 +1241,9 @@ impl Connection {
         // datagram path while keeping challenges distinct.
         self.path_challenge_counter = self.path_challenge_counter.wrapping_add(1);
         let mut seed = now.to_micros() ^ self.path_challenge_counter.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for (index, byte) in self.path_challenge_seed.iter().enumerate() {
+            seed ^= u64::from(*byte) << ((index & 7) * 8);
+        }
         for (index, byte) in self.local_cid.as_bytes().iter().take(8).enumerate() {
             seed ^= u64::from(*byte) << (index * 8);
         }
@@ -1195,10 +1319,16 @@ impl Connection {
         }
     }
 
-    fn on_path_response(&mut self, now: Instant, data: [u8; 8]) {
+    fn on_path_response(&mut self, now: Instant, from: SocketAddr, data: [u8; 8]) {
         let Some(candidate) = self.candidate.as_ref() else {
             return;
         };
+        // The response must arrive on the path being validated. Accepting a
+        // response from the old path would let a peer redirect traffic to an
+        // address it never validated.
+        if candidate.remote != from {
+            return;
+        }
         if candidate.challenge != data {
             return;
         }
@@ -1237,7 +1367,6 @@ impl Connection {
             CongestionAlgorithm::Cubic => Box::new(Cubic::new(u64::from(self.config.max_udp_payload_size))),
             CongestionAlgorithm::FixedWindow => Box::new(FixedWindow::new(u64::from(self.config.max_udp_payload_size))),
         };
-        self.path_challenges.clear();
     }
 
     fn prepare_path_frames(&mut self, now: Instant) {
@@ -1312,13 +1441,11 @@ impl Connection {
     }
 
     fn refresh_idle_deadline(&mut self) {
-        if let Some(timeout) = self.config.max_idle_timeout {
-            self.idle_deadline = Some(self.last_activity + timeout);
-        }
+        self.idle_deadline = self.idle_timeout.map(|timeout| self.last_activity + timeout);
     }
 
     /// Installs Initial keys before processing the first client packet.
-    pub fn install_initial_keys(&mut self, keys: crate::proto::crypto::Keys) {
+    pub fn install_initial_keys(&mut self, keys: crate::protocol::crypto::Keys) {
         self.spaces[SpaceId::Initial.index()].keys = Some(keys);
     }
 }
@@ -1400,6 +1527,9 @@ impl Connection {
         self.spaces[index].keys.as_ref()?;
         let tag_len = self.spaces[index].keys.as_ref()?.packet.local.tag_len();
         let pn = self.spaces[index].next_pn;
+        if !self.spaces[index].sent.can_insert(pn) {
+            return None;
+        }
         let largest_acked = self.spaces[index].largest_acked.unwrap_or(0);
         let pn_enc = PacketNumber::new(pn, largest_acked);
         let pn_len = pn_enc.len();
@@ -1439,7 +1569,13 @@ impl Connection {
             out.resize(target - tag_len, 0);
         }
         let total_len = out.len() + tag_len;
-        if total_len > buf.len() || total_len > usize::from(self.config.max_udp_payload_size.max(1200)) {
+        // PATH_RESPONSE is not ack-eliciting and therefore not in flight; it
+        // must not be blocked by the congestion window (RFC 9000 Table 3).
+        let ack_eliciting = frame.kind == PathFrameKind::Challenge;
+        if total_len > buf.len()
+            || total_len > usize::from(self.config.max_udp_payload_size.max(1200))
+            || (ack_eliciting && !self.cc.can_send(total_len as u64))
+        {
             return None;
         }
         let (tag, hp) = {
@@ -1455,12 +1591,14 @@ impl Connection {
             return None;
         }
         buf[..total_len].copy_from_slice(out);
+        // A lost PATH_RESPONSE is recovered by the peer retransmitting its
+        // challenge.
         let sent = SentPacket {
             pn,
             time_sent: now,
             size: total_len,
-            ack_eliciting: true,
-            in_flight: true,
+            ack_eliciting,
+            in_flight: ack_eliciting,
             space: SpaceId::Data,
             stream_frames: SmallVec::new(),
             reset_streams: SmallVec::new(),
@@ -1472,8 +1610,10 @@ impl Connection {
         self.spaces[index].sent.insert(sent);
         self.spaces[index].next_pn = pn.saturating_add(1);
         self.spaces[index].largest_sent = Some(pn);
-        self.loss[index].on_packet_sent(now, true);
-        self.cc.on_packet_sent(total_len as u64);
+        self.loss[index].on_packet_sent(now, ack_eliciting);
+        if ack_eliciting {
+            self.cc.on_packet_sent(total_len as u64);
+        }
         self.sent_since_key_update = self.sent_since_key_update.saturating_add(1);
         if let Some(candidate) = self.candidate.as_mut().filter(|c| c.remote == frame.destination) {
             candidate.anti_amp.on_sent(total_len);
@@ -1511,9 +1651,6 @@ impl Connection {
             return true;
         }
         if self.loss[index].probe_required || self.spaces[index].pending_ping {
-            return true;
-        }
-        if !self.spaces[index].pending_path_response.is_empty() {
             return true;
         }
         if space != SpaceId::Data {
@@ -1565,7 +1702,18 @@ impl Connection {
         }
         let index = space.index();
         let tag_len = self.spaces[index].keys.as_ref()?.packet.local.tag_len();
+        let peer_max = self
+            .peer_params
+            .as_ref()
+            .map(|params| params.effective_max_udp_payload_size())
+            .unwrap_or(usize::from(self.config.max_udp_payload_size.max(1200)));
+        let send_max = (self.config.max_udp_payload_size as usize)
+            .min(peer_max)
+            .clamp(1200, (1 << 14) - 1);
         let pn = self.spaces[index].next_pn;
+        if !self.spaces[index].sent.can_insert(pn) {
+            return None;
+        }
         let largest_acked = self.spaces[index].largest_acked.unwrap_or(0);
         let pn_enc = PacketNumber::new(pn, largest_acked);
         let pn_len = pn_enc.len();
@@ -1607,15 +1755,33 @@ impl Connection {
         }
 
         let payload_start = out.len();
-        let payload_cap = (self.config.max_udp_payload_size as usize).saturating_sub(header_len + 16);
+        // Anti-amplification: until the peer address is validated, never send
+        // more than three times the bytes received on this path. This cap must
+        // include the header and AEAD tag, not just the frame payload.
+        let wire_limit = usize::try_from(self.anti_amp.allowance()).unwrap_or(usize::MAX);
+        let max_wire = send_max.min(wire_limit);
+        let cwnd_available = self.cc.cwnd().saturating_sub(self.cc.bytes_in_flight());
+        let cwnd_payload = usize::try_from(cwnd_available)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(header_len + tag_len);
+        let wire_payload_cap = max_wire.saturating_sub(header_len + tag_len);
+        // ACK-only packets are not in flight and must bypass congestion
+        // control; otherwise a full window could prevent the ACK that frees
+        // the peer's window and deadlock both directions. When the window has
+        // room, data is still capped by it.
+        let congestion_blocked = cwnd_payload == 0;
+        let payload_cap = if congestion_blocked {
+            wire_payload_cap
+        } else {
+            wire_payload_cap.min(cwnd_payload)
+        };
         let remaining = |used: usize| payload_cap.saturating_sub(used);
         let mut stream_frames: SmallVec<StreamFrameMeta, 2> = SmallVec::new();
         let mut reset_streams: SmallVec<u64, 2> = SmallVec::new();
         let mut stop_sending: SmallVec<u64, 2> = SmallVec::new();
         let mut crypto_offset: Option<(u64, u64)> = None;
         let mut control = false;
-        let mut path_response = false;
-        let mut ack_only = true;
+        let mut ack_eliciting = false;
         let mut close_frame = false;
 
         if let Some(close) = self.close.clone()
@@ -1626,62 +1792,52 @@ impl Connection {
             } else {
                 frame::encode_connection_close(out, close.code, close.frame_type, &close.reason);
             }
-            self.close_sent = true;
+            // Mark the close as sent only after the whole packet is built. A
+            // later anti-amplification/congestion failure must leave it
+            // pending so the actor retries instead of exiting without sending.
             close_frame = true;
-            ack_only = false;
         }
 
         if let Some(ack) = self.spaces[index].ack.take_ack(now, self.config.ack_delay_exponent) {
             encode_ack(out, &ack);
-            ack_only = false;
         }
 
-        loop {
-            let Some((offset, data)) = self.spaces[index].crypto_send.front().cloned() else {
-                break;
-            };
-            let available = remaining(out.len());
-            if available < 4 {
-                break;
+        if !congestion_blocked {
+            loop {
+                let Some((offset, data)) = self.spaces[index].crypto_send.front().cloned() else {
+                    break;
+                };
+                let available = remaining(out.len());
+                if available < 4 {
+                    break;
+                }
+                let header = 1 + VarInt::size_of(offset) + VarInt::size_of(data.len() as u64);
+                if header + 1 > available {
+                    break;
+                }
+                let take = data.len().min(available.saturating_sub(header));
+                if take == 0 {
+                    break;
+                }
+                frame::encode_crypto(out, offset, &data[..take]);
+                match &mut crypto_offset {
+                    Some((_, len)) => *len = len.saturating_add(take as u64),
+                    None => crypto_offset = Some((offset, take as u64)),
+                }
+                control = true;
+                ack_eliciting = true;
+                if take == data.len() {
+                    self.spaces[index].crypto_send.pop_front();
+                } else {
+                    self.spaces[index].crypto_send[0] = (offset + take as u64, data.slice(take..));
+                }
+                self.spaces[index]
+                    .crypto_in_flight
+                    .push_back((offset, data.slice(..take)));
             }
-            let header = 1 + VarInt::size_of(offset) + VarInt::size_of(data.len() as u64);
-            if header + 1 > available {
-                break;
-            }
-            let take = data.len().min(available.saturating_sub(header));
-            if take == 0 {
-                break;
-            }
-            frame::encode_crypto(out, offset, &data[..take]);
-            match &mut crypto_offset {
-                Some((_, len)) => *len = len.saturating_add(take as u64),
-                None => crypto_offset = Some((offset, take as u64)),
-            }
-            control = true;
-            ack_only = false;
-            if take == data.len() {
-                self.spaces[index].crypto_send.pop_front();
-            } else {
-                self.spaces[index].crypto_send[0] = (offset + take as u64, data.slice(take..));
-            }
-            self.spaces[index]
-                .crypto_in_flight
-                .push_back((offset, data.slice(..take)));
         }
 
-        while let Some(data) = self.spaces[index].pending_path_response.pop_front() {
-            if remaining(out.len()) < 9 {
-                self.spaces[index].pending_path_response.push_front(data);
-                break;
-            }
-            VarInt::from_u64_saturating(0x1b).encode(out);
-            out.extend_from_slice(&data);
-            path_response = true;
-            control = true;
-            ack_only = false;
-        }
-
-        if space == SpaceId::Data {
+        if space == SpaceId::Data && !congestion_blocked {
             if self.side == Side::Server
                 && !self.handshake_done_sent
                 && self.handshake_confirmed
@@ -1690,7 +1846,7 @@ impl Connection {
                 VarInt::from_u64_saturating(0x1e).encode(out);
                 self.handshake_done_sent = true;
                 control = true;
-                ack_only = false;
+                ack_eliciting = true;
             }
 
             if self.pending_max_streams_bidi && remaining(out.len()) >= 9 {
@@ -1698,14 +1854,14 @@ impl Connection {
                 VarInt::from_u64_saturating(self.local_max_bidi).encode(out);
                 self.pending_max_streams_bidi = false;
                 control = true;
-                ack_only = false;
+                ack_eliciting = true;
             }
             if self.pending_max_streams_uni && remaining(out.len()) >= 9 {
                 VarInt::from_u64_saturating(0x13).encode(out);
                 VarInt::from_u64_saturating(self.local_max_uni).encode(out);
                 self.pending_max_streams_uni = false;
                 control = true;
-                ack_only = false;
+                ack_eliciting = true;
             }
 
             while let Some(sequence) = self.pending_new_cids.front().copied() {
@@ -1725,7 +1881,7 @@ impl Connection {
                 out.extend_from_slice(&cid.reset_token);
                 self.pending_new_cids.pop_front();
                 control = true;
-                ack_only = false;
+                ack_eliciting = true;
             }
             while let Some(sequence) = self.pending_retire_cids.first().copied() {
                 if remaining(out.len()) < 1 + VarInt::size_of(sequence) {
@@ -1735,7 +1891,7 @@ impl Connection {
                 VarInt::from_u64_saturating(sequence).encode(out);
                 self.pending_retire_cids.remove(0);
                 control = true;
-                ack_only = false;
+                ack_eliciting = true;
             }
 
             if let Some(limit) = self.conn_recv.take_update() {
@@ -1745,7 +1901,7 @@ impl Connection {
                     VarInt::from_u64_saturating(0x10).encode(out);
                     VarInt::from_u64_saturating(limit).encode(out);
                     control = true;
-                    ack_only = false;
+                    ack_eliciting = true;
                 }
             }
 
@@ -1762,7 +1918,7 @@ impl Connection {
                     VarInt::from_u64_saturating(stream.id.into_inner()).encode(out);
                     VarInt::from_u64_saturating(limit).encode(out);
                     control = true;
-                    ack_only = false;
+                    ack_eliciting = true;
                 }
             }
 
@@ -1776,7 +1932,7 @@ impl Connection {
                     self.datagrams_send_bytes = self.datagrams_send_bytes.saturating_sub(data.len());
                     frame::encode_datagram(out, &data);
                     control = true;
-                    ack_only = false;
+                    ack_eliciting = true;
                     if remaining(out.len()) < 2 {
                         break;
                     }
@@ -1795,6 +1951,7 @@ impl Connection {
                         if max == 0 {
                             break;
                         }
+                        let previous_next = send.next_offset();
                         let Some((offset, data, fin)) = send.poll_send(max) else {
                             break;
                         };
@@ -1803,14 +1960,17 @@ impl Connection {
                         }
                         let len: usize = data.iter().map(Bytes::len).sum();
                         frame::encode_stream_parts(out, stream.id.into_inner(), offset, &data, fin);
-                        self.conn_send.on_sent(len as u64);
+                        let newly_sent = (offset.saturating_add(len as u64)).saturating_sub(previous_next);
+                        if newly_sent > 0 {
+                            self.conn_send.on_sent(newly_sent);
+                        }
                         stream_frames.push(StreamFrameMeta {
                             stream_id: stream.id.into_inner(),
                             offset,
                             len: len as u64,
                             fin,
                         });
-                        ack_only = false;
+                        ack_eliciting = true;
                         if data.is_empty() {
                             break;
                         }
@@ -1834,7 +1994,7 @@ impl Connection {
                     VarInt::from_u64_saturating(final_size).encode(out);
                     reset_streams.push(id);
                     control = true;
-                    ack_only = false;
+                    ack_eliciting = true;
                 }
                 if let Some(recv) = stream.recv.as_mut()
                     && let Some(code) = recv.take_stop()
@@ -1849,21 +2009,24 @@ impl Connection {
                     VarInt::from_u64_saturating(code).encode(out);
                     stop_sending.push(id);
                     control = true;
-                    ack_only = false;
+                    ack_eliciting = true;
                 }
             }
 
-            if !ack_only {
+            if ack_eliciting {
                 control = true;
             }
         }
 
-        if (self.loss[index].probe_required || self.spaces[index].pending_ping) && remaining(out.len()) >= 1 {
+        if !congestion_blocked
+            && (self.loss[index].probe_required || self.spaces[index].pending_ping)
+            && remaining(out.len()) >= 1
+        {
             VarInt::from_u64_saturating(0x01).encode(out);
             self.spaces[index].pending_ping = false;
             self.loss[index].probe_required = false;
             control = true;
-            ack_only = false;
+            ack_eliciting = true;
         }
 
         if out.len() == payload_start && !close_frame {
@@ -1875,16 +2038,33 @@ impl Connection {
             let total = out.len() + tag_len;
             if total < 1200 {
                 let padding = 1200 - total;
-                if out.len() + padding > self.config.max_udp_payload_size as usize {
+                if out.len() + padding > send_max || out.len() + padding + tag_len > wire_limit {
                     return None;
                 }
                 out.resize(out.len() + padding, 0);
             }
         }
 
+        // Header protection samples 16 bytes starting four bytes after the
+        // packet number. A short packet (for example a lone PING probe) must
+        // be padded or the sample runs past the end and the packet cannot be
+        // protected (RFC 9001 §5.4.2).
+        let sample_len = self.spaces[index].keys.as_ref()?.header.local.sample_len();
+        let minimum_len = pn_offset
+            .saturating_add(4)
+            .saturating_add(sample_len)
+            .saturating_sub(tag_len);
+        if out.len() < minimum_len {
+            let padding = minimum_len - out.len();
+            if remaining(out.len()) < padding {
+                return None;
+            }
+            out.resize(minimum_len, 0);
+        }
+
         let payload_len_plain = out.len() - payload_start;
         let total_len = out.len() + tag_len;
-        if total_len > buf.len() || total_len > self.config.max_udp_payload_size as usize {
+        if total_len > buf.len() || total_len > send_max || total_len > wire_limit {
             return None;
         }
 
@@ -1919,7 +2099,10 @@ impl Connection {
         }
         buf[..total_len].copy_from_slice(out);
 
-        let ack_eliciting = !ack_only && !close_frame;
+        let ack_eliciting = ack_eliciting && !close_frame;
+        if ack_eliciting {
+            self.last_keep_alive = now;
+        }
         let in_flight = ack_eliciting;
         let sent = SentPacket {
             pn,
@@ -1932,7 +2115,7 @@ impl Connection {
             reset_streams,
             stop_sending,
             crypto_offset,
-            path_response,
+            path_response: false,
             control,
         };
         if is_short {
@@ -1947,6 +2130,7 @@ impl Connection {
         }
         self.anti_amp.on_sent(total_len);
         if close_frame {
+            self.close_sent = true;
             self.state = State::Closing;
             self.draining_until = Some(now + Duration::from_secs(3));
         }

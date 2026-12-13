@@ -6,7 +6,7 @@ use core::ops::RangeInclusive;
 use bytes::Bytes;
 use small_collections::SmallVec;
 
-use crate::proto::{
+use crate::protocol::{
     cid::ConnectionId,
     error::{TransportError, TransportErrorCode},
     varint::VarInt,
@@ -15,7 +15,9 @@ use crate::proto::{
 /// Minimum guaranteed frame size used for packet-space calculations.
 pub const MIN_FRAME_SIZE: usize = 1;
 
-/// The maximum number of ACK ranges accepted in one frame.
+/// The maximum number of ACK ranges retained in memory.
+///
+/// The wire format allows more; extra lower ranges are parsed and skipped.
 pub const MAX_ACK_RANGES: usize = 32;
 
 /// A decoded QUIC frame.
@@ -221,15 +223,15 @@ pub struct Ack {
     pub largest: u64,
     /// Encoded ACK delay.
     pub delay: u64,
-    /// Acknowledged ranges, from lowest to highest.
+    /// Acknowledged ranges, from highest to lowest.
     pub ranges: SmallVec<RangeInclusive<u64>, 4>,
     /// ECN counts, if this was an ACK_ECN frame.
     pub ecn: Option<EcnCounts>,
 }
 
 impl Ack {
-    /// Returns the ranges from highest to lowest.
-    pub fn ranges_descending(&self) -> impl Iterator<Item = RangeInclusive<u64>> + '_ {
+    /// Returns the ranges from lowest to highest.
+    pub fn ranges_ascending(&self) -> impl Iterator<Item = RangeInclusive<u64>> + '_ {
         self.ranges.iter().rev().cloned()
     }
 }
@@ -295,15 +297,16 @@ impl FrameIter {
                 let (first_range, n) = self.varint(cursor)?;
                 cursor += n;
                 let range_count = usize::try_from(range_count).map_err(|_| protocol("ACK range count overflow"))?;
-                if range_count > MAX_ACK_RANGES {
-                    return Err(frame_error(frame_type, "too many ACK ranges"));
-                }
                 let first_start = largest
                     .checked_sub(first_range)
                     .ok_or_else(|| frame_error(frame_type, "ACK first range underflow"))?;
                 let mut ranges: SmallVec<RangeInclusive<u64>, 4> = SmallVec::new();
                 ranges.push(first_start..=largest);
                 let mut previous_start = first_start;
+                // The RFC does not cap the number of ACK ranges. Accept any
+                // count that fits in the packet, but retain only a bounded
+                // number of the highest ranges; dropping lower ranges causes
+                // at most spurious retransmissions, never a protocol error.
                 for _ in 0..range_count {
                     let (gap, n) = self.varint(cursor)?;
                     cursor += n;
@@ -318,7 +321,9 @@ impl FrameIter {
                     let start = next_largest
                         .checked_sub(block)
                         .ok_or_else(|| frame_error(frame_type, "ACK range underflow"))?;
-                    ranges.push(start..=next_largest);
+                    if ranges.len() < MAX_ACK_RANGES {
+                        ranges.push(start..=next_largest);
+                    }
                     previous_start = start;
                 }
                 let ecn = if frame_type == 0x03 {
@@ -475,7 +480,7 @@ impl FrameIter {
                 cursor += n;
                 let len =
                     usize::try_from(len.into_inner()).map_err(|_| frame_error(frame_type, "CID length overflow"))?;
-                if len == 0 || len > crate::proto::cid::MAX_CID_LEN {
+                if len == 0 || len > crate::protocol::cid::MAX_CID_LEN {
                     return Err(frame_error(frame_type, "invalid connection ID length"));
                 }
                 if self.bytes.len() < cursor + len + 16 {
@@ -522,7 +527,7 @@ impl FrameIter {
             0x1c => {
                 let (error_code, n) = self.varint(cursor)?;
                 cursor += n;
-                let (frame_type, n) = self.varint(cursor)?;
+                let (cause, n) = self.varint(cursor)?;
                 cursor += n;
                 let (len, n) = self.varint(cursor)?;
                 cursor += n;
@@ -530,7 +535,7 @@ impl FrameIter {
                 cursor += reason.len();
                 Frame::ConnectionClose {
                     error_code,
-                    frame_type: (frame_type != 0).then_some(frame_type),
+                    frame_type: (cause != 0).then_some(cause),
                     reason,
                 }
             }

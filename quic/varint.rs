@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::proto::error::VarIntBoundsExceeded;
+use crate::protocol::error::VarIntBoundsExceeded;
 
 /// The largest value representable by a QUIC variable-length integer.
 pub const MAX: u64 = (1 << 62) - 1;

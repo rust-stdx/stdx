@@ -5,7 +5,7 @@ use core::fmt;
 
 use bytes::Bytes;
 
-use crate::proto::{
+use crate::protocol::{
     cid::{ConnectionId, MAX_CID_LEN},
     varint::VarInt,
     version::Version,
@@ -306,11 +306,11 @@ pub fn parse_invariant(
     grease_quic_bit: bool,
 ) -> Result<(PacketHeader, usize), PacketError> {
     let first = *datagram.first().ok_or(PacketError::UnexpectedEnd)?;
-    if !grease_quic_bit && first & 0x40 == 0 {
-        return Err(PacketError::FixedBitUnset);
-    }
 
     if first & 0x80 == 0 {
+        if !grease_quic_bit && first & 0x40 == 0 {
+            return Err(PacketError::FixedBitUnset);
+        }
         if datagram.len() < 1 + cid_len {
             return Err(PacketError::UnexpectedEnd);
         }
@@ -330,6 +330,11 @@ pub fn parse_invariant(
         return Err(PacketError::UnexpectedEnd);
     }
     let version_raw = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
+    // Version Negotiation's first byte is an Unused field; only require the
+    // fixed bit for real long-header packets (RFC 9000 §17.2.1).
+    if version_raw != 0 && !grease_quic_bit && first & 0x40 == 0 {
+        return Err(PacketError::FixedBitUnset);
+    }
     let mut cursor = 5usize;
     if cursor >= datagram.len() {
         return Err(PacketError::UnexpectedEnd);
@@ -485,7 +490,12 @@ impl PacketNumber {
         })
     }
 
-    /// Expands a truncated packet number (RFC 9000 Appendix A).
+    /// Expands a truncated packet number (RFC 9000 Appendix A.3).
+    ///
+    /// The two guards in the RFC pseudocode (`candidate < 2^62 - win` before
+    /// adding and `candidate >= win` before subtracting) are required: without
+    /// them a one-byte packet number can wrap to a value near `u64::MAX` and
+    /// desynchronize or close the connection.
     pub fn expand(self, largest_received: u64) -> u64 {
         let truncated = self.value as u64;
         let nbits = self.len * 8;
@@ -494,12 +504,10 @@ impl PacketNumber {
         let mask = win - 1;
         let expected = largest_received.wrapping_add(1);
         let candidate = (expected & !mask) | truncated;
-        if candidate + hwin <= expected || candidate > expected + hwin {
-            if candidate < hwin {
-                candidate.wrapping_add(win)
-            } else {
-                candidate.wrapping_sub(win)
-            }
+        if expected >= hwin && candidate <= expected - hwin && candidate < (1u64 << 62) - win {
+            candidate + win
+        } else if candidate > expected.saturating_add(hwin) && candidate >= win {
+            candidate - win
         } else {
             candidate
         }
@@ -575,6 +583,20 @@ mod tests {
         // RFC 9000 Appendix A.3, with a 2-byte packet number.
         let pn = PacketNumber::decode(&[0xac, 0x5c], 2).unwrap();
         assert_eq!(pn.expand(0xa82f30ea), 0xa82f30ea + 0xac5c - 0x30ea);
+    }
+
+    #[test]
+    fn packet_number_expansion_handles_boundaries() {
+        // RFC 9000 Appendix A.3: a one-byte PN 200 after largest_received=0 is
+        // 200, not a wrapped value near u64::MAX.
+        let pn = PacketNumber::decode(&[200], 1).unwrap();
+        assert_eq!(pn.expand(0), 200);
+        // One-byte PN 10 after 200 is 266 (add one window).
+        let pn = PacketNumber::decode(&[10], 1).unwrap();
+        assert_eq!(pn.expand(200), 266);
+        // A PN in the expected window is unchanged.
+        let pn = PacketNumber::decode(&[201], 1).unwrap();
+        assert_eq!(pn.expand(200), 201);
     }
 
     #[test]

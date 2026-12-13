@@ -2,7 +2,7 @@
 //!
 //! The crate has two layers:
 //!
-//! * [`proto`] is the deterministic, runtime-agnostic state machine. It never
+//! * [`protocol`] is the deterministic, runtime-agnostic state machine. It never
 //!   performs I/O, never reads a clock, and never allocates a thread or a
 //!   timer. The caller supplies datagrams, timestamps, and randomness.
 //! * The optional `tokio` feature adds a quinn-shaped async facade
@@ -17,8 +17,8 @@
 //! * `tokio` — enables the Tokio async facade.
 //!
 //! Disable default features for `no_std + alloc` use. In that configuration
-//! the caller must implement [`proto::crypto::ClientConfig`] or
-//! [`proto::crypto::ServerConfig`] and drive [`proto::endpoint::Endpoint`] directly.
+//! the caller must implement [`protocol::crypto::ClientConfig`] or
+//! [`protocol::crypto::ServerConfig`] and drive [`protocol::endpoint::Endpoint`] directly.
 //!
 //! # Design
 //!
@@ -38,7 +38,7 @@
 
 extern crate alloc;
 
-pub mod proto;
+pub mod protocol;
 
 #[cfg(feature = "std")]
 mod rand;
@@ -60,7 +60,7 @@ pub use connection::{
 pub use endpoint::{
     ClientConfig, Connecting, Endpoint, EndpointConfig, Incoming, RetryError, Runtime, ServerConfig, default_runtime,
 };
-pub use proto::{
+pub use protocol::{
     ConnectionId, EcnCodepoint, Side, StreamId, TransportError, TransportErrorCode, VarInt, VarIntBoundsExceeded,
     config::{IdleTimeout, TransportConfig},
     token::ResetKey,
@@ -71,4 +71,4 @@ pub use rand::{SystemRandom, TryRandom};
 pub use stream::{RecvStream, SendStream};
 
 /// The default QUIC versions supported by this crate.
-pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[proto::version::VERSION_1, proto::version::VERSION_2];
+pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[protocol::version::VERSION_1, protocol::version::VERSION_2];

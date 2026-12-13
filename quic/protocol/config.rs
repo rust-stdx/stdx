@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::time::Duration;
 
-use crate::proto::{
+use crate::protocol::{
     cid::{DEFAULT_CID_LEN, MAX_CID_LEN},
     crypto,
     packet::SpaceId,
@@ -68,8 +68,6 @@ pub struct TransportConfig {
     pub receive_window: u64,
     /// Initial per-stream receive window.
     pub stream_receive_window: u64,
-    /// Connection-level send window.
-    pub send_window: u64,
     /// Per-stream send buffer cap.
     pub send_buffer_size: usize,
     /// DATAGRAM receive buffer cap in bytes; `None` disables DATAGRAM.
@@ -97,9 +95,12 @@ pub struct TransportConfig {
     /// Whether to enable NAT rebinding path validation.
     pub enable_migration: bool,
     /// Maximum number of outstanding path challenges.
+    ///
+    /// This bounds the queue of `PATH_CHALLENGE` responses. A peer that
+    /// queues more closes the connection with `PROTOCOL_VIOLATION`.
     pub max_path_challenges: usize,
     /// Server preferred address advertised during the handshake.
-    pub preferred_address: Option<crate::proto::transport_params::PreferredAddress>,
+    pub preferred_address: Option<crate::protocol::transport_params::PreferredAddress>,
     /// Whether a client should validate and use the server's preferred address.
     pub use_preferred_address: bool,
 }
@@ -124,7 +125,6 @@ impl Default for TransportConfig {
             max_concurrent_uni_streams: 8,
             receive_window: 1024 * 1024,
             stream_receive_window: 128 * 1024,
-            send_window: 1024 * 1024,
             send_buffer_size: 256 * 1024,
             datagram_receive_buffer_size: Some(64 * 1024),
             datagram_send_buffer_size: 64 * 1024,
@@ -181,13 +181,8 @@ impl TransportConfig {
         self.stream_receive_window = value.into_inner();
     }
 
-    /// Sets the connection send window.
-    pub fn send_window(&mut self, value: u64) {
-        self.send_window = value;
-    }
-
     /// Sets the server preferred address advertised during the handshake.
-    pub fn preferred_address(&mut self, value: Option<crate::proto::transport_params::PreferredAddress>) {
+    pub fn preferred_address(&mut self, value: Option<crate::protocol::transport_params::PreferredAddress>) {
         self.preferred_address = value;
     }
 
@@ -204,12 +199,12 @@ pub struct EndpointConfig {
     pub cid_len: usize,
     /// Maximum number of live connections.
     pub max_connections: usize,
-    /// Maximum number of pre-handshake connections.
+    /// Maximum number of pre-handshake server connections.
+    ///
+    /// Enforced by [`Endpoint::handle_datagram`](crate::protocol::endpoint::Endpoint::handle_datagram)
+    /// and by the async facade. Once the limit is reached, new Initial
+    /// datagrams are dropped while existing handshakes continue.
     pub max_incoming: usize,
-    /// Per-connection pre-handshake buffer cap.
-    pub incoming_buffer_size: usize,
-    /// Global pre-handshake buffer cap.
-    pub incoming_buffer_size_total: usize,
     /// Stateless-reset key (server side).
     pub reset_key: Option<Arc<ResetKey>>,
     /// Address-validation token key (server side).
@@ -228,8 +223,6 @@ impl Default for EndpointConfig {
             cid_len: DEFAULT_CID_LEN,
             max_connections: 32_768,
             max_incoming: 1024,
-            incoming_buffer_size: 64 * 1024,
-            incoming_buffer_size_total: 8 * 1024 * 1024,
             reset_key: None,
             token_key: None,
             retry: false,
@@ -259,6 +252,9 @@ impl EndpointConfig {
         if self.supported_versions.is_empty() {
             return Err(ConfigError::NoVersions);
         }
+        if self.retry && self.token_key.is_none() {
+            return Err(ConfigError::MissingTokenKey);
+        }
         Ok(())
     }
 }
@@ -274,6 +270,8 @@ pub enum ConfigError {
     NoVersions,
     /// TLS is missing.
     MissingTls,
+    /// Retry is enabled without an address-validation token key.
+    MissingTokenKey,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -283,6 +281,7 @@ impl core::fmt::Display for ConfigError {
             Self::InvalidLimit => f.write_str("invalid configuration limit"),
             Self::NoVersions => f.write_str("no QUIC versions configured"),
             Self::MissingTls => f.write_str("TLS configuration is missing"),
+            Self::MissingTokenKey => f.write_str("retry requires an address-validation token key"),
         }
     }
 }
@@ -339,11 +338,9 @@ pub struct ServerConfig {
     /// Whether clients may migrate.
     pub migration: bool,
     /// Maximum number of concurrent incoming handshakes.
+    ///
+    /// The async facade copies this value into its endpoint configuration.
     pub max_incoming: usize,
-    /// Per-connection incoming buffer cap.
-    pub incoming_buffer_size: usize,
-    /// Global incoming buffer cap.
-    pub incoming_buffer_size_total: usize,
 }
 
 impl ServerConfig {
@@ -354,8 +351,6 @@ impl ServerConfig {
             transport: Arc::new(TransportConfig::default()),
             migration: true,
             max_incoming: 1024,
-            incoming_buffer_size: 64 * 1024,
-            incoming_buffer_size_total: 8 * 1024 * 1024,
         }
     }
 
@@ -372,16 +367,6 @@ impl ServerConfig {
     /// Sets the maximum number of concurrent incoming handshakes.
     pub fn max_incoming(&mut self, value: usize) {
         self.max_incoming = value;
-    }
-
-    /// Sets the per-connection incoming buffer cap.
-    pub fn incoming_buffer_size(&mut self, value: usize) {
-        self.incoming_buffer_size = value;
-    }
-
-    /// Sets the global incoming buffer cap.
-    pub fn incoming_buffer_size_total(&mut self, value: usize) {
-        self.incoming_buffer_size_total = value;
     }
 }
 

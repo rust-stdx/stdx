@@ -10,6 +10,14 @@ pub trait Controller: Send {
     fn on_packet_acked(&mut self, bytes: u64, rtt: Duration, largest_sent: u64);
     /// Called when a packet is declared lost.
     fn on_packet_lost(&mut self, bytes: u64, largest_sent: u64);
+    /// Called when a packet leaves flight without being declared lost, for
+    /// example when a PTO probe supersedes it.
+    ///
+    /// This only removes the bytes from the in-flight count. It must not
+    /// change the congestion window: a PTO is not a congestion signal
+    /// (RFC 9002 §7.6). The default is a no-op for custom controllers that do
+    /// not track flights themselves.
+    fn on_packet_discarded(&mut self, _bytes: u64) {}
     /// Called when persistent congestion is detected.
     fn on_persistent_congestion(&mut self, max_datagram_size: u64);
     /// Returns the congestion window.
@@ -99,6 +107,10 @@ impl Controller for NewReno {
         self.ssthresh = (self.cwnd / 2).max(2 * self.max_datagram_size);
         self.cwnd = self.ssthresh;
         self.slow_start = false;
+    }
+
+    fn on_packet_discarded(&mut self, bytes: u64) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
     }
 
     fn on_persistent_congestion(&mut self, max_datagram_size: u64) {
@@ -253,6 +265,10 @@ impl Controller for Cubic {
         self.epoch = None;
     }
 
+    fn on_packet_discarded(&mut self, bytes: u64) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
+    }
+
     fn on_persistent_congestion(&mut self, max_datagram_size: u64) {
         self.cwnd = (2 * max_datagram_size).max(2 * self.max_datagram_size);
         self.ssthresh = self.cwnd;
@@ -340,6 +356,20 @@ mod tests {
             cc.on_packet_acked(1200, Duration::from_millis(20), pn);
         }
         assert!(cc.cwnd() > after_loss);
+    }
+
+    #[test]
+    fn discarding_a_probe_does_not_reduce_the_window() {
+        for mut cc in [
+            Box::new(NewReno::new(1200)) as Box<dyn Controller>,
+            Box::new(Cubic::new(1200)),
+        ] {
+            cc.on_packet_sent(1200);
+            let before = cc.cwnd();
+            cc.on_packet_discarded(1200);
+            assert_eq!(cc.bytes_in_flight(), 0);
+            assert_eq!(cc.cwnd(), before);
+        }
     }
 
     #[test]

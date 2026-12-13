@@ -48,7 +48,7 @@ async fn handshake_and_echo() {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -116,11 +116,11 @@ async fn handshake_and_echo() {
     .await;
 }
 
-async fn run_handshake(version: quic::proto::version::Version, retry: bool) {
+async fn run_handshake(version: quic::protocol::version::Version, retry: bool) {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -177,12 +177,264 @@ async fn run_handshake(version: quic::proto::version::Version, retry: bool) {
 
 #[tokio::test]
 async fn handshake_v2() {
-    run_handshake(quic::proto::version::Version::V2, false).await;
+    run_handshake(quic::protocol::version::Version::V2, false).await;
 }
 
 #[tokio::test]
 async fn handshake_with_retry() {
-    run_handshake(quic::proto::version::Version::V1, true).await;
+    run_handshake(quic::protocol::version::Version::V1, true).await;
+}
+
+#[tokio::test]
+async fn handshake_v2_with_retry() {
+    run_handshake(quic::protocol::version::Version::V2, true).await;
+}
+
+#[tokio::test]
+async fn keep_alive_prevents_idle_timeout() {
+    let (server_tls, client_tls) = tls_configs();
+    let mut rng = SystemRandom::new();
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
+
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let server_crypto = Arc::new(ServerConfigImpl::new(server_tls).unwrap());
+    let mut server_config = ServerConfig::new(server_crypto, token);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_millis(400)).unwrap()));
+    // Keep-alives are sent well inside the idle timeout so a quiet connection
+    // stays open without application traffic.
+    transport.keep_alive_interval(Some(Duration::from_millis(50)));
+    server_config.transport_config(Arc::new(transport));
+    let server = Endpoint::new(
+        EndpointConfig::new(reset.clone()),
+        Some(server_config),
+        server_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = Endpoint::new(
+        EndpointConfig::new(reset),
+        None,
+        client_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let client_crypto = Arc::new(ClientConfigImpl::new(client_tls).unwrap());
+    let mut client_config = quic::ClientConfig::new(client_crypto);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_millis(400)).unwrap()));
+    client_config.transport_config(Arc::new(transport));
+
+    let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+    let (client_conn, server_conn) = tokio::join!(connecting, async {
+        let incoming = server.accept().await.unwrap();
+        incoming.accept().unwrap().await
+    });
+    let client_conn = client_conn.unwrap();
+    let server_conn = server_conn.unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(client_conn.close_reason().is_none(), "client idle timed out");
+    assert!(server_conn.close_reason().is_none(), "server idle timed out");
+
+    let (mut send, _recv) = client_conn.open_bi().await.unwrap();
+    send.write_all(b"alive").await.unwrap();
+    send.finish().unwrap();
+    let (_server_send, mut server_recv) = server_conn.accept_bi().await.unwrap();
+    let mut buf = [0u8; 5];
+    let n = server_recv.read(&mut buf).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"alive");
+
+    client_conn.close(0, b"done");
+    server_conn.close(0, b"done");
+}
+
+async fn wait_for_connection_count(endpoint: &Endpoint, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if endpoint.connection_count() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection count did not reach {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_connecting_cancels_the_handshake() {
+    let (server_tls, client_tls) = tls_configs();
+    let mut rng = SystemRandom::new();
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
+
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let server_crypto = Arc::new(ServerConfigImpl::new(server_tls).unwrap());
+    let mut server_config = ServerConfig::new(server_crypto, token);
+    server_config.max_incoming(8);
+    let server = Endpoint::new(
+        EndpointConfig::new(reset.clone()),
+        Some(server_config),
+        server_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = Endpoint::new(
+        EndpointConfig::new(reset),
+        None,
+        client_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let client_crypto = Arc::new(ClientConfigImpl::new(client_tls).unwrap());
+    let client_config = quic::ClientConfig::new(client_crypto);
+
+    let connecting = client
+        .connect_with(client_config.clone(), server_addr, "example.com")
+        .unwrap();
+    assert_eq!(client.connection_count(), 1);
+    drop(connecting);
+
+    // Dropping the only handle closes the connection immediately instead of
+    // leaving the actor alive until the handshake or idle timeout.
+    wait_for_connection_count(&client, 0).await;
+
+    // Cancellation must not poison the endpoint.
+    let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+    let (client_conn, server_conn) = tokio::join!(connecting, async {
+        let incoming = server.accept().await.unwrap();
+        incoming.accept().unwrap().await
+    });
+    let client_conn = client_conn.unwrap();
+    let server_conn = server_conn.unwrap();
+    assert!(client_conn.close_reason().is_none());
+
+    client_conn.close(0, b"done");
+    server_conn.close(0, b"done");
+}
+
+#[tokio::test]
+async fn dropping_incoming_cancels_the_server_handshake() {
+    let (server_tls, client_tls) = tls_configs();
+    let mut rng = SystemRandom::new();
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
+
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let server_crypto = Arc::new(ServerConfigImpl::new(server_tls).unwrap());
+    let mut server_config = ServerConfig::new(server_crypto, token);
+    // Only one pre-handshake slot: the dropped incoming connection must free
+    // it for the next client.
+    server_config.max_incoming(1);
+    let server = Endpoint::new(
+        EndpointConfig::new(reset.clone()),
+        Some(server_config),
+        server_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = Endpoint::new(
+        EndpointConfig::new(reset),
+        None,
+        client_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let client_crypto = Arc::new(ClientConfigImpl::new(client_tls).unwrap());
+    let client_config = quic::ClientConfig::new(client_crypto);
+
+    let connecting = client
+        .connect_with(client_config.clone(), server_addr, "example.com")
+        .unwrap();
+    let incoming = server.accept().await.unwrap();
+    drop(incoming);
+
+    let result = tokio::time::timeout(Duration::from_secs(2), connecting)
+        .await
+        .expect("client handshake hung after the server dropped the incoming connection");
+    assert!(result.is_err(), "client handshake unexpectedly succeeded");
+    wait_for_connection_count(&server, 0).await;
+
+    // The handshaking slot must be available again.
+    let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+    let (client_conn, server_conn) = tokio::join!(connecting, async {
+        let incoming = server.accept().await.unwrap();
+        incoming.accept().unwrap().await
+    });
+    let client_conn = client_conn.unwrap();
+    let server_conn = server_conn.unwrap();
+    assert!(client_conn.close_reason().is_none());
+
+    client_conn.close(0, b"done");
+    server_conn.close(0, b"done");
+}
+
+#[tokio::test]
+async fn dropping_established_connection_closes_the_peer() {
+    let (server_tls, client_tls) = tls_configs();
+    let mut rng = SystemRandom::new();
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
+
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let server_crypto = Arc::new(ServerConfigImpl::new(server_tls).unwrap());
+    let server_config = ServerConfig::new(server_crypto, token);
+    let server = Endpoint::new(
+        EndpointConfig::new(reset.clone()),
+        Some(server_config),
+        server_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = Endpoint::new(
+        EndpointConfig::new(reset),
+        None,
+        client_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let client_crypto = Arc::new(ClientConfigImpl::new(client_tls).unwrap());
+    let client_config = quic::ClientConfig::new(client_crypto);
+
+    let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+    let (client_conn, server_conn) = tokio::join!(connecting, async {
+        let incoming = server.accept().await.unwrap();
+        incoming.accept().unwrap().await
+    });
+    let client_conn = client_conn.unwrap();
+    let server_conn = server_conn.unwrap();
+
+    drop(client_conn);
+    let closed = tokio::time::timeout(Duration::from_secs(2), server_conn.closed())
+        .await
+        .expect("peer did not observe the close");
+    assert!(
+        matches!(
+            closed,
+            quic::ConnectionError::ConnectionClosed {
+                code: 0,
+                ..
+            }
+        ),
+        "unexpected close reason: {closed:?}"
+    );
+    wait_for_connection_count(&client, 0).await;
+    wait_for_connection_count(&server, 0).await;
 }
 
 #[tokio::test]
@@ -190,7 +442,7 @@ async fn key_update_round_trip() {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -275,7 +527,7 @@ fn encode_version_negotiation(dcid: &[u8], scid: &[u8], versions: &[u32]) -> Vec
 
 #[tokio::test]
 async fn version_negotiation_falls_back_to_v1() {
-    use quic::proto::{
+    use quic::protocol::{
         packet::{PacketHeader, parse_invariant},
         version::{VERSION_1, VERSION_2, Version},
     };
@@ -358,7 +610,7 @@ async fn client_migration_validates_a_new_path() {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -423,12 +675,12 @@ async fn client_migration_validates_a_new_path() {
 async fn preferred_address_is_used_after_handshake() {
     use std::net::SocketAddrV4;
 
-    use quic::proto::{cid::ConnectionId, transport_params::PreferredAddress};
+    use quic::protocol::{cid::ConnectionId, transport_params::PreferredAddress};
 
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -507,7 +759,7 @@ async fn disable_active_migration_is_honored() {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -550,7 +802,7 @@ async fn server_validates_a_rebound_client_address() {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
@@ -636,7 +888,7 @@ async fn connected_pair() -> (Endpoint, Endpoint, quic::Connection, quic::Connec
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
 
     let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();

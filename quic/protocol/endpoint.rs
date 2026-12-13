@@ -6,7 +6,8 @@ use core::net::SocketAddr;
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 
-use crate::proto::{
+use crate::protocol::{
+    Side,
     cid::ConnectionId,
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::Connection,
@@ -94,7 +95,7 @@ pub enum EndpointError {
     /// Packet parsing failed.
     Packet(PacketError),
     /// A transport error occurred.
-    Transport(crate::proto::error::TransportError),
+    Transport(crate::protocol::error::TransportError),
     /// No mutually supported QUIC version was found.
     UnsupportedVersion,
 }
@@ -129,6 +130,7 @@ pub struct Endpoint {
     pending_clients: HashMap<ConnectionHandle, PendingClient>,
     next_handle: u64,
     live_connections: usize,
+    handshaking: usize,
     live_handles: HashSet<ConnectionHandle>,
     rng: Box<dyn RandomSource>,
     closed: bool,
@@ -154,6 +156,7 @@ impl Endpoint {
             pending_clients: HashMap::new(),
             next_handle: 0,
             live_connections: 0,
+            handshaking: 0,
             live_handles: HashSet::new(),
             rng,
             closed: false,
@@ -174,6 +177,7 @@ impl Endpoint {
             pending_clients: HashMap::new(),
             next_handle: 0,
             live_connections: 0,
+            handshaking: 0,
             live_handles: HashSet::new(),
             rng,
             closed: false,
@@ -194,6 +198,7 @@ impl Endpoint {
             pending_clients: HashMap::new(),
             next_handle: 0,
             live_connections: 0,
+            handshaking: 0,
             live_handles: HashSet::new(),
             rng,
             closed: false,
@@ -305,6 +310,9 @@ impl Endpoint {
     /// Takes a connection out of the endpoint, leaving its routes intact.
     pub fn take_connection(&mut self, handle: ConnectionHandle) -> Option<Connection> {
         let connection = self.connections.remove(&handle)?;
+        if connection.side() == Side::Server && !connection.is_handshake_confirmed() {
+            self.handshaking = self.handshaking.saturating_sub(1);
+        }
         if self.live_handles.remove(&handle) {
             self.live_connections = self.live_connections.saturating_sub(1);
         }
@@ -313,7 +321,12 @@ impl Endpoint {
 
     /// Removes a connection and all of its routes.
     pub fn remove_connection(&mut self, handle: ConnectionHandle) {
-        self.connections.remove(&handle);
+        if let Some(connection) = self.connections.remove(&handle)
+            && connection.side() == Side::Server
+            && !connection.is_handshake_confirmed()
+        {
+            self.handshaking = self.handshaking.saturating_sub(1);
+        }
         if self.live_handles.remove(&handle) {
             self.live_connections = self.live_connections.saturating_sub(1);
         }
@@ -356,12 +369,37 @@ impl Endpoint {
         self.client = client;
     }
 
+    /// Returns whether `data` is an Initial for a connection this endpoint does
+    /// not route yet.
+    fn is_new_initial(&self, data: &[u8]) -> bool {
+        match packet::parse_invariant(data, self.config.cid_len, self.config.grease_quic_bit) {
+            Ok((
+                PacketHeader::Long {
+                    packet_type: PacketType::Initial,
+                    dst_cid,
+                    ..
+                },
+                _,
+            )) => !self.routes.contains_key(&dst_cid),
+            _ => false,
+        }
+    }
+
     /// Processes an incoming datagram.
     pub fn handle_datagram(&mut self, now: Instant, remote: SocketAddr, data: Bytes) -> Result<(), EndpointError> {
+        if self.server.is_some() && self.handshaking >= self.config.max_incoming && self.is_new_initial(&data) {
+            // At the configured pre-handshake limit. Existing connections can
+            // still make progress; only new server connections are refused.
+            return Ok(());
+        }
         match self.route_datagram(now, remote, &data)? {
             Route::Existing(handle) => {
                 if let Some(connection) = self.connections.get_mut(&handle) {
+                    let was_confirmed = connection.is_handshake_confirmed();
                     connection.on_datagram(now, remote, data);
+                    if !was_confirmed && connection.is_handshake_confirmed() && connection.side() == Side::Server {
+                        self.handshaking = self.handshaking.saturating_sub(1);
+                    }
                     if connection.is_handshake_confirmed() {
                         self.pending_clients.remove(&handle);
                     }
@@ -381,6 +419,9 @@ impl Endpoint {
                 mut connection,
             } => {
                 connection.on_datagram(now, remote, data);
+                if connection.side() == Side::Server && !connection.is_handshake_confirmed() {
+                    self.handshaking = self.handshaking.saturating_add(1);
+                }
                 self.connections.insert(handle, *connection);
                 self.accepts.push_back(handle);
                 self.sync_connection_routes(handle);
@@ -454,13 +495,19 @@ impl Endpoint {
         } else {
             random_cid(&mut *self.rng, self.config.cid_len)
         };
-        let reset_token = self
-            .config
-            .reset_key
-            .as_ref()
-            .map(|key| key.token(&local_cid))
-            .unwrap_or([0u8; 16]);
-        let mut params = crate::proto::transport_params::TransportParameters {
+        let reset_token = match self.config.reset_key.as_ref() {
+            Some(key) => key.token(&local_cid),
+            None => {
+                // Never advertise an all-zero stateless reset token: a peer
+                // would then treat any datagram ending in 16 zero bytes as a
+                // reset. Without a reset key the token is unused, but it must
+                // still be unpredictable.
+                let mut token = [0u8; 16];
+                let _ = self.rng.fill(&mut token);
+                token
+            }
+        };
+        let mut params = crate::protocol::transport_params::TransportParameters {
             original_destination_connection_id: Some(original_dcid.clone()),
             max_idle_timeout: server
                 .transport
@@ -510,7 +557,8 @@ impl Endpoint {
             server.migration,
             reset_token,
             &mut *self.rng,
-        );
+        )
+        .map_err(|_| EndpointError::Transport(tls_transport_error("random source failed")))?;
         connection.install_initial_keys(initial_keys);
         let handle = self.allocate_handle();
         self.register_route(handle, local_cid);
@@ -627,7 +675,7 @@ impl Endpoint {
         let closed: Vec<ConnectionHandle> = self
             .connections
             .iter()
-            .filter(|(_, connection)| connection.state() == crate::proto::connection::State::Closed)
+            .filter(|(_, connection)| connection.state() == crate::protocol::connection::State::Closed)
             .map(|(handle, _)| *handle)
             .collect();
         for handle in closed {
@@ -648,7 +696,7 @@ impl Endpoint {
         let closed: Vec<ConnectionHandle> = self
             .connections
             .iter()
-            .filter(|(_, connection)| connection.state() == crate::proto::connection::State::Closed)
+            .filter(|(_, connection)| connection.state() == crate::protocol::connection::State::Closed)
             .map(|(handle, _)| *handle)
             .collect();
         for handle in closed {
@@ -702,11 +750,16 @@ impl Endpoint {
         if self
             .connections
             .get(&handle)
-            .is_some_and(|connection| connection.state() != crate::proto::connection::State::Closed)
+            .is_some_and(|connection| connection.state() != crate::protocol::connection::State::Closed)
         {
             return;
         }
-        self.connections.remove(&handle);
+        if let Some(connection) = self.connections.remove(&handle)
+            && connection.side() == Side::Server
+            && !connection.is_handshake_confirmed()
+        {
+            self.handshaking = self.handshaking.saturating_sub(1);
+        }
         if self.live_handles.remove(&handle) {
             self.live_connections = self.live_connections.saturating_sub(1);
         }
@@ -720,6 +773,12 @@ impl Endpoint {
     }
 
     fn save_pending(&mut self, destination: SocketAddr, payload: Vec<u8>) {
+        // Endpoint-generated datagrams (Retry, VN, stateless reset) are
+        // attacker-triggerable. Bound the queue so a spoofing flood cannot
+        // grow it without limit if the driver is slow to drain it.
+        while self.pending.len() >= 1024 {
+            self.pending.pop_front();
+        }
         self.pending.push_back(PendingDatagram {
             destination,
             payload: Bytes::from(payload),
@@ -866,7 +925,7 @@ impl Endpoint {
         let Some(key) = self.config.reset_key.as_ref() else {
             return Ok(());
         };
-        if received_len < 21 {
+        if received_len <= 21 {
             return Ok(());
         }
         let len = (received_len - 1).clamp(21, 1200);
@@ -874,6 +933,9 @@ impl Endpoint {
         self.rng
             .fill(&mut out[..len - 16])
             .map_err(|_| EndpointError::Transport(tls_transport_error("random source failed")))?;
+        // Format as a short-header packet (header form 0, fixed bit 1).
+        out[0] &= 0x7f;
+        out[0] |= 0x40;
         out[len - 16..].copy_from_slice(&key.token(dcid));
         self.save_pending(remote, out);
         Ok(())
@@ -881,8 +943,8 @@ impl Endpoint {
 }
 
 fn random_cid(rng: &mut dyn RandomSource, len: usize) -> ConnectionId {
-    let len = len.min(crate::proto::cid::MAX_CID_LEN);
-    let mut bytes = [0u8; crate::proto::cid::MAX_CID_LEN];
+    let len = len.min(crate::protocol::cid::MAX_CID_LEN);
+    let mut bytes = [0u8; crate::protocol::cid::MAX_CID_LEN];
     let _ = rng.fill(&mut bytes[..len]);
     ConnectionId::new(&bytes[..len]).unwrap_or_else(|| ConnectionId::new(&[]).expect("empty CID"))
 }

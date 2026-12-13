@@ -4,7 +4,7 @@ use core::net::SocketAddr;
 
 use small_collections::SmallVec;
 
-use crate::proto::time::Instant;
+use crate::protocol::time::Instant;
 
 /// Server-side anti-amplification accounting.
 #[derive(Debug, Clone)]

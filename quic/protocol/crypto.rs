@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt;
 
-use crate::proto::{
+use crate::protocol::{
     Side,
     cid::ConnectionId,
     error::{TransportError, TransportErrorCode},

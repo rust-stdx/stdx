@@ -8,7 +8,7 @@ use alloc::collections::VecDeque;
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use crate::proto::varint::MAX;
+use crate::protocol::varint::MAX;
 
 /// The maximum stream offset permitted by QUIC.
 pub const MAX_STREAM_OFFSET: u64 = MAX;
@@ -130,30 +130,27 @@ impl Assembler {
         }
 
         let new_end = offset + bytes.len() as u64;
-        let mut remove_end = idx;
-        while let Some(chunk) = self.chunks.get(remove_end) {
+        // Remove chunks fully covered by the new data, but preserve the tail of
+        // a chunk that starts inside the new range and extends past it. The
+        // previous version removed every chunk whose start was before `new_end`
+        // and therefore silently dropped that tail, permanently losing already
+        // received bytes.
+        let index = idx;
+        while let Some(chunk) = self.chunks.get(index) {
             if chunk.offset >= new_end {
                 break;
             }
-            remove_end += 1;
-        }
-        for _ in idx..remove_end {
-            let chunk = self.chunks.remove(idx).expect("index checked above");
-            self.buffered = self.buffered.saturating_sub(chunk.bytes.len());
-        }
-        // A chunk after the insertion point may overlap the tail of the new
-        // data. Trim it instead of dropping the part that extends beyond.
-        if let Some(next) = self.chunks.get_mut(idx)
-            && next.offset < new_end
-        {
-            let skip = (new_end - next.offset) as usize;
-            if skip >= next.bytes.len() {
-                let chunk = self.chunks.remove(idx).expect("index checked above");
+            let chunk_end = chunk.offset.saturating_add(chunk.bytes.len() as u64);
+            if chunk_end <= new_end {
+                let chunk = self.chunks.remove(index).expect("index checked above");
                 self.buffered = self.buffered.saturating_sub(chunk.bytes.len());
             } else {
-                next.bytes.advance(skip);
-                next.offset = new_end;
+                let skip = (new_end - chunk.offset) as usize;
+                let chunk = self.chunks.get_mut(index).expect("index checked above");
+                chunk.bytes.advance(skip);
+                chunk.offset = new_end;
                 self.buffered = self.buffered.saturating_sub(skip);
+                break;
             }
         }
 
@@ -352,5 +349,18 @@ mod tests {
             out.extend_from_slice(&chunk.bytes);
         }
         assert_eq!(out, b"abcdefgh");
+    }
+
+    #[test]
+    fn earlier_overlap_preserves_the_existing_tail() {
+        let mut assembler = Assembler::new(8, 1024);
+        // [10..20] then [0..15]: bytes 15..20 must not be discarded.
+        assembler.insert(10, Bytes::from_static(b"0123456789")).unwrap();
+        assembler.insert(0, Bytes::from_static(b"abcdefghijklmno")).unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = assembler.read(64) {
+            out.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(out, b"abcdefghijklmno56789");
     }
 }

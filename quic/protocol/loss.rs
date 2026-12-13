@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use crate::proto::{ack::SentPackets, packet::SpaceId, time::Instant};
+use crate::protocol::{ack::SentPackets, packet::SpaceId, time::Instant};
 
 /// Timer granularity (RFC 9002 §6.1.1).
 pub const TIMER_GRANULARITY: Duration = Duration::from_millis(1);

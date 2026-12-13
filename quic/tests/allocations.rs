@@ -1,7 +1,7 @@
 //! Allocation and memory-bound regression tests.
 
 use bytes::Bytes;
-use quic::proto::{assembler::Assembler, frame::FrameIter, transport_params::TransportParameters, varint::VarInt};
+use quic::protocol::{assembler::Assembler, frame::FrameIter, transport_params::TransportParameters, varint::VarInt};
 
 #[test]
 fn varint_and_frame_decode_are_allocation_free() {
@@ -11,7 +11,7 @@ fn varint_and_frame_decode_are_allocation_free() {
     assert_eq!(counters.calls, 0, "varint decode allocated");
 
     let mut frame = Vec::new();
-    quic::proto::frame::encode_stream(&mut frame, 0, 0, b"hello", false);
+    quic::protocol::frame::encode_stream(&mut frame, 0, 0, b"hello", false);
     let payload = Bytes::from(frame);
     let measured_payload = payload.clone();
     let (_, counters) = alloc_counter::measure(move || {
@@ -62,7 +62,7 @@ fn gapped_stream_flood_is_bounded() {
 
 #[test]
 fn crypto_high_offset_is_rejected_without_allocating() {
-    let mut crypto = quic::proto::crypto_stream::CryptoStream::new(512 * 1024);
+    let mut crypto = quic::protocol::crypto_stream::CryptoStream::new(512 * 1024);
     let before = alloc_counter::counters();
     assert!(crypto.insert(1 << 40, Bytes::from_static(b"x")).is_err());
     let after = alloc_counter::counters();

@@ -1,6 +1,6 @@
 //! Operating-system randomness for the default configurations.
 
-use crate::proto::random::{RandomError, RandomSource};
+use crate::protocol::random::{RandomError, RandomSource};
 
 /// A randomness source backed by the operating system.
 #[derive(Clone, Copy, Debug, Default)]

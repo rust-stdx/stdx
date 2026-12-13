@@ -5,7 +5,7 @@ use core::{ops::RangeInclusive, time::Duration};
 
 use small_collections::SmallVec;
 
-use crate::proto::{packet::SpaceId, time::Instant, varint::MAX};
+use crate::protocol::{packet::SpaceId, time::Instant, varint::MAX};
 
 /// Maximum number of ACK ranges retained or emitted.
 pub const MAX_ACK_RANGES: usize = 32;
@@ -18,7 +18,6 @@ pub struct AckState {
     largest_received_time: Instant,
     ack_eliciting_since_last_ack: bool,
     ack_eliciting_count: u32,
-    first_ack_eliciting: Option<Instant>,
     ack_deadline: Option<Instant>,
     ecn: Option<EcnCounts>,
 }
@@ -49,7 +48,6 @@ impl AckState {
             largest_received_time: Instant::ZERO,
             ack_eliciting_since_last_ack: false,
             ack_eliciting_count: 0,
-            first_ack_eliciting: None,
             ack_deadline: None,
             ecn: None,
         }
@@ -62,7 +60,7 @@ impl AckState {
 
     /// Records a received packet. Returns `false` for a duplicate.
     pub fn on_packet_received(&mut self, now: Instant, pn: u64, ack_eliciting: bool, max_ack_delay: Duration) -> bool {
-        if pn >= MAX {
+        if pn > MAX {
             return false;
         }
         if self.contains(pn) {
@@ -81,9 +79,6 @@ impl AckState {
             _ => {}
         }
         if ack_eliciting {
-            if !self.ack_eliciting_since_last_ack {
-                self.first_ack_eliciting = Some(now);
-            }
             self.ack_eliciting_since_last_ack = true;
             self.ack_eliciting_count = self.ack_eliciting_count.saturating_add(1);
             if self.ack_deadline.is_none() {
@@ -120,7 +115,6 @@ impl AckState {
         let ranges: Vec<RangeInclusive<u64>> = self.ranges.iter().rev().cloned().collect();
         self.ack_eliciting_since_last_ack = false;
         self.ack_eliciting_count = 0;
-        self.first_ack_eliciting = None;
         self.ack_deadline = None;
         Some(AckToSend {
             largest,
@@ -267,6 +261,21 @@ impl SentPackets {
         }
     }
 
+    /// Returns whether a packet with `pn` can be tracked without dropping
+    /// existing state.
+    pub fn can_insert(&self, pn: u64) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        if pn < self.base {
+            return false;
+        }
+        if pn - self.base < self.capacity as u64 {
+            return true;
+        }
+        self.capacity < self.max_capacity
+    }
+
     /// Inserts a sent packet. Returns `false` if the packet is too old or the
     /// ring cannot make room.
     pub fn insert(&mut self, packet: SentPacket) -> bool {
@@ -325,7 +334,8 @@ impl SentPackets {
         }
     }
 
-    /// Iterates over live packets from lowest to highest packet number.
+    /// Iterates over live packets in slot order (not necessarily by packet
+    /// number).
     pub fn iter(&self) -> impl Iterator<Item = &SentPacket> + '_ {
         (0..self.capacity).filter_map(move |index| self.slots[index].as_ref())
     }

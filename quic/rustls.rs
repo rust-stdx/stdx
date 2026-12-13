@@ -1,7 +1,7 @@
 //! rustls-backed QUIC TLS adapter.
 //!
-//! The adapter implements [`crate::proto::crypto::Session`], [`crate::proto::crypto::ClientConfig`], and
-//! [`crate::proto::crypto::ServerConfig`] using `rustls`'s QUIC API. It supports QUIC v1 and
+//! The adapter implements [`crate::protocol::crypto::Session`], [`crate::protocol::crypto::ClientConfig`], and
+//! [`crate::protocol::crypto::ServerConfig`] using `rustls`'s QUIC API. It supports QUIC v1 and
 //! v2 and all TLS 1.3 cipher suites provided by the caller's rustls provider.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
@@ -13,7 +13,7 @@ use rustls::quic::{
     Secrets, Suite, Version as RustlsVersion,
 };
 
-use crate::proto::{
+use crate::protocol::{
     Side,
     cid::ConnectionId,
     crypto::{
