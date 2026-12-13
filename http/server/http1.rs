@@ -157,14 +157,16 @@ where
         // it. Handing over a socket with unread body bytes would let those
         // bytes be parsed as WebSocket frames.
         #[cfg(feature = "websocket")]
-        let mut upgrade_tx = None;
-        #[cfg(feature = "websocket")]
-        if let Some(support) = websocket.as_ref()
-            && head.version == Version::HTTP_11
+        let upgrade_attempted = head.version == Version::HTTP_11
             && head.method == Method::GET
             && matches!(head.body, BodyLength::None | BodyLength::Fixed(0))
-            && header_contains_token(&head.headers, UPGRADE.as_str(), "websocket")
-        {
+            && header_contains_token(&head.headers, UPGRADE.as_str(), "websocket");
+        #[cfg(not(feature = "websocket"))]
+        let upgrade_attempted = false;
+        #[cfg(feature = "websocket")]
+        let mut upgrade_tx = None;
+        #[cfg(feature = "websocket")]
+        if upgrade_attempted && let Some(support) = websocket.as_ref() {
             let (tx, rx) = oneshot::channel();
             parts
                 .extensions
@@ -219,11 +221,6 @@ where
         };
 
         #[cfg(feature = "websocket")]
-        let upgrade_offered = upgrade_tx.is_some();
-        #[cfg(not(feature = "websocket"))]
-        let upgrade_offered = false;
-
-        #[cfg(feature = "websocket")]
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut response = response;
             let upgrade = take_on_upgrade(&mut response);
@@ -276,7 +273,7 @@ where
             || response.headers().contains_key(CONNECTION)
             // Never keep a connection alive after a rejected upgrade attempt:
             // bytes the client sent optimistically must not be parsed as HTTP.
-            || upgrade_offered;
+            || upgrade_attempted;
         if let Err(error) = write_response(
             &mut io,
             &head.method,

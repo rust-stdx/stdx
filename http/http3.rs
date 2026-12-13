@@ -168,6 +168,9 @@ pub enum Http3Error {
         /// The configured limit.
         max: usize,
     },
+    /// The server did not enable RFC 8441/9220 extended `CONNECT`.
+    #[error("the server did not enable HTTP/3 extended CONNECT")]
+    ExtendedConnectNotSupported,
     /// The server sent a malformed response.
     #[error("invalid HTTP/3 response: {}", crate::error::sanitize_reason(.0))]
     InvalidResponse(String),

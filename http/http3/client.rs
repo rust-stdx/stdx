@@ -20,8 +20,9 @@ use futures_util::{Stream, StreamExt};
 use quic::{Connection, RecvStream, SendStream};
 use small_collections::SmallVec;
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
+    time::Instant,
 };
 use url::Url;
 
@@ -192,6 +193,16 @@ pub(crate) struct Response {
     pub(crate) body: IncomingBody,
 }
 
+/// An extended `CONNECT` exchange whose request stream is still open.
+///
+/// Unlike [`Response`], the caller owns both halves: the `SendStream` can keep
+/// carrying DATA (WebSocket frames) after the response headers arrive.
+pub(crate) struct OpenedExchange {
+    pub(crate) parts: crate::http_types::response::Parts,
+    pub(crate) body: IncomingBody,
+    pub(crate) send: SendStream,
+}
+
 /// An in-tree HTTP/3 client connection.
 pub(crate) struct Client {
     connection: Connection,
@@ -203,6 +214,7 @@ pub(crate) struct Client {
     goaway: Arc<AtomicU64>,
     peer_max_field_section_size: Arc<AtomicU64>,
     local_max_field_section_size: usize,
+    connect_protocol: watch::Receiver<Option<bool>>,
     _control: SendStream,
     _qpack_encoder: SendStream,
 }
@@ -232,6 +244,7 @@ impl Client {
         frame::encode_frame(FrameType::Settings, &settings_payload, &mut settings_frame);
         write_all(&mut control, &settings_frame).await?;
 
+        let (connect_tx, connect_protocol) = watch::channel(None);
         let (instructions_tx, instructions_rx) = mpsc::channel::<Bytes>(64);
         let qpack = Arc::new(QpackShared::new(
             QpackDecoder::with_table_capacity(max_field_section_size, 128, qpack_max_table_capacity),
@@ -258,6 +271,7 @@ impl Client {
                 driver_goaway,
                 driver_peer,
                 driver_qpack,
+                connect_tx,
             )
             .await
             .is_err()
@@ -277,6 +291,7 @@ impl Client {
             goaway,
             peer_max_field_section_size: peer_max,
             local_max_field_section_size: max_field_section_size,
+            connect_protocol,
             _control: control,
             _qpack_encoder: qpack_encoder,
         })
@@ -294,6 +309,30 @@ impl Client {
     /// not be used for new requests.
     pub(crate) fn is_going_away(&self) -> bool {
         self.goaway.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// Waits for the peer's SETTINGS and returns
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
+    pub(crate) async fn wait_connect_protocol(&self, deadline: Option<Instant>) -> Result<bool, Error> {
+        let mut settings = self.connect_protocol.clone();
+        let wait = async {
+            loop {
+                if let Some(value) = *settings.borrow_and_update() {
+                    return Ok(value);
+                }
+                if settings.changed().await.is_err() {
+                    return Err(closed("HTTP/3 connection closed before SETTINGS"));
+                }
+            }
+        };
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, wait)
+                .await
+                .map_err(|_| Error::Timeout {
+                    phase: crate::error::TimeoutPhase::Headers,
+                })?,
+            None => wait.await,
+        }
     }
 
     /// Sends one request and waits for the final response headers.
@@ -319,11 +358,7 @@ impl Client {
             .map_err(|error| closed(format!("open request stream: {error}")))?;
 
         let authority = authority(url);
-        let mut path = url.path().to_owned();
-        if let Some(query) = url.query() {
-            path.push('?');
-            path.push_str(query);
-        }
+        let path = path_and_query(url);
         let prepared = if verbatim {
             headers
         } else {
@@ -410,6 +445,89 @@ impl Client {
         }
         body_done.notify_one();
 
+        let (head_rx, body) = self.spawn_response(recv, method);
+        let parts = head_rx.await.map_err(|_| closed("HTTP/3 response task stopped"))??;
+        Ok(Response {
+            parts,
+            body,
+        })
+    }
+
+    /// Starts an extended `CONNECT` exchange and leaves the request stream
+    /// open for application data.
+    ///
+    /// The caller must have checked the peer's
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` first.
+    pub(crate) async fn open_extended_connect(&self, url: &Url, headers: HeaderMap) -> Result<OpenedExchange, Error> {
+        if self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some() {
+            return Err(closed("HTTP/3 connection is closed"));
+        }
+        if self.goaway.load(Ordering::Acquire) != u64::MAX {
+            return Err(err(Http3Error::GoAway));
+        }
+        let (send, recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(|error| closed(format!("open request stream: {error}")))?;
+        // Reset the request stream on every early return: a half-open stream
+        // would otherwise stay in the peer's state until the connection closes.
+        let mut send = OpenSend::new(send);
+
+        let authority = authority(url);
+        let path = path_and_query(url);
+        let prepared = request::prepare_headers(headers, None)?;
+        let mut fields: SmallVec<(&[u8], &[u8]), 12> = SmallVec::new();
+        fields.push((b":method", Method::CONNECT.as_str().as_bytes()));
+        fields.push((b":protocol", b"websocket"));
+        fields.push((b":scheme", b"https"));
+        fields.push((b":authority", authority.as_bytes()));
+        fields.push((b":path", path.as_bytes()));
+        for (name, value) in &prepared {
+            if name.as_str().starts_with(':') {
+                continue;
+            }
+            fields.push((name.as_str().as_bytes(), value.as_bytes()));
+        }
+        let decoded_size = fields.iter().fold(0usize, |size, (name, value)| {
+            size.saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(32)
+        });
+        let peer_limit = self.peer_max_field_section_size.load(Ordering::Acquire);
+        if decoded_size as u64 > peer_limit {
+            return Err(err(Http3Error::HeaderTooLarge {
+                size: decoded_size,
+                max: usize::try_from(peer_limit).unwrap_or(usize::MAX),
+            }));
+        }
+        let block = super::qpack::QpackEncoder::new().encode(&fields);
+        drop(fields);
+        let mut out = BytesMut::with_capacity(block.len() + 32);
+        frame::encode_frame(FrameType::Headers, &block, &mut out);
+        write_all(send.as_mut(), &out).await?;
+
+        let (head_rx, body) = self.spawn_response(recv, Method::CONNECT);
+        let parts = match head_rx.await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(closed("HTTP/3 response task stopped")),
+        };
+        Ok(OpenedExchange {
+            parts,
+            body,
+            send: send.keep(),
+        })
+    }
+
+    fn spawn_response(
+        &self,
+        recv: RecvStream,
+        method: Method,
+    ) -> (
+        oneshot::Receiver<Result<crate::http_types::response::Parts, Error>>,
+        IncomingBody,
+    ) {
         let (head_tx, head_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(BODY_CHANNEL_CAPACITY);
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -433,12 +551,36 @@ impl Client {
             )
             .await;
         });
+        (head_rx, IncomingBody::new(body_rx, cancel_tx))
+    }
+}
 
-        let parts = head_rx.await.map_err(|_| closed("HTTP/3 response task stopped"))??;
-        Ok(Response {
-            parts,
-            body: IncomingBody::new(body_rx, cancel_tx),
-        })
+/// Resets an extended `CONNECT` request stream unless it was handed over.
+struct OpenSend {
+    send: Option<SendStream>,
+}
+
+impl OpenSend {
+    fn new(send: SendStream) -> Self {
+        OpenSend {
+            send: Some(send),
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut SendStream {
+        self.send.as_mut().expect("request stream is present until keep")
+    }
+
+    fn keep(mut self) -> SendStream {
+        self.send.take().expect("request stream is present until keep")
+    }
+}
+
+impl Drop for OpenSend {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.send.take() {
+            let _ = send.reset(http3::H3_REQUEST_CANCELLED);
+        }
     }
 }
 
@@ -454,6 +596,15 @@ async fn write_all(send: &mut SendStream, data: &[u8]) -> Result<(), Error> {
 
 fn authority(url: &Url) -> String {
     crate::connector::authority_of(url)
+}
+
+fn path_and_query(url: &Url) -> String {
+    let mut path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    path
 }
 
 /// Opens one unidirectional stream with its HTTP/3 stream type.
@@ -474,6 +625,7 @@ async fn driver(
     goaway: Arc<AtomicU64>,
     peer_max: Arc<AtomicU64>,
     qpack: Arc<QpackShared>,
+    settings: watch::Sender<Option<bool>>,
 ) -> Result<(), Error> {
     let mut control_seen = false;
     let mut encoder_seen = false;
@@ -501,9 +653,10 @@ async fn driver(
                         let task_closed = closed_flag.clone();
                         let task_goaway = goaway.clone();
                         let task_peer_max = peer_max.clone();
+                        let task_settings = settings.clone();
                         tokio::spawn(async move {
                             if let Err((code, reason)) =
-                                control_stream(recv, task_goaway, task_peer_max).await
+                                control_stream(recv, task_goaway, task_peer_max, task_settings).await
                             {
                                 task_closed.store(true, Ordering::Release);
                                 close_with(&task_connection, code, &reason);
@@ -626,7 +779,12 @@ async fn qpack_encoder_stream(mut recv: RecvStream, qpack: Arc<QpackShared>) -> 
 /// Errors on the control stream carry the HTTP/3 error code to send.
 type ControlResult<T> = Result<T, (u64, String)>;
 
-async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicU64>, peer_max: Arc<AtomicU64>) -> ControlResult<()> {
+async fn control_stream(
+    mut recv: RecvStream,
+    goaway: Arc<AtomicU64>,
+    peer_max: Arc<AtomicU64>,
+    connect_watch: watch::Sender<Option<bool>>,
+) -> ControlResult<()> {
     const CONTROL_MAX_FRAME: usize = 64 * 1024;
     let mut first = true;
     let mut unknown_frames = 0u32;
@@ -679,6 +837,7 @@ async fn control_stream(mut recv: RecvStream, goaway: Arc<AtomicU64>, peer_max: 
                     .apply(&settings)
                     .map_err(|reason| (http3::H3_SETTINGS_ERROR, format!("invalid SETTINGS: {reason}")))?;
                 peer_max.store(parsed.max_field_section_size, Ordering::Release);
+                connect_watch.send_replace(Some(parsed.enable_connect_protocol));
             }
             Frame::GoAway(id) => {
                 known_frames = known_frames.saturating_add(1);

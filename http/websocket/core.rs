@@ -473,6 +473,12 @@ impl Core {
                 }
                 self.message_opcode = Some(header.opcode);
                 self.message_buf.clear();
+                // Reserve a bounded hint from the first frame so a large
+                // message does not grow the buffer through many reallocations.
+                let hint = header.payload_len.min(1024 * 1024);
+                if self.message_buf.capacity() < hint {
+                    self.message_buf.reserve(hint - self.message_buf.capacity());
+                }
                 self.message_len = 0;
                 self.message_fragments = 1;
                 self.utf8_tail_len = 0;

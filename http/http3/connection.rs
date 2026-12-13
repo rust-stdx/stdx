@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use quic::{Endpoint, IdleTimeout, VarInt};
+use quic::{Endpoint, IdleTimeout, SendStream, VarInt};
 use random::RngExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
@@ -223,6 +223,18 @@ pub(crate) struct H3Response {
     pub(crate) declared_length: Option<u64>,
 }
 
+/// A live extended `CONNECT` WebSocket stream.
+///
+/// Holds the stream slot and the connection so the socket stays accounted for
+/// until it is dropped.
+pub(crate) struct H3WebSocket {
+    pub(crate) parts: crate::http_types::response::Parts,
+    pub(crate) body: IncomingBody,
+    pub(crate) send: SendStream,
+    pub(crate) conn: Arc<H3Conn>,
+    pub(crate) slot: StreamSlot,
+}
+
 struct Http3PoolInner {
     connector: Arc<Connector>,
     pool: Pool,
@@ -282,6 +294,87 @@ impl Http3Pool {
             .and_then(Result::ok)
             .map(|(_, hinted)| hinted)
             .unwrap_or(false)
+    }
+
+    /// Returns `true` when a live, usable HTTP/3 connection is pooled for
+    /// `url`.
+    pub(crate) fn has_live_connection(&self, url: &Url) -> bool {
+        let Ok(origin) = Origin::from_url(url) else {
+            return false;
+        };
+        let Some(state) = self.existing_origin(&origin) else {
+            return false;
+        };
+        let guard = state.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|conn| !conn.is_closed() && !conn.is_going_away())
+    }
+
+    /// Opens an RFC 9220 WebSocket on `connection`.
+    ///
+    /// Waits for the peer's SETTINGS, requires
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`, and leaves the request stream open
+    /// for WebSocket frames. The returned slot and connection keep the stream
+    /// accounted for until the caller drops them.
+    pub(crate) async fn open_websocket(
+        &self,
+        connection: H3Connection,
+        url: &Url,
+        headers: &HeaderMap,
+        deadlines: &Deadlines,
+    ) -> Result<H3WebSocket, Error> {
+        let H3Connection {
+            conn,
+            target,
+        } = connection;
+        let origin = Origin::from_url(url)?;
+        if request::host_override_conflicts(url, headers) {
+            return Err(Error::Http3(Http3Error::InvalidResponse(
+                "HTTP/3 WebSockets do not support overriding the Host header".into(),
+            )));
+        }
+        let stream_permit = at(
+            deadlines.phase(deadlines.acquire),
+            TimeoutPhase::Acquire,
+            conn.stream_sem.clone().acquire_owned(),
+        )
+        .await?
+        .map_err(|_| {
+            Error::Http3(Http3Error::ConnectionClosed {
+                code: 0,
+                reason: "HTTP/3 connection closed".into(),
+            })
+        })?;
+        let slot = StreamSlot::new(conn.clone(), stream_permit);
+
+        let enabled = conn
+            .client
+            .wait_connect_protocol(deadlines.phase(deadlines.headers))
+            .await?;
+        if !enabled {
+            return Err(Error::Http3(Http3Error::ExtendedConnectNotSupported));
+        }
+
+        let mut headers = headers.clone();
+        if let Some(alt) = &target.alt {
+            request::set_alt_used(&mut headers, &alt.to_header_value(&origin.host));
+        }
+        let exchange = at(
+            min_deadline(deadline_after(deadlines.headers), deadlines.total),
+            TimeoutPhase::Headers,
+            conn.client.open_extended_connect(url, headers),
+        )
+        .await??;
+        conn.touch();
+        self.note_success(&origin);
+        Ok(H3WebSocket {
+            parts: exchange.parts,
+            body: exchange.body,
+            send: exchange.send,
+            conn,
+            slot,
+        })
     }
 
     /// Returns `true` when optimistic HTTP/3 is currently suppressed for the

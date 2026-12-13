@@ -1667,3 +1667,33 @@ async fn repeated_h2_websockets_do_not_grow_live_memory() {
     let growth = after.live_bytes - before.live_bytes;
     assert!(growth < 1024 * 1024, "live bytes grew by {growth}");
 }
+
+#[tokio::test]
+async fn upgrade_attempt_is_closed_when_websocket_is_disabled() {
+    let (address, _server) = serve(
+        echo_router(),
+        HttpServerConfig {
+            http2: None,
+            websocket: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut io = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET /chat HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {KEY}\r\n\r\n"
+    );
+    io.write_all(request.as_bytes()).await.unwrap();
+    let mut client = RawClient {
+        io,
+        buf: Vec::new(),
+    };
+    let head = client.complete().await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    let mut byte = [0u8; 1];
+    let read = timeout(Duration::from_secs(2), client.io.read(&mut byte))
+        .await
+        .expect("connection should close")
+        .unwrap_or(0);
+    assert_eq!(read, 0);
+}

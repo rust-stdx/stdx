@@ -102,10 +102,13 @@
 //! ```
 //!
 //! WebSocket connections are dedicated: they use the client's DNS, TLS,
-//! default headers, and timeouts, count against the per-host connection limit,
-//! and are not returned to the HTTP connection pool. HTTP/1.1 uses RFC 6455;
-//! HTTP/2 uses the RFC 8441 extended `CONNECT` handshake by default, falling
-//! back to HTTP/1.1 when the server does not support it. Redirects are never
+//! default headers, and timeouts, and are not returned to the HTTP connection
+//! pool. HTTP/1.1 uses RFC 6455, HTTP/2 uses the RFC 8441 extended `CONNECT`
+//! handshake by default, and HTTP/3 uses RFC 9220 when the origin advertises
+//! it (`Alt-Svc` or an HTTPS DNS record) or a connection is already pooled.
+//! [`WebSocketRequest::http3`] forces or disables that choice per socket;
+//! `Auto` falls back to HTTP/2 or HTTP/1.1 when the server does not enable
+//! extended `CONNECT` (including a `501` response). Redirects are never
 //! followed, `permessage-deflate` is not supported, and every handshake
 //! response is validated strictly.
 //!
@@ -168,17 +171,18 @@
 //! it completes within a short grace period after TCP. The next request to an
 //! origin that advertised `Alt-Svc` uses HTTP/3 directly.
 //!
-//! Client WebSocket connections remain on HTTP/1.1 or HTTP/2. HTTP/3 is never
-//! used for `http` URLs, for requests that override `Host`, or when the feature
-//! is disabled. Servers accept RFC 9220 WebSockets over HTTP/3. HTTP/3 connections are dedicated per origin, are never coalesced
+//! Client WebSocket connections use RFC 9220 over HTTP/3 when the origin
+//! advertises it or a connection is already pooled, or when
+//! [`WebSocketRequest::http3`] requires it. HTTP/3 is never used for `http`
+//! URLs or when the feature is disabled. Servers accept RFC 9220 WebSockets
+//! over HTTP/3. HTTP/3 connections are dedicated per origin, are never coalesced
 //! across origins, and count against
 //! [`ClientBuilder::max_connections_per_host`].
 //!
 //! `Alt-Svc` is trusted only from HTTPS responses and is cached in memory (it
 //! is never persisted to disk). Alternatives are validated for the origin and
 //! for privileged/unprivileged port changes. 0-RTT, connection coalescing,
-//! server push, HTTP datagrams/WebTransport, and WebSocket-over-HTTP/3 are not
-//! supported.
+//! server push, HTTP datagrams/WebTransport are not supported.
 //!
 //! [RFC 9460]: https://www.rfc-editor.org/rfc/rfc9460
 //! [RFC 7838]: https://www.rfc-editor.org/rfc/rfc7838
@@ -226,8 +230,9 @@
 //! - Idle connections are pooled per host. The default limits are 512 total
 //!   connections per host, 64 idle connections per host, and 512 idle
 //!   connections across all hosts.
-//! - WebSocket connections are dedicated. Every client frame is masked with a
-//!   fresh unpredictable key, server frames are never masked, and message,
+//! - WebSocket connections are dedicated and prefer HTTP/3 when the origin
+//!   advertises it or a connection is pooled. Every client frame is masked with
+//!   a fresh unpredictable key, server frames are never masked, and message,
 //!   frame, and fragment sizes are bounded by [`WebSocketConfig`]. Servers
 //!   additionally cap reassembly across all connections with
 //!   [`server::WebSocketServerConfig::max_buffered_bytes`](server::websocket::WebSocketServerConfig).

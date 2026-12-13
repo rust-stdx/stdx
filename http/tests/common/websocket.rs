@@ -444,7 +444,14 @@ pub struct WsServerConn {
 }
 
 impl WsServerConn {
-    fn new(io: Box<dyn ServerIo>, headers: HeaderMap, path: String, is_h2: bool, subprotocol: Option<String>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        io: Box<dyn ServerIo>,
+        headers: HeaderMap,
+        path: String,
+        is_h2: bool,
+        subprotocol: Option<String>,
+    ) -> Self {
         WsServerConn {
             io,
             headers,

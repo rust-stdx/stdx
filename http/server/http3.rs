@@ -996,11 +996,22 @@ async fn handle_request(
     let connection_error = Arc::new(AtomicU64::new(0));
     let body_received = Arc::new(AtomicU64::new(0));
     let recv = Arc::new(tokio::sync::Mutex::new(Some(recv)));
+    // A WebSocket tunnel is not an HTTP request body: message-level limits and
+    // the server-wide budget bound it, and a cumulative `max_body_bytes` cap
+    // would otherwise terminate a long-lived stream.
+    let reader_common = if extended_websocket {
+        HttpCommon {
+            max_body_bytes: 0,
+            ..common
+        }
+    } else {
+        common
+    };
     let reader = BodyReader {
         recv: recv.clone(),
         qpack,
         config,
-        common,
+        common: reader_common,
         declared,
         received: 0,
         remaining: 0,

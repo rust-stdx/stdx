@@ -182,10 +182,22 @@ pub(crate) fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
         }
         return;
     }
-    let mut position = offset & 3;
-    for byte in data {
-        *byte ^= key[position];
-        position = (position + 1) & 3;
+    // Non-zero offset: mask the leading bytes until the position is aligned
+    // to four, then use the same eight-byte XOR as the aligned path.
+    let start = offset & 3;
+    let head_len = (4 - start).min(data.len());
+    let (head, rest) = data.split_at_mut(head_len);
+    for (index, byte) in head.iter_mut().enumerate() {
+        *byte ^= key[(start + index) & 3];
+    }
+    let word = u64::from_ne_bytes([key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]]);
+    let (chunks, remainder) = rest.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let value = u64::from_ne_bytes(*chunk) ^ word;
+        *chunk = value.to_ne_bytes();
+    }
+    for (index, byte) in remainder.iter_mut().enumerate() {
+        *byte ^= key[index & 3];
     }
 }
 
@@ -328,6 +340,25 @@ mod tests {
     }
 
     #[test]
+    fn masks_at_every_offset() {
+        const KEY: [u8; 4] = [1, 2, 3, 4];
+        for len in 0..=64 {
+            for offset in 0..=7 {
+                let original: Vec<u8> = (0..len).map(|index| (index * 37 + 11) as u8).collect();
+                let mut data = original.clone();
+                apply_mask(&mut data, KEY, offset);
+                let mut expected = original.clone();
+                for (index, byte) in expected.iter_mut().enumerate() {
+                    *byte ^= KEY[(offset + index) & 3];
+                }
+                assert_eq!(data, expected, "len {len} offset {offset}");
+                apply_mask(&mut data, KEY, offset);
+                assert_eq!(data, original, "len {len} offset {offset} round trip");
+            }
+        }
+    }
+
+    #[test]
     fn close_payload_round_trip() {
         let frame = CloseFrame::new(CloseCode::NORMAL, "bye");
         let payload = encode_close(Some(frame.code), &frame.reason).unwrap();
@@ -365,6 +396,8 @@ mod allocation_tests {
     fn masking_is_allocation_free() {
         let mut data = [0u8; 1024];
         let (_, counters) = measure(|| apply_mask(&mut data, [1, 2, 3, 4], 0));
+        assert_eq!(counters.calls, 0);
+        let (_, counters) = measure(|| apply_mask(&mut data, [1, 2, 3, 4], 3));
         assert_eq!(counters.calls, 0);
     }
 }

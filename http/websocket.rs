@@ -1,7 +1,12 @@
 //! WebSocket support shared by the client and the server.
 //!
 //! The client implements the RFC 6455 opening handshake and framing over
-//! HTTP/1.1, and the RFC 8441 extended `CONNECT` handshake over HTTP/2.
+//! HTTP/1.1, the RFC 8441 extended `CONNECT` handshake over HTTP/2, and the
+//! RFC 9220 extended `CONNECT` handshake over HTTP/3. HTTP/3 is selected when
+//! the origin advertises it (`Alt-Svc` or an HTTPS DNS record) or a connection
+//! is already pooled; [`WebSocketRequest::http3`] can require or disable it,
+//! and an `Auto` connection falls back to HTTP/2 or HTTP/1.1 when the server
+//! does not enable extended `CONNECT`.
 //! The server side lives in [`crate::server::websocket`] and reuses the same
 //! frame state machine with the opposite role: it never masks outgoing frames
 //! and requires masked incoming frames.
@@ -62,6 +67,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 use url::Url;
 
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+use crate::http3::Http3;
 use crate::{
     Client,
     error::Error,
@@ -249,12 +256,17 @@ impl WebSocketConfig {
 #[cfg(feature = "http2")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WebSocketHttp2 {
-    /// Use HTTP/1.1 only.
+    /// Use HTTP/1.1 over TCP (HTTP/3 is still governed by
+    /// [`WebSocketRequest::http3`]).
     Disabled,
     /// Prefer HTTP/2 extended `CONNECT`, falling back to HTTP/1.1.
+    ///
+    /// When [`WebSocketRequest::http3`] selects HTTP/3, it takes precedence.
     #[default]
     Auto,
     /// Require HTTP/2 extended `CONNECT`.
+    ///
+    /// This also keeps the socket on TCP, so HTTP/3 is never attempted.
     Required,
 }
 
@@ -832,6 +844,8 @@ pub struct WebSocketRequest {
     pub(crate) config: WebSocketConfig,
     #[cfg(feature = "http2")]
     pub(crate) http2: WebSocketHttp2,
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    pub(crate) http3: Http3,
     pub(crate) timeout: Override<Duration>,
     pub(crate) headers_timeout: Override<Duration>,
     pub(crate) acquire_timeout: Override<Duration>,
@@ -851,6 +865,8 @@ impl WebSocketRequest {
             config: WebSocketConfig::default(),
             #[cfg(feature = "http2")]
             http2: WebSocketHttp2::default(),
+            #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+            http3: Http3::Auto,
             timeout: Override::Inherit,
             headers_timeout: Override::Inherit,
             acquire_timeout: Override::Inherit,
@@ -1002,6 +1018,18 @@ impl WebSocketRequest {
         self
     }
 
+    /// Sets the HTTP/3 WebSocket mode.
+    ///
+    /// [`Http3::Auto`] uses RFC 9220 when the origin advertises HTTP/3
+    /// (`Alt-Svc` or an HTTPS DNS record) or a connection is already pooled,
+    /// and falls back to HTTP/2 or HTTP/1.1. [`Http3::Required`] never falls
+    /// back, and [`Http3::Disabled`] keeps this socket on TCP.
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    pub fn http3(mut self, mode: Http3) -> Self {
+        self.http3 = mode;
+        self
+    }
+
     /// Returns the URL or path supplied to [`WebSocketRequest::new`].
     pub fn url(&self) -> &str {
         &self.url
@@ -1127,7 +1155,7 @@ impl WebSocket {
         subprotocol: Option<String>,
         response_headers: HeaderMap,
         config: WebSocketConfig,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
         #[cfg(feature = "http2")] bridge: Option<BridgeGuard>,
     ) -> Self {
         WebSocket {
@@ -1137,7 +1165,7 @@ impl WebSocket {
             subprotocol,
             response_headers,
             config,
-            _permit: Some(permit),
+            _permit: permit,
             #[cfg(feature = "http2")]
             bridge,
         }

@@ -1284,6 +1284,23 @@ impl Client {
         &self.inner.pool
     }
 
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    pub(crate) fn http3_pool(&self) -> Option<&Arc<Http3Pool>> {
+        self.inner.http3.as_ref()
+    }
+
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    pub(crate) fn http3_mode(&self) -> Http3 {
+        self.inner.http3_mode
+    }
+
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    pub(crate) fn observe_alt_svc(&self, url: &Url, headers: &HeaderMap) {
+        if let Some(http3) = &self.inner.http3 {
+            http3.observe_response(url, headers);
+        }
+    }
+
     #[cfg(feature = "websocket")]
     pub(crate) fn default_headers(&self) -> &HeaderMap {
         &self.inner.config.default_headers

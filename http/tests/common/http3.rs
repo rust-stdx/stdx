@@ -25,7 +25,11 @@ use quic::{
     Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, SystemRandom, TransportConfig,
     protocol::token::TokenKey, rustls::ServerConfigImpl,
 };
-use tokio::{net::UdpSocket, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UdpSocket,
+    task::JoinHandle,
+};
 
 const MAX_FRAME: u64 = 1024 * 1024;
 
@@ -48,6 +52,7 @@ pub struct H3RequestStream {
     recv: RecvStream,
     qpack: Option<Arc<std::sync::Mutex<ServerQpack>>>,
     qpack_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    protocol: Option<String>,
 }
 
 /// A tiny server-side QPACK encoder used by the dynamic-table tests.
@@ -92,6 +97,7 @@ impl H3RequestStream {
             recv,
             qpack: None,
             qpack_tx: None,
+            protocol: None,
         }
     }
 
@@ -103,6 +109,60 @@ impl H3RequestStream {
         self.qpack = qpack;
         self.qpack_tx = qpack_tx;
         self
+    }
+
+    /// Returns `true` when the request is an RFC 8441/9220 extended
+    /// `CONNECT` with `:protocol: websocket`.
+    pub fn is_extended_websocket(&self) -> bool {
+        self.protocol.as_deref() == Some("websocket")
+    }
+
+    /// Splits the request stream into an AsyncRead/AsyncWrite object carrying
+    /// the WebSocket frame stream inside HTTP/3 DATA frames.
+    pub fn into_ws_io(self) -> Box<dyn super::websocket::ServerIo> {
+        let H3RequestStream {
+            mut send,
+            mut recv,
+            ..
+        } = self;
+        let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let (mut read_half, mut write_half) = tokio::io::split(server_io);
+        tokio::spawn(async move {
+            loop {
+                let Ok(Some((frame_type, length))) = frame::read_frame_header(&mut recv, MAX_FRAME as usize).await
+                else {
+                    break;
+                };
+                let Ok(payload) = frame::read_payload(&mut recv, length, MAX_FRAME as usize).await else {
+                    break;
+                };
+                if frame_type == FrameType::Data && !payload.is_empty() && write_half.write_all(&payload).await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = write_half.shutdown().await;
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8 * 1024];
+            loop {
+                match read_half.read(&mut buf).await {
+                    Ok(0) => {
+                        let _ = send.finish();
+                        break;
+                    }
+                    Ok(n) => {
+                        let mut out = BytesMut::new();
+                        frame::encode_frame(FrameType::Data, &buf[..n], &mut out);
+                        if send.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Box::new(client_io)
     }
 
     /// Sends an arbitrary byte sequence on the request stream.
@@ -169,6 +229,7 @@ impl H3RequestStream {
         let head = decoder
             .decode_request(&block)
             .map_err(|error| H3StreamError(error.to_string()))?;
+        self.protocol = head.protocol.clone();
         let uri = head.path.parse::<Uri>().unwrap_or_else(|_| Uri::from_static("/"));
         let mut request = Request::builder()
             .method(head.method)
@@ -245,6 +306,10 @@ impl H3RequestStream {
     }
 
     /// Finishes the response stream.
+    pub fn reset(&mut self, code: u64) -> Result<(), H3StreamError> {
+        self.send.reset(code).map_err(|error| H3StreamError(error.to_string()))
+    }
+
     pub async fn finish(&mut self) -> Result<(), H3StreamError> {
         self.send.finish().map_err(|error| H3StreamError(error.to_string()))
     }
@@ -403,7 +468,10 @@ async fn serve_connection(
     });
 
     let mut payload = BytesMut::new();
-    for (id, value) in Settings::local_pairs() {
+    let mut settings_pairs = Settings::local_pairs();
+    // Advertise RFC 9220 extended CONNECT so a client may use it.
+    settings_pairs.push((0x08, 1));
+    for (id, value) in settings_pairs {
         frame::encode_varint(id, &mut payload);
         frame::encode_varint(value, &mut payload);
     }
@@ -466,6 +534,35 @@ async fn open_typed_uni(connection: &quic::Connection, stream_type: u64) -> Resu
     frame::encode_varint(stream_type, &mut out);
     send.write_all(&out).await.map_err(|_| ())?;
     Ok(send)
+}
+
+/// An independent server-side WebSocket echo handler over HTTP/3.
+pub fn ws_echo_handler() -> H3Handler {
+    Arc::new(|request, mut stream| {
+        Box::pin(async move {
+            if !stream.is_extended_websocket() {
+                let response = http::Response::builder()
+                    .status(http::StatusCode::BAD_REQUEST)
+                    .body(())
+                    .unwrap();
+                let _ = stream.send_response(response).await;
+                return;
+            }
+            let response = http::Response::builder().status(http::StatusCode::OK).body(()).unwrap();
+            if stream.send_response(response).await.is_err() {
+                return;
+            }
+            let io = stream.into_ws_io();
+            let mut conn = super::websocket::WsServerConn::new(
+                io,
+                request.headers().clone(),
+                request.uri().path().to_owned(),
+                false,
+                None,
+            );
+            let _ = conn.echo().await;
+        })
+    })
 }
 
 pub fn echo_handler() -> H3Handler {

@@ -1,4 +1,4 @@
-//! The WebSocket opening handshake (RFC 6455 and RFC 8441).
+//! The WebSocket opening handshake (RFC 6455, RFC 8441, and RFC 9220).
 
 use std::{
     collections::HashSet,
@@ -7,9 +7,13 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+use std::{future::Future, sync::Arc};
 
 use base64::Alphabet;
 use bytes::Bytes;
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+use bytes::BytesMut;
 use crypto::{Hasher, sha1::Sha1};
 use futures_util::{Stream, StreamExt};
 use random::{SystemRng, TryRng};
@@ -24,6 +28,12 @@ use url::Url;
 #[cfg(feature = "http2")]
 use super::WebSocketHttp2;
 use super::{HandshakeError, WebSocket, WebSocketRequest};
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+use crate::http3::{
+    Http3,
+    client::IncomingBody,
+    connection::{H3Conn, H3WebSocket, StreamSlot},
+};
 use crate::{
     client::Client,
     connector::{Alpn, PoolKey, RawConn, authority_of},
@@ -65,6 +75,57 @@ pub(crate) async fn connect(client: &Client, request: WebSocketRequest) -> Resul
     let ws_url = normalize_ws_url(&url);
     let deadlines = deadlines(client, &mapped, &request);
 
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    {
+        #[cfg(feature = "http2")]
+        if request.http3 == Http3::Required && request.http2 == WebSocketHttp2::Required {
+            return Err(Error::WebSocketUrl("cannot require both HTTP/2 and HTTP/3 WebSockets".into()));
+        }
+
+        let http3_required = request.http3 == Http3::Required;
+        if http3_required && !tls {
+            return Err(Error::WebSocketUrl("HTTP/3 WebSockets require a wss:// or https:// URL".into()));
+        }
+        if http3_required && (client.http3_mode() == Http3::Disabled || client.http3_pool().is_none()) {
+            return Err(Error::Http3(crate::Http3Error::Unsupported));
+        }
+
+        #[cfg(feature = "http2")]
+        let http2_required = request.http2 == WebSocketHttp2::Required;
+        #[cfg(not(feature = "http2"))]
+        let http2_required = false;
+
+        let mut eligible =
+            !http2_required && tls && client.http3_mode() != Http3::Disabled && request.http3 != Http3::Disabled;
+        if eligible && http3_required {
+            eligible = client.http3_pool().is_some();
+        } else if eligible {
+            eligible = client.http3_mode() == Http3::Required;
+            if !eligible && let Some(pool) = client.http3_pool() {
+                // A live connection is always usable; a fresh attempt on an
+                // advertised origin is skipped while HTTP/3 is in backoff.
+                eligible = pool.has_live_connection(&mapped)
+                    || (!pool.in_backoff(&mapped) && pool.advertised(&mapped, &deadlines).await);
+            }
+        }
+
+        if eligible {
+            match connect_h3(client, &request, &mapped, &ws_url, deadlines).await {
+                Ok(websocket) => return Ok(websocket),
+                Err(error) if request.http3 == Http3::Auto && should_fallback_h3(&error) => {
+                    // A server that simply lacks extended CONNECT is not a
+                    // connection failure: keep HTTP/3 for ordinary requests.
+                    if is_connection_failure_h3(&error)
+                        && let Some(pool) = client.http3_pool()
+                    {
+                        pool.suppress_origin(&mapped);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     #[cfg(feature = "http2")]
     {
         let mode = request.http2;
@@ -86,6 +147,114 @@ pub(crate) async fn connect(client: &Client, request: WebSocketRequest) -> Resul
     }
 
     connect_once(client, &request, &key, &mapped, &ws_url, deadlines, Alpn::Http1).await
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+async fn connect_h3(
+    client: &Client,
+    request: &WebSocketRequest,
+    mapped: &Url,
+    ws_url: &Url,
+    deadlines: Deadlines,
+) -> Result<WebSocket, Error> {
+    let pool = client
+        .http3_pool()
+        .ok_or(Error::Http3(crate::Http3Error::Unsupported))?;
+    let connection = pool.connect(mapped, &deadlines).await?;
+    let authority = authority_of(mapped);
+    let headers = build_headers(client, request, &authority, true, "")?;
+    let H3WebSocket {
+        parts,
+        body,
+        mut send,
+        conn,
+        slot,
+    } = pool.open_websocket(connection, mapped, &headers, &deadlines).await?;
+
+    let status = parts.status;
+    if !status.is_success() {
+        let body = read_body_capped(body, deadlines.read).await;
+        let _ = send.reset(crate::http3::H3_REQUEST_CANCELLED);
+        return Err(HandshakeError::response(
+            status,
+            parts.headers.clone(),
+            body,
+            format!("unexpected handshake status {status}"),
+        )
+        .into());
+    }
+    if parts.headers.contains_key("sec-websocket-accept")
+        || parts.headers.contains_key("sec-websocket-key")
+        || parts.headers.contains_key("sec-websocket-extensions")
+        || parts.headers.contains_key(crate::http_types::header::CONTENT_LENGTH)
+        || parts.headers.contains_key(crate::http_types::header::TRANSFER_ENCODING)
+    {
+        let _ = send.reset(crate::http3::H3_REQUEST_CANCELLED);
+        return Err(HandshakeError::response(
+            status,
+            parts.headers.clone(),
+            Bytes::new(),
+            "invalid extended CONNECT response",
+        )
+        .into());
+    }
+    let subprotocol = match validate_response_subprotocol(&parts, &request.subprotocols) {
+        Ok(subprotocol) => subprotocol,
+        Err(error) => {
+            let _ = send.reset(crate::http3::H3_REQUEST_CANCELLED);
+            return Err(error.into());
+        }
+    };
+    let response_headers = parts.headers.clone();
+    client.observe_alt_svc(mapped, &response_headers);
+    let io = H3Io::new(send, body, conn, slot);
+    Ok(WebSocket::new(
+        Box::new(io),
+        ws_url.clone(),
+        Version::HTTP_3,
+        subprotocol,
+        response_headers,
+        request.config,
+        None,
+        #[cfg(feature = "http2")]
+        None,
+    ))
+}
+
+/// Returns `true` when an HTTP/3 error means the connection itself failed.
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+fn is_connection_failure_h3(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http3(
+            crate::Http3Error::Connect(_)
+                | crate::Http3Error::Handshake(_)
+                | crate::Http3Error::NoSupportedProtocol
+                | crate::Http3Error::ConnectionClosed { .. }
+                | crate::Http3Error::GoAway
+                | crate::Http3Error::Io(_),
+        )
+    )
+}
+
+/// Returns `true` when an `Auto` HTTP/3 WebSocket may be retried over TCP.
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+fn should_fallback_h3(error: &Error) -> bool {
+    match error {
+        Error::Http3(
+            crate::Http3Error::Connect(_)
+            | crate::Http3Error::Handshake(_)
+            | crate::Http3Error::NoSupportedProtocol
+            | crate::Http3Error::ConnectionClosed {
+                ..
+            }
+            | crate::Http3Error::GoAway
+            | crate::Http3Error::ExtendedConnectNotSupported
+            | crate::Http3Error::Io(_),
+        ) => true,
+        Error::WebSocketHandshake(handshake) => handshake.status() == Some(StatusCode::NOT_IMPLEMENTED),
+        _ => false,
+    }
 }
 
 async fn connect_once(
@@ -116,7 +285,7 @@ async fn connect_once(
             sender,
         } => {
             let headers = build_headers(client, request, &authority, true, &ws_key)?;
-            handshake_h2(request, mapped, ws_url, headers, deadlines, sender, permit, &authority).await
+            handshake_h2(client, request, mapped, ws_url, headers, deadlines, sender, permit, &authority).await
         }
     }
 }
@@ -134,6 +303,7 @@ async fn handshake_h1(
     ws_key: &str,
     authority: &str,
 ) -> Result<WebSocket, Error> {
+    let _ = client;
     let uri: Uri = crate::http_types::uri::parse_path_and_query(&path_and_query(mapped), false)
         .map_err(|error| Error::InvalidResponse(format!("invalid request URI: {error}")))?;
     let mut http_request = HttpRequest::builder().method(Method::GET).uri(uri).body(Bytes::new())?;
@@ -164,6 +334,8 @@ async fn handshake_h1(
     let subprotocol = validate_h1_response(&response.parts, ws_key, &request.subprotocols)?;
     let version = response.version();
     let response_headers = response.headers().clone();
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    client.observe_alt_svc(mapped, &response_headers);
     let upgrade = response
         .parts
         .extensions
@@ -184,7 +356,7 @@ async fn handshake_h1(
         subprotocol,
         response_headers,
         request.config,
-        permit,
+        Some(permit),
         #[cfg(feature = "http2")]
         None,
     ))
@@ -237,6 +409,7 @@ impl AsyncWrite for UpgradedIo {
 #[cfg(feature = "http2")]
 #[allow(clippy::too_many_arguments)]
 async fn handshake_h2(
+    client: &Client,
     request: &WebSocketRequest,
     mapped: &Url,
     ws_url: &Url,
@@ -246,6 +419,7 @@ async fn handshake_h2(
     permit: OwnedSemaphorePermit,
     authority: &str,
 ) -> Result<WebSocket, Error> {
+    let _ = client;
     let uri: Uri = crate::http_types::uri::parse_path_and_query(&path_and_query(mapped), false)
         .map_err(|error| Error::InvalidResponse(format!("invalid request URI: {error}")))?;
     let mut http_request = HttpRequest::builder()
@@ -294,6 +468,8 @@ async fn handshake_h2(
     let subprotocol = validate_h2_response(&response.parts, &request.subprotocols)?;
     let version = response.version();
     let response_headers = response.headers().clone();
+    #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+    client.observe_alt_svc(mapped, &response_headers);
     let body = response.into_body();
 
     // Bridge the HTTP/2 DATA stream to a duplex I/O object. This keeps the
@@ -347,7 +523,7 @@ async fn handshake_h2(
         subprotocol,
         response_headers,
         request.config,
-        permit,
+        Some(permit),
         #[cfg(feature = "http2")]
         Some(crate::websocket::BridgeGuard::new(vec![body_task, write_task])),
     ))
@@ -737,6 +913,138 @@ fn is_token(value: &str) -> bool {
 #[cfg(feature = "http2")]
 fn should_fallback(error: &Error) -> bool {
     matches!(error, Error::Http2(_) | Error::WebSocketHandshake(_) | Error::WebSocket(_))
+}
+
+/// Adapts one RFC 9220 QUIC stream to the WebSocket frame core.
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+struct H3Io {
+    send: Option<quic::SendStream>,
+    body: IncomingBody,
+    read_buf: Bytes,
+    pending: Option<Pin<Box<dyn Future<Output = Result<(), quic::WriteError>> + Send>>>,
+    pending_len: usize,
+    finished: bool,
+    _conn: Arc<H3Conn>,
+    _slot: StreamSlot,
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+impl H3Io {
+    fn new(send: quic::SendStream, body: IncomingBody, conn: Arc<H3Conn>, slot: StreamSlot) -> Self {
+        H3Io {
+            send: Some(send),
+            body,
+            read_buf: Bytes::new(),
+            pending: None,
+            pending_len: 0,
+            finished: false,
+            _conn: conn,
+            _slot: slot,
+        }
+    }
+
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        match pending.as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => {
+                self.pending = None;
+                Poll::Ready(Ok(self.pending_len))
+            }
+            Poll::Ready(Err(error)) => {
+                self.pending = None;
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+impl AsyncRead for H3Io {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let take = self.read_buf.len().min(buf.remaining());
+                buf.put_slice(&self.read_buf[..take]);
+                self.read_buf = self.read_buf.slice(take..);
+                return Poll::Ready(Ok(()));
+            }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.body).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => self.read_buf = chunk,
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error.to_string())));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+impl AsyncWrite for H3Io {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let Some(send) = self.send.as_ref() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        if self.pending.is_some() {
+            return self.poll_pending(cx);
+        }
+        let mut framed = BytesMut::with_capacity(data.len() + 8);
+        crate::http3::frame::encode_data_header(data.len() as u64, &mut framed);
+        framed.extend_from_slice(data);
+        let payload = framed.freeze();
+        let mut send = send.clone();
+        self.pending_len = data.len();
+        self.pending = Some(Box::pin(async move { send.write_bytes(payload).await }));
+        self.poll_pending(cx)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_some() {
+            match self.poll_pending(cx) {
+                Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_some() {
+            match self.poll_pending(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if let Some(mut send) = self.send.take() {
+            let _ = send.finish();
+        }
+        self.finished = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
+impl Drop for H3Io {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(mut send) = self.send.take()
+        {
+            let _ = send.reset(crate::http3::H3_REQUEST_CANCELLED);
+        }
+    }
 }
 
 #[cfg(test)]
