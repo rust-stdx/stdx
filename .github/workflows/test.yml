@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TARGET: x86_64-unknown-linux-gnu
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +55,7 @@ jobs:
     runs-on: ubuntu-26.04-arm
     env:
       TARGET: aarch64-unknown-linux-gnu
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,6 +80,7 @@ jobs:
     runs-on: macos-latest
     env:
       TARGET: aarch64-apple-darwin
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,6 +97,8 @@ jobs:
 
   test_miri:
     runs-on: ubuntu-latest
+    env:
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,6 +110,8 @@ jobs:
 
   test_wasm:
     runs-on: ubuntu-latest
+    env:
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,6 +131,8 @@ jobs:
   fuzz_cache:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,6 +146,8 @@ jobs:
   fuzz_dns:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +169,8 @@ jobs:
   fuzz_quic:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
