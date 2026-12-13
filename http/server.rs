@@ -140,6 +140,38 @@
 //! # }
 //! ```
 //!
+//! # WebSockets
+//!
+//! With the `websocket` feature, enabling [`HttpServerConfig::websocket`]
+//! accepts `Upgrade: websocket` on HTTP/1.1 and extended `CONNECT` (RFC 8441
+//! and RFC 9220) on HTTP/2 and HTTP/3 automatically. A route opts in by
+//! returning a [`WebSocketUpgrade`] response:
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))] {
+//! use http::{Request, Response, server::{Router, websocket::{ServerWebSocket, WebSocketUpgrade}}};
+//!
+//! async fn chat(mut request: Request) -> Result<Response, Response> {
+//!     let upgrade = WebSocketUpgrade::from_request(&mut request)?;
+//!     Ok(upgrade.on_upgrade(|mut socket: ServerWebSocket| async move {
+//!         while let Ok(message) = socket.receive().await {
+//!             if socket.send(message).await.is_err() {
+//!                 break;
+//!             }
+//!         }
+//!     }))
+//! }
+//!
+//! let app = Router::new().websocket("/chat", chat);
+//! # let _ = app;
+//! # }
+//! ```
+//!
+//! `Origin` is validated with
+//! [`OriginPolicy::SameOrigin`](websocket::OriginPolicy) by default. Upgrade
+//! requests that carry a body are rejected, a non-`101` response to an upgrade
+//! attempt closes the connection, and `permessage-deflate` is never selected.
+//!
 //! # Body handling
 //!
 //! Request bodies are streamed to the handler through
@@ -156,7 +188,11 @@
 //!
 //! By default `max_connections` is `32_000`, `max_connections_per_ip` is `0`
 //! (unlimited), `max_body_bytes` is 256 MiB, and `max_response_body_bytes` is
-//! `0` (unlimited). A limit of `0` disables that limit.
+//! `0` (unlimited). A limit of `0` disables that limit. With the `websocket`
+//! feature, `websocket` defaults to `Some(..)`: upgrades are accepted on every
+//! enabled HTTP version, each connection may reassemble 16 MiB messages, and
+//! the server buffers at most 64 MiB of partial messages across all
+//! connections.
 //!
 //! HTTP/2 is enabled by default. TLS connections negotiate it with ALPN;
 //! plaintext connections use prior knowledge (h2c). `Upgrade: h2c` is never
@@ -186,6 +222,8 @@ mod http2;
 mod http3;
 mod listener;
 mod router;
+#[cfg(feature = "websocket")]
+pub mod websocket;
 
 pub use config::{Http1Config, Http2Config, Http3Config, HttpServer, HttpServerConfig, TlsConfigProvider};
 #[cfg(feature = "http3")]
@@ -196,6 +234,10 @@ pub use listener::{Connection, ConnectionMeta, HttpListener, IntoHttpListener, S
 #[cfg(feature = "http3")]
 pub use listener::{Http3Listener, IntoHttp3Listener};
 pub use router::Router;
+#[cfg(feature = "websocket")]
+pub use websocket::{
+    OriginPolicy, ServerWebSocket, WebSocketHandler, WebSocketServerConfig, WebSocketUpgrade, WebSocketUpgradeError,
+};
 
 pub use crate::{
     Request, Response,

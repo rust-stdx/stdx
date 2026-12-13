@@ -12,11 +12,15 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
 use quic::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream};
+#[cfg(feature = "websocket")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
     task::JoinSet,
     time::{Instant, timeout},
 };
 
+#[cfg(feature = "websocket")]
+use super::websocket::{ExtendedWebSocket, WebSocketSupport, serve_upgraded, take_on_upgrade};
 use super::{
     config::{Http3Config, HttpCommon, ServerState, drain_connections},
     error::Error,
@@ -140,11 +144,8 @@ pub(crate) fn endpoint_from_socket(
     transport.max_concurrent_uni_streams(quic::VarInt::from_u32(config.max_concurrent_uni_streams));
     transport.receive_window(quic::VarInt::from_u32(1024 * 1024));
     transport.stream_receive_window(quic::VarInt::from_u32(128 * 1024));
-    transport.send_window(1024 * 1024);
     server.transport_config(Arc::new(transport));
     server.max_incoming(1024);
-    server.incoming_buffer_size(64 * 1024);
-    server.incoming_buffer_size_total(8 * 1024 * 1024);
 
     socket.set_nonblocking(true)?;
     let runtime = quic::default_runtime().ok_or_else(|| Error::Listener("no async runtime for QUIC".into()))?;
@@ -161,6 +162,7 @@ pub(crate) async fn run(
     common: HttpCommon,
     default_headers: Arc<HeaderMap>,
     shutdown: Option<BoxFuture<'static, ()>>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
 ) -> Result<(), Error> {
     let local = LocalAddr::Inet(listener.local_address());
     let mut connections = JoinSet::new();
@@ -183,6 +185,8 @@ pub(crate) async fn run(
                 let state = state.clone();
                 let local = local.clone();
                 let default_headers = default_headers.clone();
+                #[cfg(feature = "websocket")]
+                let websocket = websocket.clone();
                 connections.spawn(async move {
                     let Ok(connecting) = incoming.accept() else {
                         return;
@@ -240,6 +244,8 @@ pub(crate) async fn run(
                         default_headers,
                         context,
                         limits,
+                        #[cfg(feature = "websocket")]
+                        websocket.clone(),
                     )
                     .await;
                 });
@@ -268,13 +274,18 @@ pub(crate) async fn serve_connection(
     default_headers: Arc<HeaderMap>,
     context: ConnectionContext,
     limits: Arc<RequestLimits>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
 ) -> Result<(), Error> {
     // The peer must grant at least the three unidirectional streams required
     // by RFC 9114 §6.2. A malicious peer can otherwise pin this connection
     // (and its admission permit) forever by refusing stream credit.
+    #[cfg(feature = "websocket")]
+    let connect_protocol = websocket.is_some();
+    #[cfg(not(feature = "websocket"))]
+    let connect_protocol = false;
     let setup = async {
         let mut control = open_uni(&connection, STREAM_CONTROL).await?;
-        send_settings(&mut control, &config).await?;
+        send_settings(&mut control, &config, connect_protocol).await?;
         let encoder = open_uni(&connection, STREAM_QPACK_ENCODER).await?;
         let decoder = open_uni(&connection, STREAM_QPACK_DECODER).await?;
         Ok::<_, Error>((control, encoder, decoder))
@@ -350,32 +361,42 @@ pub(crate) async fn serve_connection(
         let default_headers = default_headers.clone();
         let peer_max_field_section = peer_max_field_section.clone();
         let dispatch = dispatch.clone();
+        #[cfg(feature = "websocket")]
+        let websocket = websocket.clone();
+        #[cfg(feature = "websocket")]
+        let websocket_shutdown = state.websocket_shutdown();
+        let mut timeout_send = send.clone();
+        let mut timeout_recv = recv.clone();
         requests.spawn(async move {
-            match timeout(
-                common.request_timeout,
-                handle_request(
-                    recv,
-                    send,
-                    qpack,
-                    handler,
-                    context,
-                    limits,
-                    config,
-                    common,
-                    default_headers,
-                    peer_max_field_section.clone(),
-                    dispatch,
-                ),
+            match handle_request(
+                recv,
+                send,
+                qpack,
+                handler,
+                context,
+                limits,
+                config,
+                common,
+                default_headers,
+                peer_max_field_section.clone(),
+                dispatch,
+                #[cfg(feature = "websocket")]
+                websocket,
+                #[cfg(feature = "websocket")]
+                websocket_shutdown,
             )
             .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(RequestFailure::Connection(code))) => {
+                Ok(()) => {}
+                Err(RequestFailure::Connection(code)) => {
                     connection.close(u64::from(code), b"request error");
                     closed.store(true, Ordering::Release);
                 }
-                Ok(Err(RequestFailure::Stream)) | Err(_) => {}
+                Err(RequestFailure::Stream) => {}
             }
+            // A cancelled or failed request may leave a half-open stream.
+            let _ = timeout_send.finish();
+            let _ = timeout_recv.stop(http3::H3_REQUEST_CANCELLED);
         });
     }
     if goaway {
@@ -410,8 +431,13 @@ async fn open_uni(connection: &Connection, stream_type: u64) -> Result<SendStrea
     Ok(send)
 }
 
-async fn send_settings(send: &mut SendStream, config: &Http3Config) -> Result<(), Error> {
-    let pairs = Settings::local_pairs_with_qpack(config.max_field_section_size as u64, 0);
+async fn send_settings(
+    send: &mut SendStream,
+    config: &Http3Config,
+    enable_connect_protocol: bool,
+) -> Result<(), Error> {
+    let pairs =
+        Settings::local_pairs_with_qpack_and_connect(config.max_field_section_size as u64, 0, enable_connect_protocol);
     let mut payload = BytesMut::new();
     for (id, value) in pairs {
         frame::encode_varint(id, &mut payload);
@@ -840,6 +866,8 @@ async fn handle_request(
     default_headers: Arc<HeaderMap>,
     peer_max_field_section: Arc<AtomicU64>,
     dispatch: Arc<DispatchBudget>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
+    #[cfg(feature = "websocket")] websocket_shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<(), RequestFailure> {
     let frame_type_and_length = match frame::read_frame_header(&mut recv, config.max_header_block).await {
         Ok(value) => value,
@@ -888,24 +916,43 @@ async fn handle_request(
         reset(&mut send, &mut recv, http3::H3_MESSAGE_ERROR);
         return Ok(());
     }
-    if head.method == Method::CONNECT {
+    #[cfg(feature = "websocket")]
+    let extended_websocket =
+        head.method == Method::CONNECT && head.protocol.as_deref() == Some("websocket") && websocket.is_some();
+    #[cfg(not(feature = "websocket"))]
+    #[allow(unused_variables)]
+    let extended_websocket = false;
+    if head.method == Method::CONNECT && !extended_websocket {
         reset(&mut send, &mut recv, http3::H3_MESSAGE_ERROR);
         return Ok(());
     }
-    if head.headers.get(EXPECT).is_some_and(|value| {
-        value
-            .to_str()
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
-    }) {
+    if extended_websocket
+        && (head.headers.contains_key(CONTENT_LENGTH)
+            || head.headers.contains_key(crate::http_types::header::TRANSFER_ENCODING))
+    {
+        reset(&mut send, &mut recv, http3::H3_MESSAGE_ERROR);
+        return Ok(());
+    }
+    if !extended_websocket
+        && head.headers.get(EXPECT).is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+        })
+    {
         let block = QpackEncoder::new().encode(&[(b":status", b"100")]);
         let mut out = BytesMut::new();
         frame::encode_frame(FrameType::Headers, &block, &mut out);
         send.write_all(&out).await.map_err(|_| RequestFailure::Stream)?;
     }
-    let declared = match content_length(&head.headers) {
-        Ok(declared) => declared,
-        Err(_) => {
-            return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+    let declared = if extended_websocket {
+        None
+    } else {
+        match content_length(&head.headers) {
+            Ok(declared) => declared,
+            Err(_) => {
+                return reject(&mut send, &mut recv, StatusCode::BAD_REQUEST, common, &default_headers).await;
+            }
         }
     };
     if common.max_body_bytes != 0
@@ -966,9 +1013,17 @@ async fn handle_request(
         connection_error: connection_error.clone(),
         body_received: body_received.clone(),
     };
-    let body = RequestBody::stream(futures_util::stream::unfold(reader, |mut reader| async move {
-        reader.next_chunk().await.map(|item| (item, reader))
-    }));
+    #[cfg_attr(not(feature = "websocket"), allow(unused_variables))]
+    let (body, upgrade_reader) = if extended_websocket {
+        (RequestBody::empty(), Some(reader))
+    } else {
+        (
+            RequestBody::stream(futures_util::stream::unfold(reader, |mut reader| async move {
+                reader.next_chunk().await.map(|item| (item, reader))
+            })),
+            None,
+        )
+    };
     let server = ServerContext {
         connection: Arc::new(context),
         limits,
@@ -979,7 +1034,8 @@ async fn handle_request(
         route: None,
         params: small_collections::SmallVec::new(),
     };
-    let parts = Parts {
+    #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+    let mut parts = Parts {
         method: head.method,
         uri,
         version: Version::HTTP_3,
@@ -987,6 +1043,13 @@ async fn handle_request(
         extensions: Default::default(),
         server: Some(server),
     };
+    #[cfg(feature = "websocket")]
+    if extended_websocket {
+        let support = websocket.as_ref().expect("checked above");
+        parts.extensions.insert(ExtendedWebSocket {
+            config: support.config.connection,
+        });
+    }
     let request = Request::from_parts(parts, body);
     let recv_reset = {
         let guard = recv.lock().await;
@@ -1028,18 +1091,20 @@ async fn handle_request(
         cancel_shared(&mut send, &recv).await;
         return Ok(());
     }
-    let response = match timeout(common.request_timeout, AssertUnwindSafe(handler.call(request)).catch_unwind()).await {
-        Ok(Ok(Ok(response))) | Ok(Ok(Err(response))) => response,
-        Ok(Err(_)) => Response::from(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(_) => {
-            let _ = send.reset(http3::H3_REQUEST_CANCELLED);
-            let mut guard = recv.lock().await;
-            if let Some(mut stream) = guard.take() {
-                let _ = stream.stop(http3::H3_REQUEST_CANCELLED);
+    #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+    let mut response =
+        match timeout(common.request_timeout, AssertUnwindSafe(handler.call(request)).catch_unwind()).await {
+            Ok(Ok(Ok(response))) | Ok(Ok(Err(response))) => response,
+            Ok(Err(_)) => Response::from(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(_) => {
+                let _ = send.reset(http3::H3_REQUEST_CANCELLED);
+                let mut guard = recv.lock().await;
+                if let Some(mut stream) = guard.take() {
+                    let _ = stream.stop(http3::H3_REQUEST_CANCELLED);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
+        };
     if qpack_failed.load(Ordering::Acquire) {
         return Err(RequestFailure::Connection(http3::QPACK_DECOMPRESSION_FAILED as u32));
     }
@@ -1050,6 +1115,85 @@ async fn handle_request(
     if length_mismatch.load(Ordering::Acquire) {
         let _ = send.reset(http3::H3_MESSAGE_ERROR);
         return Ok(());
+    }
+    #[cfg(feature = "websocket")]
+    if let Some(on_upgrade) = take_on_upgrade(&mut response) {
+        if let Some(support) = websocket
+            && on_upgrade.is_extended_connect()
+        {
+            let mut response = response;
+            response.status_mut().clone_from(&StatusCode::OK);
+            for name in [
+                "sec-websocket-accept",
+                "sec-websocket-key",
+                "sec-websocket-extensions",
+                "content-length",
+                "transfer-encoding",
+            ] {
+                response.headers_mut().remove(name);
+            }
+            let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(2);
+            fields.push((b":status", b"200"));
+            if let Some(protocol) = on_upgrade.protocol() {
+                fields.push((b"sec-websocket-protocol", protocol.as_bytes()));
+            }
+            let block = QpackEncoder::new().encode(&fields);
+            let mut out = BytesMut::new();
+            frame::encode_frame(FrameType::Headers, &block, &mut out);
+            if send.write_all(&out).await.is_err() {
+                return Ok(());
+            }
+            let Some(mut reader) = upgrade_reader else {
+                return Ok(());
+            };
+            let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+            let (mut read_half, mut write_half) = tokio::io::split(server_io);
+            let mut outbound_send = send.clone();
+            let outbound = tokio::spawn(async move {
+                let mut buf = [0u8; 8 * 1024];
+                loop {
+                    match read_half.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = outbound_send.finish();
+                            break;
+                        }
+                        Ok(n) => {
+                            let mut out = BytesMut::with_capacity(n + 16);
+                            frame::encode_frame(FrameType::Data, &buf[..n], &mut out);
+                            if outbound_send.write_all(&out).await.is_err() {
+                                let _ = outbound_send.reset(http3::H3_REQUEST_CANCELLED);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = outbound_send.reset(http3::H3_REQUEST_CANCELLED);
+                            break;
+                        }
+                    }
+                }
+            });
+            let inbound = tokio::spawn(async move {
+                while let Some(chunk) = reader.next_chunk().await {
+                    match chunk {
+                        Ok(chunk) => {
+                            if write_half.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = write_half.shutdown().await;
+            });
+            serve_upgraded(on_upgrade, Box::new(client_io), None, &support, Some(websocket_shutdown)).await;
+            for mut handle in [inbound, outbound] {
+                if timeout(std::time::Duration::from_secs(1), &mut handle).await.is_err() {
+                    handle.abort();
+                }
+            }
+            return Ok(());
+        }
+        response = Response::from(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let max_response = common.max_response_body_bytes;
     let response = match response.body().len() {

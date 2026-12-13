@@ -7,6 +7,8 @@
 //! reset, empty-DATA and CONTINUATION limits, and `:authority` / `Host`
 //! consistency.
 
+#[cfg(feature = "websocket")]
+use std::future::Future;
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -20,9 +22,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "websocket")]
+use bytes::Buf;
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, Stream, StreamExt};
 use small_collections::SmallVec;
+#[cfg(feature = "websocket")]
+use tokio::io::ReadBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf},
     sync::mpsc,
@@ -30,6 +36,8 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(feature = "websocket")]
+use super::websocket::{ExtendedWebSocket, WebSocketSupport, serve_upgraded, take_on_upgrade};
 use super::{
     config::{Http2Config, HttpCommon, ServerState},
     error::Error,
@@ -58,7 +66,6 @@ const ERROR_INTERNAL: u32 = 0x02;
 const ERROR_REFUSED_STREAM: u32 = 0x07;
 const ERROR_CANCEL: u32 = 0x08;
 
-const MAX_SETTINGS_FRAMES: u32 = 64;
 const BODY_CHANNEL: usize = 4;
 /// Number of response chunks a handler may queue before it is backpressured.
 const RESPONSE_DATA_CHANNEL: usize = 4;
@@ -140,6 +147,7 @@ pub(crate) struct RequestHead {
     method: Method,
     authority: Option<String>,
     path: String,
+    protocol: Option<String>,
     headers: HeaderMap,
 }
 
@@ -159,6 +167,7 @@ pub(crate) async fn serve<T>(
     default_headers: &HeaderMap,
     context: ConnectionContext,
     limits: Arc<RequestLimits>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
 ) -> Result<(), Error>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -193,6 +202,8 @@ where
         limits,
         out_tx,
         writer_closed,
+        #[cfg(feature = "websocket")]
+        websocket,
     )
     .await;
     if result.is_err() {
@@ -219,6 +230,7 @@ async fn drive<T>(
     limits: Arc<RequestLimits>,
     out_tx: mpsc::Sender<Bytes>,
     writer_closed: Arc<AtomicBool>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
 ) -> Result<(), Error>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -233,7 +245,11 @@ where
         return Err(Error::Protocol("invalid HTTP/2 client preface".into()));
     }
 
-    send(&out_tx, frame::encode_settings(&server_settings(config))).await?;
+    #[cfg(feature = "websocket")]
+    let settings = server_settings(config, websocket.is_some());
+    #[cfg(not(feature = "websocket"))]
+    let settings = server_settings(config, false);
+    send(&out_tx, frame::encode_settings(&settings)).await?;
     let mut conn_recv_window: i64 = 65_535;
     if config.connection_window > 65_535 {
         let increment = config.connection_window - 65_535;
@@ -255,7 +271,6 @@ where
     let mut reset_streams = 0u32;
     let mut empty_data = 0u32;
     let mut cheap_frames = 0u32;
-    let mut settings_frames = 0u32;
     let data_notify = Arc::new(tokio::sync::Notify::new());
     let mut first_frame = true;
     let mut frame_deadline: Option<Instant> = None;
@@ -392,6 +407,10 @@ where
                             goaway,
                             &data_notify,
                             &mut tasks,
+                            #[cfg(feature = "websocket")]
+                            websocket.as_ref(),
+                            #[cfg(feature = "websocket")]
+                            state.websocket_shutdown(),
                         )
                         .await?;
                     }
@@ -435,6 +454,10 @@ where
                             goaway,
                             &data_notify,
                             &mut tasks,
+                            #[cfg(feature = "websocket")]
+                            websocket.as_ref(),
+                            #[cfg(feature = "websocket")]
+                            state.websocket_shutdown(),
                         )
                         .await?;
                     }
@@ -450,6 +473,8 @@ where
                         if empty_data > config.max_empty_data_frames {
                             return Err(Error::Protocol("too many empty DATA frames".into()));
                         }
+                    } else {
+                        empty_data = 0;
                     }
                     conn_recv_window = conn_recv_window.saturating_sub(flow_len as i64);
                     if conn_recv_window < 0 {
@@ -498,6 +523,7 @@ where
                         continue;
                     }
                     if Instant::now() > stream.deadline {
+                        count_reset(&mut reset_streams, config.max_reset_streams)?;
                         stream.reset = true;
                         let _ = send(&out_tx, frame::encode_rst_stream(stream_id, ERROR_CANCEL)).await;
                         streams.remove(&stream_id);
@@ -549,6 +575,7 @@ where
                         flush_body(stream)
                     };
                     if closed {
+                        count_reset(&mut reset_streams, config.max_reset_streams)?;
                         let _ = send(&out_tx, frame::encode_rst_stream(stream_id, ERROR_CANCEL)).await;
                         streams.remove(&stream_id);
                     }
@@ -560,10 +587,9 @@ where
                     if ack {
                         continue;
                     }
-                    settings_frames = settings_frames.saturating_add(1);
-                    if settings_frames > MAX_SETTINGS_FRAMES {
-                        return Err(Error::Protocol("too many SETTINGS frames".into()));
-                    }
+                    // SETTINGS floods are bounded by the cheap-frame budget,
+                    // which is reset by real DATA/HEADERS progress. A lifetime
+                    // cap here would disconnect long-lived but healthy peers.
                     let previous = peer.apply(&settings)?;
                     let delta = peer.initial_window_size as i64 - previous.initial_window_size as i64;
                     if delta != 0 {
@@ -606,10 +632,7 @@ where
                 Frame::RstStream {
                     stream_id, ..
                 } => {
-                    reset_streams = reset_streams.saturating_add(1);
-                    if reset_streams > config.max_reset_streams {
-                        return Err(Error::Protocol("too many RST_STREAM frames".into()));
-                    }
+                    count_reset(&mut reset_streams, config.max_reset_streams)?;
                     if stream_id.is_multiple_of(2)
                         || (!streams.contains_key(&stream_id) && stream_id > last_client_stream)
                     {
@@ -694,6 +717,7 @@ where
                     }
                     ResponseEvent::Reset(stream_id, code) => {
                         if streams.remove(&stream_id).is_some() {
+                            count_reset(&mut reset_streams, config.max_reset_streams)?;
                             let _ = send(&out_tx, frame::encode_rst_stream(stream_id, code)).await;
                         }
                     }
@@ -721,6 +745,7 @@ where
                         let _ = send(&out_tx, frame::encode_window_update(stream_id, update)).await;
                         if closed {
                             streams.remove(&stream_id);
+                            count_reset(&mut reset_streams, config.max_reset_streams)?;
                             let _ = send(&out_tx, frame::encode_rst_stream(stream_id, ERROR_CANCEL)).await;
                         }
                     }
@@ -749,6 +774,20 @@ where
     Ok(())
 }
 
+/// Counts a reset in either direction and enforces the per-connection budget.
+///
+/// The same budget covers peer RST_STREAM frames, server timeouts, resets
+/// produced by the application, and streams the server cancels itself. Without
+/// this, a peer could make the server emit unbounded resets without ever
+/// sending one itself.
+fn count_reset(count: &mut u32, max: u32) -> Result<(), Error> {
+    *count = count.saturating_add(1);
+    if *count > max {
+        return Err(Error::Protocol("too many reset streams".into()));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_headers(
     stream_id: u32,
@@ -768,6 +807,8 @@ async fn handle_headers(
     goaway: bool,
     data_notify: &Arc<tokio::sync::Notify>,
     tasks: &mut JoinSet<()>,
+    #[cfg(feature = "websocket")] websocket: Option<&Arc<WebSocketSupport>>,
+    #[cfg(feature = "websocket")] websocket_shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<(), Error> {
     if streams.contains_key(&stream_id) {
         // Trailer section.
@@ -821,17 +862,38 @@ async fn handle_headers(
         method: head.method,
         authority: head.authority,
         path: head.path,
+        protocol: head.protocol,
         headers: head.headers,
     };
     if goaway {
         let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_REFUSED_STREAM)).await;
         return Ok(());
     }
-    if head.method == Method::CONNECT {
+    #[cfg_attr(not(feature = "websocket"), allow(unused_variables))]
+    let extended_websocket = head.method == Method::CONNECT && head.protocol.as_deref() == Some("websocket");
+    #[cfg(feature = "websocket")]
+    let extended_websocket = extended_websocket && websocket.is_some();
+    #[cfg(not(feature = "websocket"))]
+    #[allow(unused_variables)]
+    let extended_websocket = false;
+    if head.protocol.is_some() && !extended_websocket {
+        // An unsupported extended CONNECT or a plain CONNECT.
+        let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
+        return Ok(());
+    }
+    if head.method == Method::CONNECT && !extended_websocket {
+        let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
+        return Ok(());
+    }
+    if extended_websocket
+        && (head.headers.contains_key(crate::http_types::header::CONTENT_LENGTH)
+            || head.headers.contains_key(crate::http_types::header::TRANSFER_ENCODING))
+    {
         let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
         return Ok(());
     }
     if !end_stream
+        && !extended_websocket
         && head.headers.get(EXPECT).is_some_and(|value| {
             value
                 .to_str()
@@ -850,11 +912,15 @@ async fn handle_headers(
         return Ok(());
     }
 
-    let content_length = match content_length(&head.headers) {
-        Ok(length) => length,
-        Err(_) => {
-            let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
-            return Ok(());
+    let content_length = if extended_websocket {
+        None
+    } else {
+        match content_length(&head.headers) {
+            Ok(length) => length,
+            Err(_) => {
+                let _ = send(out_tx, frame::encode_rst_stream(stream_id, ERROR_PROTOCOL)).await;
+                return Ok(());
+            }
         }
     };
     let head_request = head.method == Method::HEAD;
@@ -888,6 +954,9 @@ async fn handle_headers(
     };
     streams.insert(stream_id, state);
 
+    if end_stream && content_length.is_some_and(|declared| declared != 0) {
+        return fail_stream(stream_id, StatusCode::BAD_REQUEST, streams, response_tx).await;
+    }
     if common.max_body_bytes != 0
         && let Some(declared) = content_length
         && declared > common.max_body_bytes as u64
@@ -930,7 +999,8 @@ async fn handle_headers(
         route: None,
         params: small_collections::SmallVec::new(),
     };
-    let parts = Parts {
+    #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+    let mut parts = Parts {
         method: head.method,
         uri,
         version: Version::HTTP_2,
@@ -938,6 +1008,13 @@ async fn handle_headers(
         extensions: Default::default(),
         server: Some(server),
     };
+    #[cfg(feature = "websocket")]
+    if extended_websocket {
+        let support = websocket.expect("checked above");
+        parts.extensions.insert(ExtendedWebSocket {
+            config: support.config.connection,
+        });
+    }
     let body = match body_rx {
         Some(rx) => RequestBody::stream(H2BodyStream {
             stream_id,
@@ -947,18 +1024,60 @@ async fn handle_headers(
         }),
         None => RequestBody::empty(),
     };
-    let request = Request::from_parts(parts, body);
+    let (request_body, upgrade_body) = if extended_websocket {
+        (RequestBody::empty(), Some(body))
+    } else {
+        (body, None)
+    };
+    let request = Request::from_parts(parts, request_body);
     let response_tx = response_tx.clone();
     let limits = limits.clone();
     let max_response = common.max_response_body_bytes;
     let data_notify = data_notify.clone();
+    #[cfg(feature = "websocket")]
+    let websocket = websocket.cloned();
+    #[cfg(feature = "websocket")]
+    let shutdown = websocket_shutdown;
     tasks.spawn(async move {
-        let response =
+        #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+        let mut response =
             match timeout(limits.request_timeout, AssertUnwindSafe(handler.call(request)).catch_unwind()).await {
                 Ok(Ok(Ok(response))) | Ok(Ok(Err(response))) => response,
                 Ok(Err(_)) => Response::from(StatusCode::INTERNAL_SERVER_ERROR),
                 Err(_) => Response::from(StatusCode::REQUEST_TIMEOUT),
             };
+        #[cfg(feature = "websocket")]
+        if let Some(on_upgrade) = take_on_upgrade(&mut response) {
+            if let (Some(support), Some(body)) = (websocket, upgrade_body)
+                && on_upgrade.is_extended_connect()
+            {
+                let (mut parts, _) = response.into_parts();
+                // The transport owns the upgrade response framing.
+                parts.status = StatusCode::OK;
+                for name in [
+                    "sec-websocket-accept",
+                    "sec-websocket-key",
+                    "sec-websocket-extensions",
+                    "content-length",
+                    "transfer-encoding",
+                ] {
+                    parts.headers.remove(name);
+                }
+                if response_tx
+                    .send(ResponseEvent::Head(stream_id, Box::new(parts), None))
+                    .await
+                    .is_ok()
+                {
+                    let io = H2Io::new(body, data_tx, data_notify);
+                    serve_upgraded(on_upgrade, Box::new(io), None, &support, Some(shutdown)).await;
+                    let _ = response_tx.send(ResponseEvent::End(stream_id)).await;
+                }
+                return;
+            }
+            response = Response::from(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        #[cfg(not(feature = "websocket"))]
+        let _ = &upgrade_body;
         let response = match response.body().len() {
             Some(length) if max_response != 0 && length > max_response as u64 => {
                 Response::from(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1317,14 +1436,154 @@ async fn send(tx: &mpsc::Sender<Bytes>, bytes: impl Into<Bytes>) -> Result<(), E
     tx.send(bytes.into()).await.map_err(|_| Error::Shutdown)
 }
 
-fn server_settings(config: &Http2Config) -> Vec<(u16, u32)> {
-    vec![
+fn server_settings(config: &Http2Config, enable_connect_protocol: bool) -> Vec<(u16, u32)> {
+    let mut settings = vec![
         (0x01, 4096),
         (0x03, config.max_concurrent_streams),
         (0x04, config.stream_window),
         (0x05, config.max_frame_size),
         (0x06, config.max_header_list_size as u32),
-    ]
+    ];
+    if enable_connect_protocol {
+        // RFC 8441: SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.
+        settings.push((0x08, 1));
+    }
+    settings
+}
+
+/// Adapts an extended `CONNECT` stream to [`tokio::io::AsyncRead`] and
+/// [`tokio::io::AsyncWrite`].
+///
+/// Inbound DATA is read from the request body stream; outbound bytes are copied
+/// into the bounded response channel. Backpressure comes from reserving a
+/// permit when the channel is full, never from unbounded buffering.
+#[cfg(feature = "websocket")]
+struct H2Io {
+    inbound: RequestBody,
+    read_buf: Bytes,
+    out: Option<mpsc::Sender<Bytes>>,
+    notify: Arc<tokio::sync::Notify>,
+    pending: Option<Pin<Box<dyn Future<Output = Option<mpsc::Sender<Bytes>>> + Send>>>,
+    pending_len: usize,
+}
+
+#[cfg(feature = "websocket")]
+impl H2Io {
+    fn new(inbound: RequestBody, out: mpsc::Sender<Bytes>, notify: Arc<tokio::sync::Notify>) -> Self {
+        H2Io {
+            inbound,
+            read_buf: Bytes::new(),
+            out: Some(out),
+            notify,
+            pending: None,
+            pending_len: 0,
+        }
+    }
+
+    fn poll_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        match pending.as_mut().poll(cx) {
+            Poll::Ready(Some(sender)) => {
+                self.pending = None;
+                self.out = Some(sender);
+                Poll::Ready(Ok(self.pending_len))
+            }
+            Poll::Ready(None) => {
+                self.pending = None;
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "websocket")]
+impl AsyncRead for H2Io {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let take = self.read_buf.len().min(buf.remaining());
+                buf.put_slice(&self.read_buf[..take]);
+                self.read_buf.advance(take);
+                return Poll::Ready(Ok(()));
+            }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.inbound).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => self.read_buf = chunk,
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "websocket")]
+impl AsyncWrite for H2Io {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.pending.is_some() {
+            return self.poll_pending_write(cx);
+        }
+        let Some(out) = self.out.as_ref() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let bytes = Bytes::copy_from_slice(data);
+        match out.try_send(bytes) {
+            Ok(()) => {
+                self.notify.notify_one();
+                Poll::Ready(Ok(data.len()))
+            }
+            Err(mpsc::error::TrySendError::Full(bytes)) => {
+                let sender = out.clone();
+                let notify = self.notify.clone();
+                self.pending = Some(Box::pin(async move {
+                    match sender.reserve_owned().await {
+                        Ok(permit) => {
+                            let sender = permit.send(bytes);
+                            notify.notify_one();
+                            Some(sender)
+                        }
+                        Err(_) => None,
+                    }
+                }));
+                self.pending_len = data.len();
+                self.poll_pending_write(cx)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_some() {
+            match self.poll_pending_write(cx) {
+                Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_some() {
+            match self.poll_pending_write(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.out = None;
+        self.notify.notify_one();
+        Poll::Ready(Ok(()))
+    }
 }
 
 #[cfg(test)]
@@ -1348,7 +1607,7 @@ mod tests {
             max_header_list_size: 4321,
             ..Default::default()
         };
-        let settings = server_settings(&config);
+        let settings = server_settings(&config, false);
         assert!(settings.contains(&(0x03, 7)));
         assert!(settings.contains(&(0x04, 1234)));
         assert!(settings.contains(&(0x05, 20_000)));

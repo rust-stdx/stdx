@@ -112,16 +112,10 @@ pub(crate) fn parse_header(buf: &[u8], max_frame_size: usize) -> Result<Option<(
         len => (len, 2),
     };
 
-    if opcode.is_control() {
-        if !fin {
-            return Err(WebSocketError::Protocol("fragmented control frame".into()));
-        }
-        if payload_len > MAX_CONTROL_PAYLOAD {
-            return Err(WebSocketError::Protocol("control frame payload exceeds 125 bytes".into()));
-        }
-    }
-
-    if payload_len > max_frame_size {
+    // Control frames are capped at 125 bytes by the protocol, so the data-frame
+    // limit must not reject them: a small `max_frame_size` is a data policy,
+    // not a reason to fail a perfectly valid Ping.
+    if !opcode.is_control() && payload_len > max_frame_size {
         return Err(WebSocketError::FrameTooBig {
             size: payload_len,
             max: max_frame_size,
@@ -196,21 +190,24 @@ pub(crate) fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
 }
 
 /// Encodes a close frame payload.
-pub(crate) fn encode_close(frame: Option<&CloseFrame>) -> Result<Bytes, WebSocketError> {
-    let Some(frame) = frame else {
+///
+/// `reason` must be at most 123 bytes; callers that accept user text validate
+/// it before reaching this function.
+pub(crate) fn encode_close(code: Option<CloseCode>, reason: &str) -> Result<Bytes, WebSocketError> {
+    let Some(code) = code else {
         return Ok(Bytes::new());
     };
 
-    if !CloseCode::is_valid_send(frame.code.as_u16()) {
+    if !CloseCode::is_valid_send(code.as_u16()) {
         return Err(WebSocketError::Protocol("invalid close code".into()));
     }
-    if frame.reason.len() > MAX_CONTROL_PAYLOAD - 2 {
+    if reason.len() > MAX_CONTROL_PAYLOAD - 2 {
         return Err(WebSocketError::Protocol("close reason exceeds 123 bytes".into()));
     }
 
-    let mut payload = Vec::with_capacity(2 + frame.reason.len());
-    payload.extend_from_slice(&frame.code.as_u16().to_be_bytes());
-    payload.extend_from_slice(frame.reason.as_bytes());
+    let mut payload = Vec::with_capacity(2 + reason.len());
+    payload.extend_from_slice(&code.as_u16().to_be_bytes());
+    payload.extend_from_slice(reason.as_bytes());
     Ok(Bytes::from(payload))
 }
 
@@ -333,7 +330,7 @@ mod tests {
     #[test]
     fn close_payload_round_trip() {
         let frame = CloseFrame::new(CloseCode::NORMAL, "bye");
-        let payload = encode_close(Some(&frame)).unwrap();
+        let payload = encode_close(Some(frame.code), &frame.reason).unwrap();
         assert_eq!(decode_close(&payload).unwrap(), Some(frame));
     }
 

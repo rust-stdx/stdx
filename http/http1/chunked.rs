@@ -20,6 +20,10 @@ pub struct ChunkedLimits {
     /// Largest accepted number of trailer fields.
     pub max_trailer_fields: usize,
     /// Require CRLF line endings instead of accepting bare LF.
+    ///
+    /// Defaults to `false`; set it to `true` together with
+    /// [`Limits::require_crlf`](crate::http1::Limits::require_crlf) when strict
+    /// framing is required.
     pub require_crlf: bool,
 }
 

@@ -1647,6 +1647,55 @@ async fn http2_streams_response_body() {
     handle.shutdown().await;
 }
 
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn http2_slow_consumer_receives_a_body_larger_than_the_window() {
+    use futures_util::StreamExt;
+
+    // Larger than the client's 8 MiB connection receive window, so the
+    // response can only finish if consumption returns both stream and
+    // connection flow-control credit.
+    const SIZE: usize = 12 * 1024 * 1024;
+    let app = Router::new().get("/large", |_| async { Ok::<_, Response>(Response::new(vec![0x5au8; SIZE])) });
+    let tls = Arc::new(server_config(&[b"h2"]));
+    let server = HttpServer::new(
+        app,
+        HttpServerConfig {
+            tls: Some(tls),
+            ..Default::default()
+        },
+    );
+    let (address, handle) = serve_with(server).await;
+    let client = client_with_ca().dns_resolver(dns()).build().unwrap();
+    let response = timeout(
+        Duration::from_secs(5),
+        client.send(common::request(
+            Method::GET,
+            format!("https://example.com:{}/large", address.port()),
+        )),
+    )
+    .await
+    .expect("response headers did not arrive")
+    .unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_2);
+
+    let mut body = response.into_body();
+    let mut total = 0usize;
+    loop {
+        let next = timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("slow consumer stalled waiting for flow-control credit");
+        let Some(chunk) = next else {
+            break;
+        };
+        total += chunk.unwrap().len();
+        // Consume slowly so credit is returned in many small increments.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(total, SIZE);
+    handle.shutdown().await;
+}
+
 #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn http3_streams_response_body() {

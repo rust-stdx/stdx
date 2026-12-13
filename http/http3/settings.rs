@@ -79,11 +79,25 @@ impl Settings {
 
     /// Returns local settings as wire pairs with explicit QPACK limits.
     pub fn local_pairs_with_qpack(max_field_section_size: u64, qpack_max_table_capacity: u64) -> Vec<(u64, u64)> {
-        vec![
+        Self::local_pairs_with_qpack_and_connect(max_field_section_size, qpack_max_table_capacity, false)
+    }
+
+    /// Returns local settings as wire pairs, optionally advertising extended
+    /// `CONNECT` support (RFC 9220, RFC 8441 setting `0x08`).
+    pub fn local_pairs_with_qpack_and_connect(
+        max_field_section_size: u64,
+        qpack_max_table_capacity: u64,
+        enable_connect_protocol: bool,
+    ) -> Vec<(u64, u64)> {
+        let mut pairs = vec![
             (MAX_FIELD_SECTION_SIZE, max_field_section_size),
             (QPACK_MAX_TABLE_CAPACITY, qpack_max_table_capacity),
             (QPACK_BLOCKED_STREAMS, 0),
-        ]
+        ];
+        if enable_connect_protocol {
+            pairs.push((ENABLE_CONNECT_PROTOCOL, 1));
+        }
+        pairs
     }
 
     /// Applies a peer SETTINGS frame.

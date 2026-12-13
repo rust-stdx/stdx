@@ -1538,6 +1538,20 @@ mod tests {
     }
 
     #[test]
+    fn plain_connect_rejects_path_and_scheme() {
+        for extra in [(b":path".as_slice(), b"/".as_slice()), (b":scheme", b"https")] {
+            let fields = [
+                (b":method".as_slice(), b"CONNECT".as_slice()),
+                (b":authority", b"example.com:443"),
+                extra,
+            ];
+            let block = QpackEncoder::new().encode(&fields);
+            let mut decoder = QpackDecoder::default();
+            assert!(matches!(decoder.decode_request(&block), Err(QpackError::InvalidHeader)));
+        }
+    }
+
+    #[test]
     fn pseudo_random_inputs_do_not_panic() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut decoder = QpackDecoder::default();

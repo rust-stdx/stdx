@@ -98,6 +98,16 @@ impl Router {
         self.route(path, [Method::QUERY], handler)
     }
 
+    /// Adds a WebSocket route.
+    ///
+    /// Registers both `GET` for the HTTP/1.1 opening handshake and `CONNECT`
+    /// for the RFC 8441 / RFC 9220 extended `CONNECT` handshake used by
+    /// HTTP/2 and HTTP/3.
+    #[cfg(feature = "websocket")]
+    pub fn websocket<H: IntoHandler>(self, path: &str, handler: H) -> Self {
+        self.route(path, [Method::GET, Method::CONNECT], handler)
+    }
+
     /// Adds a route matching every method.
     pub fn any<H: IntoHandler>(self, path: &str, handler: H) -> Self {
         self.route(path, [], handler)

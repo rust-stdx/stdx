@@ -571,7 +571,8 @@ async fn a_stalled_reader_does_not_block_another_stream() {
                         for frame in response_block(&[(b":status", b"200")], false, stream_id) {
                             server.write_all(&frame).await.unwrap();
                         }
-                        // More than the client's per-stream buffered limit.
+                        // Enough queued data to exceed the transport buffers
+                        // while the application leaves the body unread.
                         for _ in 0..24 {
                             server
                                 .write_all(&frame::encode_data(stream_id, false, &payload))

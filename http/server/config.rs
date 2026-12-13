@@ -15,7 +15,7 @@ use bytes::{Bytes, BytesMut};
 use rustls::server::{Acceptor, ClientHello};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -23,6 +23,8 @@ use tokio_rustls::LazyConfigAcceptor;
 
 #[cfg(feature = "http3")]
 use super::http3;
+#[cfg(feature = "websocket")]
+use super::websocket::{WebSocketServerConfig, WebSocketSupport};
 use super::{
     error::Error,
     handler::{BoxFuture, BoxedHandler, IntoHandler},
@@ -86,6 +88,11 @@ pub struct Http2Config {
     /// Maximum total streams per connection.
     pub max_streams_per_connection: u32,
     /// Maximum reset streams per connection.
+    ///
+    /// Counts RST_STREAM frames received from the peer and resets the server
+    /// sends because a request timed out, the application cancelled it, or the
+    /// response body could not be delivered. Exceeding it closes the
+    /// connection.
     pub max_reset_streams: u32,
     /// Maximum empty DATA frames per connection.
     pub max_empty_data_frames: u32,
@@ -129,7 +136,7 @@ impl Default for Http2Config {
             max_frame_size: 16 * 1024,
             max_concurrent_streams: 100,
             max_streams_per_connection: 1000,
-            max_reset_streams: 100,
+            max_reset_streams: 1000,
             max_empty_data_frames: 100,
             max_continuation_frames: 64,
             max_cheap_frames: 10_000,
@@ -249,6 +256,20 @@ pub struct HttpServerConfig {
     ///
     /// A header already present in the response is left unchanged.
     pub default_headers: HeaderMap,
+
+    /// WebSocket upgrade settings.
+    ///
+    /// `Some` enables `Upgrade: websocket` on HTTP/1.1 and extended `CONNECT`
+    /// (RFC 8441 / RFC 9220) automatically on HTTP/2 and HTTP/3. `None`
+    /// disables WebSocket upgrades on every HTTP version and stops advertising
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
+    ///
+    /// The default is `Some` with a 16 MiB message and frame limit per
+    /// connection and a 64 MiB server-wide reassembly budget. Route handlers
+    /// may lower the per-connection limits through
+    /// [`WebSocketUpgrade`](crate::server::websocket::WebSocketUpgrade).
+    #[cfg(feature = "websocket")]
+    pub websocket: Option<WebSocketServerConfig>,
 }
 
 impl Default for HttpServerConfig {
@@ -270,6 +291,8 @@ impl Default for HttpServerConfig {
             tls_provider: None,
             alt_svc: None,
             default_headers: HeaderMap::new(),
+            #[cfg(feature = "websocket")]
+            websocket: Some(WebSocketServerConfig::default()),
         }
     }
 }
@@ -293,6 +316,13 @@ impl HttpServerConfig {
             handshake_timeout: self.handshake_timeout,
             shutdown_timeout: self.shutdown_timeout,
         }
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn websocket_support(&self) -> Option<Arc<WebSocketSupport>> {
+        self.websocket
+            .as_ref()
+            .map(|config| Arc::new(WebSocketSupport::new(*config)))
     }
 }
 
@@ -326,6 +356,13 @@ pub struct Http3ServerConfig {
     /// HTTP/3 settings.
     pub http3: Http3Config,
 
+    /// WebSocket upgrade settings.
+    ///
+    /// `Some` advertises RFC 9220 extended `CONNECT` support and enables
+    /// WebSocket upgrades on every request stream. `None` disables them.
+    #[cfg(feature = "websocket")]
+    pub websocket: Option<WebSocketServerConfig>,
+
     /// Send a QUIC Retry packet to unvalidated peer addresses.
     ///
     /// Off by default: Retry adds a round trip. The transport still performs
@@ -358,6 +395,8 @@ impl Default for Http3ServerConfig {
             handshake_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(30),
             max_header_fields: 100,
+            #[cfg(feature = "websocket")]
+            websocket: Some(WebSocketServerConfig::default()),
             idle_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
             max_body_bytes: 256 * 1024 * 1024,
@@ -373,6 +412,13 @@ impl Default for Http3ServerConfig {
 
 #[cfg(feature = "http3")]
 impl Http3ServerConfig {
+    #[cfg(feature = "websocket")]
+    pub(crate) fn websocket_support(&self) -> Option<Arc<WebSocketSupport>> {
+        self.websocket
+            .as_ref()
+            .map(|config| Arc::new(WebSocketSupport::new(*config)))
+    }
+
     pub(crate) fn common(&self) -> HttpCommon {
         HttpCommon {
             max_header_fields: self.max_header_fields,
@@ -454,6 +500,10 @@ impl HttpServer {
         if self.config.http1.is_none() && self.config.http2.is_none() {
             return Err(Error::Listener("no HTTP protocol enabled".into()));
         }
+        #[cfg(feature = "websocket")]
+        if let Some(websocket) = &self.config.websocket {
+            websocket.validate().map_err(Error::Listener)?;
+        }
         if self.config.tls_provider.is_some() && self.config.tls.is_none() {
             return Err(Error::Listener("tls_provider requires tls".into()));
         }
@@ -511,6 +561,8 @@ impl HttpServer {
         let listener = listener.into_http_listener().await?;
         let state = ServerState::new(self.handler, self.config.server_limits());
         let inner = Arc::new(HttpServerInner {
+            #[cfg(feature = "websocket")]
+            websocket: self.config.websocket_support(),
             config: self.config,
         });
         run_http(listener, state, inner, self.shutdown).await
@@ -592,18 +644,35 @@ impl Http3Server {
         if config.http3.max_field_section_size == 0 || config.http3.max_header_block == 0 {
             return Err(Error::Listener("HTTP/3 header limits must be non-zero".into()));
         }
+        #[cfg(feature = "websocket")]
+        if let Some(websocket) = &config.websocket {
+            websocket.validate().map_err(Error::Listener)?;
+        }
         let common = config.common();
         let http3 = config.http3;
         let default_headers = Arc::new(config.default_headers.clone());
         let limits = config.server_limits();
+        #[cfg(feature = "websocket")]
+        let websocket = config.websocket_support();
         let listener = listener.into_http3_listener(config).await?;
         let state = ServerState::new(self.handler, limits);
-        http3::run(listener, state, http3, common, default_headers, self.shutdown).await
+        http3::run(
+            listener,
+            state,
+            http3,
+            common,
+            default_headers,
+            self.shutdown,
+            #[cfg(feature = "websocket")]
+            websocket,
+        )
+        .await
     }
 }
 
 pub(crate) struct ServerState {
     shutdown: watch::Sender<bool>,
+    websocket_shutdown: Arc<Notify>,
     pub(crate) slots: Option<Arc<Semaphore>>,
     pub(crate) per_ip: Mutex<HashMap<IpAddr, usize>>,
     pub(crate) handler: BoxedHandler,
@@ -616,6 +685,7 @@ impl ServerState {
         let slots = (limits.max_connections > 0).then(|| Arc::new(Semaphore::new(limits.max_connections)));
         Arc::new(ServerState {
             shutdown,
+            websocket_shutdown: Arc::new(Notify::new()),
             slots,
             per_ip: Mutex::new(HashMap::new()),
             handler,
@@ -633,6 +703,16 @@ impl ServerState {
 
     pub(crate) fn request_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.websocket_shutdown.notify_waiters();
+    }
+
+    /// Returns a signal that fires when the server starts shutting down.
+    ///
+    /// WebSocket connections race their reads against it so they can send a
+    /// `1001` close frame instead of being aborted.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn websocket_shutdown(&self) -> Arc<Notify> {
+        self.websocket_shutdown.clone()
     }
 
     pub(crate) fn try_admit(self: &Arc<Self>, peer: &PeerAddr) -> Option<ConnectionGuard> {
@@ -710,6 +790,8 @@ impl Drop for ConnectionGuard {
 
 pub(crate) struct HttpServerInner {
     pub(crate) config: HttpServerConfig,
+    #[cfg(feature = "websocket")]
+    pub(crate) websocket: Option<Arc<WebSocketSupport>>,
 }
 
 #[cfg(unix)]
@@ -836,6 +918,8 @@ async fn serve_connection(
 ) {
     let config = &inner.config;
     let common = config.common();
+    #[cfg(feature = "websocket")]
+    let websocket = inner.websocket.clone();
     if let Some(tls) = &config.tls {
         let accept = async {
             let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await.ok()?;
@@ -875,6 +959,8 @@ async fn serve_connection(
                 &config.default_headers,
                 context,
                 limits,
+                #[cfg(feature = "websocket")]
+                websocket.clone(),
             )
             .await;
         } else if alpn.as_deref().is_none_or(|protocol| protocol == b"http/1.1")
@@ -895,6 +981,8 @@ async fn serve_connection(
                 &config.default_headers,
                 context,
                 limits,
+                #[cfg(feature = "websocket")]
+                websocket.clone(),
             )
             .await;
         }
@@ -922,6 +1010,8 @@ async fn serve_connection(
                     &config.default_headers,
                     context,
                     limits,
+                    #[cfg(feature = "websocket")]
+                    websocket.clone(),
                 )
                 .await;
             } else if let Some(http1) = config.http1 {
@@ -940,6 +1030,8 @@ async fn serve_connection(
                     &config.default_headers,
                     context,
                     limits,
+                    #[cfg(feature = "websocket")]
+                    websocket.clone(),
                 )
                 .await;
             }
@@ -959,6 +1051,8 @@ async fn serve_connection(
                 &config.default_headers,
                 context,
                 limits,
+                #[cfg(feature = "websocket")]
+                websocket.clone(),
             )
             .await;
         }

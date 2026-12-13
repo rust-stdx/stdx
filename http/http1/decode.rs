@@ -31,6 +31,9 @@ pub struct Limits {
     /// Largest accepted number of trailer fields.
     pub max_trailer_fields: usize,
     /// Require CRLF line endings instead of accepting bare LF.
+    ///
+    /// Defaults to `false` for interoperability with clients that emit bare
+    /// LF. Servers should set this to `true`; the built-in server does.
     pub require_crlf: bool,
 }
 

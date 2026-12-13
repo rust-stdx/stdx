@@ -4,17 +4,23 @@ use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt};
+#[cfg(feature = "websocket")]
+use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
     time::{Instant, timeout},
 };
 
+#[cfg(feature = "websocket")]
+use super::websocket::{ReadWriteIo, ServerUpgrade, WebSocketSupport, take_on_upgrade};
 use super::{
     config::{Http1Config, HttpCommon, ServerState},
     date,
     error::Error,
 };
+#[cfg(feature = "websocket")]
+use crate::http1::Upgraded;
 use crate::{
     RequestBody,
     http_types::{
@@ -43,9 +49,10 @@ pub(crate) async fn serve<T>(
     default_headers: &HeaderMap,
     context: ConnectionContext,
     limits: Arc<RequestLimits>,
+    #[cfg(feature = "websocket")] websocket: Option<Arc<WebSocketSupport>>,
 ) -> Result<(), Error>
 where
-    T: AsyncRead + AsyncWrite + Unpin + Send,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let connection = Arc::new(context);
     let alt_svc = alt_svc.as_ref();
@@ -137,7 +144,8 @@ where
             route: None,
             params: small_collections::SmallVec::new(),
         };
-        let parts = Parts {
+        #[cfg_attr(not(feature = "websocket"), allow(unused_mut))]
+        let mut parts = Parts {
             method: head.method.clone(),
             uri: head.target.clone(),
             version: head.version,
@@ -145,6 +153,24 @@ where
             extensions: Default::default(),
             server: Some(server),
         };
+        // An upgrade is offered only for a body-less HTTP/1.1 GET that asks for
+        // it. Handing over a socket with unread body bytes would let those
+        // bytes be parsed as WebSocket frames.
+        #[cfg(feature = "websocket")]
+        let mut upgrade_tx = None;
+        #[cfg(feature = "websocket")]
+        if let Some(support) = websocket.as_ref()
+            && head.version == Version::HTTP_11
+            && head.method == Method::GET
+            && matches!(head.body, BodyLength::None | BodyLength::Fixed(0))
+            && header_contains_token(&head.headers, UPGRADE.as_str(), "websocket")
+        {
+            let (tx, rx) = oneshot::channel();
+            parts
+                .extensions
+                .insert(ServerUpgrade::new(rx, support.config.connection));
+            upgrade_tx = Some(tx);
+        }
         let request = Request::from_parts(parts, body);
 
         let handler = timeout(
@@ -192,13 +218,65 @@ where
             }
         };
 
+        #[cfg(feature = "websocket")]
+        let upgrade_offered = upgrade_tx.is_some();
+        #[cfg(not(feature = "websocket"))]
+        let upgrade_offered = false;
+
+        #[cfg(feature = "websocket")]
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let mut response = response;
+            let upgrade = take_on_upgrade(&mut response);
+            if let (Some(on_upgrade), Some(tx), Some(support)) = (upgrade, upgrade_tx.take(), websocket.as_ref())
+                && on_upgrade.is_http1()
+                && on_upgrade.accept().is_some()
+                && let Some(receiver) = on_upgrade.http1_receiver()
+            {
+                if write_upgrade_response(&mut io, &on_upgrade, &config).await.is_ok() {
+                    let _ = tx.send(Upgraded {
+                        io: Box::new(io),
+                        buffer: buf,
+                    });
+                    if let Ok(upgraded) = receiver.await {
+                        super::websocket::serve_upgraded(
+                            on_upgrade,
+                            Box::new(ReadWriteIo(upgraded.io)),
+                            Some(upgraded.buffer),
+                            support,
+                            Some(state.websocket_shutdown()),
+                        )
+                        .await;
+                    }
+                }
+                return Ok(());
+            }
+            // A `101` without a valid offer is a handler bug; never hand the
+            // connection to the WebSocket layer.
+            let _ = write_response(
+                &mut io,
+                &head.method,
+                head.version,
+                Response::from(StatusCode::INTERNAL_SERVER_ERROR),
+                true,
+                &config,
+                limits.max_response_body_bytes,
+                alt_svc,
+                default_headers,
+            )
+            .await;
+            return Ok(());
+        }
+
         requests += 1;
         let close = handler_failed
             || !head.keep_alive
             || (config.max_requests_per_connection != 0 && requests >= config.max_requests_per_connection)
             || state.is_shutdown()
             || !body_complete
-            || response.headers().contains_key(CONNECTION);
+            || response.headers().contains_key(CONNECTION)
+            // Never keep a connection alive after a rejected upgrade attempt:
+            // bytes the client sent optimistically must not be parsed as HTTP.
+            || upgrade_offered;
         if let Err(error) = write_response(
             &mut io,
             &head.method,
@@ -347,9 +425,7 @@ fn validate_head(head: &RequestHead, common: &HttpCommon) -> Result<(), Error> {
     if head.method == Method::CONNECT {
         return Err(Error::BadRequest("CONNECT is not supported".into()));
     }
-    if head.headers.contains_key(UPGRADE) {
-        return Err(Error::BadRequest("protocol upgrades are not supported".into()));
-    }
+
     if (head.method == Method::GET || head.method == Method::HEAD)
         && !matches!(head.body, BodyLength::None | BodyLength::Fixed(0))
     {
@@ -544,6 +620,50 @@ where
             incomplete(Some(error))
         }
     }
+}
+
+#[cfg(feature = "websocket")]
+fn header_contains_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|value| value.eq_ignore_ascii_case(token))
+}
+
+/// Writes the `101 Switching Protocols` response for an accepted handshake.
+#[cfg(feature = "websocket")]
+async fn write_upgrade_response<T>(
+    io: &mut T,
+    on_upgrade: &super::websocket::OnUpgrade,
+    config: &Http1Config,
+) -> Result<(), Error>
+where
+    T: AsyncWrite + Unpin,
+{
+    let mut head = BytesMut::with_capacity(192);
+    head.extend_from_slice(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+    );
+    head.extend_from_slice(on_upgrade.accept().unwrap_or("").as_bytes());
+    head.extend_from_slice(b"\r\n");
+    if let Some(protocol) = on_upgrade.protocol() {
+        head.extend_from_slice(b"Sec-WebSocket-Protocol: ");
+        head.extend_from_slice(protocol.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    timeout(config.write_timeout, io.write_all(&head))
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::Io)?;
+    timeout(config.write_timeout, io.flush())
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::Io)?;
+    Ok(())
 }
 
 fn is_connection_specific(name: &crate::http_types::HeaderName) -> bool {

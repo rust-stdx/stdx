@@ -72,8 +72,8 @@
 //!
 //! # WebSockets
 //!
-//! The `websocket` feature (enabled by default) adds a client-side WebSocket
-//! implementation. Build a [`WebSocketRequest`], then connect it with
+//! The `websocket` feature (enabled by default) adds a client **and server**
+//! WebSocket implementation. Build a [`WebSocketRequest`], then connect it with
 //! [`Client::websocket`]:
 //!
 //! ```no_run
@@ -109,6 +109,37 @@
 //! followed, `permessage-deflate` is not supported, and every handshake
 //! response is validated strictly.
 //!
+//! Servers opt in per route with
+//! [`server::WebSocketUpgrade`](server::websocket::WebSocketUpgrade). The same
+//! handler serves HTTP/1.1, HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220):
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "server", feature = "websocket", not(target_arch = "wasm32")))] {
+//! use http::{Request, Response, server::{HttpServer, HttpServerConfig, Router, websocket::{ServerWebSocket, WebSocketUpgrade}}};
+//!
+//! async fn chat(mut request: Request) -> Result<Response, Response> {
+//!     let upgrade = WebSocketUpgrade::from_request(&mut request)?;
+//!     Ok(upgrade.on_upgrade(|mut socket: ServerWebSocket| async move {
+//!         while let Ok(message) = socket.receive().await {
+//!             if socket.send(message).await.is_err() {
+//!                 break;
+//!             }
+//!         }
+//!     }))
+//! }
+//!
+//! let app = Router::new().websocket("/chat", chat);
+//! # let _ = (app, HttpServerConfig::default);
+//! # }
+//! ```
+//!
+//! Server frames are never masked, unmasked client frames are a protocol
+//! error, message and fragment sizes are bounded, and an optional server-wide
+//! byte budget caps reassembly across every connection. `Origin` is checked
+//! with [`server::OriginPolicy::SameOrigin`](server::websocket::OriginPolicy)
+//! by default and can be changed per handler. `permessage-deflate` is never
+//! negotiated on either side.
+//!
 //! # HTTP/3
 //!
 //! The `http3` feature (enabled by default) adds client-side HTTP/3 over QUIC.
@@ -137,9 +168,9 @@
 //! it completes within a short grace period after TCP. The next request to an
 //! origin that advertised `Alt-Svc` uses HTTP/3 directly.
 //!
-//! WebSocket connections remain on HTTP/1.1 or HTTP/2. HTTP/3 is never used
-//! for `http` URLs, for requests that override `Host`, or when the feature is
-//! disabled. HTTP/3 connections are dedicated per origin, are never coalesced
+//! Client WebSocket connections remain on HTTP/1.1 or HTTP/2. HTTP/3 is never
+//! used for `http` URLs, for requests that override `Host`, or when the feature
+//! is disabled. Servers accept RFC 9220 WebSockets over HTTP/3. HTTP/3 connections are dedicated per origin, are never coalesced
 //! across origins, and count against
 //! [`ClientBuilder::max_connections_per_host`].
 //!
@@ -196,8 +227,10 @@
 //!   connections per host, 64 idle connections per host, and 512 idle
 //!   connections across all hosts.
 //! - WebSocket connections are dedicated. Every client frame is masked with a
-//!   fresh unpredictable key, and message, frame, and fragment sizes are
-//!   bounded by [`WebSocketConfig`].
+//!   fresh unpredictable key, server frames are never masked, and message,
+//!   frame, and fragment sizes are bounded by [`WebSocketConfig`]. Servers
+//!   additionally cap reassembly across all connections with
+//!   [`server::WebSocketServerConfig::max_buffered_bytes`](server::websocket::WebSocketServerConfig).
 //! - HTTP/3 response header sections are bounded to 64 KiB by default to guard
 //!   against QPACK header amplification. A 4096-byte QPACK dynamic table is
 //!   enabled by default and can be disabled with
@@ -268,8 +301,10 @@ pub use websocket::WebSocketHttp2;
 #[cfg(feature = "websocket")]
 pub use websocket::{
     CloseCode, CloseFrame, DEFAULT_CLOSE_TIMEOUT, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_FRAME_SIZE,
-    DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_CONTROL_FRAMES, DEFAULT_WRITE_FRAME_SIZE, DEFAULT_WRITE_TIMEOUT,
-    HandshakeError, Message, Text, WebSocket, WebSocketConfig, WebSocketError, WebSocketRequest, WebSocketTimeoutPhase,
+    DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_CONTROL_FRAMES, DEFAULT_SERVER_MAX_BUFFERED_BYTES,
+    DEFAULT_SERVER_MAX_FRAGMENTS, DEFAULT_SERVER_MAX_FRAME_SIZE, DEFAULT_SERVER_MAX_MESSAGE_SIZE,
+    DEFAULT_SERVER_WRITE_FRAME_SIZE, DEFAULT_WRITE_FRAME_SIZE, DEFAULT_WRITE_TIMEOUT, HandshakeError, Message, Text,
+    WebSocket, WebSocketConfig, WebSocketError, WebSocketRequest, WebSocketTimeoutPhase,
 };
 
 /// Internal entry point used by fuzz targets for the private WebSocket frame
@@ -278,4 +313,18 @@ pub use websocket::{
 #[doc(hidden)]
 pub fn fuzz_websocket_frame(data: &[u8]) {
     websocket::fuzz_frame(data);
+}
+
+/// Internal entry point used by benchmarks.
+#[cfg(feature = "websocket")]
+#[doc(hidden)]
+pub fn bench_websocket_mask(data: &mut [u8], offset: usize) {
+    websocket::bench_mask(data, offset);
+}
+
+/// Internal entry point used by benchmarks.
+#[cfg(feature = "websocket")]
+#[doc(hidden)]
+pub fn bench_websocket_parse_header(data: &[u8], max: usize) {
+    websocket::bench_parse_header(data, max);
 }

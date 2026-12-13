@@ -21,9 +21,9 @@ pub(crate) fn reset_key() -> Result<Arc<quic::ResetKey>, String> {
 }
 
 /// Creates an address-validation token key.
-pub(crate) fn token_key() -> Result<Arc<quic::proto::token::TokenKey>, String> {
+pub(crate) fn token_key() -> Result<Arc<quic::protocol::token::TokenKey>, String> {
     let mut rng = SystemRandom::new();
-    quic::proto::token::TokenKey::new(&mut rng)
+    quic::protocol::token::TokenKey::new(&mut rng)
         .map(Arc::new)
         .map_err(|error| format!("QUIC token key: {error}"))
 }

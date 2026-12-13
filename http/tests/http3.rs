@@ -177,6 +177,71 @@ async fn optimistic_http3_without_discovery() {
 }
 
 #[tokio::test]
+async fn losing_http3_race_cancels_the_quic_handshake() {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use common::{Handler, https_server};
+    use http::Response;
+    use tokio::net::UdpSocket;
+
+    let handler: Handler = Arc::new(|_request| Box::pin(async move { Ok(Response::new(Bytes::from_static(b"tcp"))) }));
+    let tcp = https_server(handler, &[b"h2", b"http/1.1"]).await;
+
+    // The UDP side of the same address never answers. The client still starts
+    // an optimistic HTTP/3 handshake, then must cancel it when TCP wins.
+    let blackhole = UdpSocket::bind(("127.0.0.1", tcp.addr.port())).await.unwrap();
+
+    // Advertising HTTP/3 gives QUIC a head start, so its Initial is on the
+    // wire before the delayed TCP attempt connects.
+    let record = http::HttpsRecord {
+        priority: 1,
+        target: None,
+        port: None,
+        alpn: vec!["h3".to_owned()],
+        no_default_alpn: false,
+        ipv4_hint: Vec::new(),
+        ipv6_hint: Vec::new(),
+    };
+    let dns = example_dns().with_https("example.com", vec![record]);
+    let client = client_with_ca()
+        .dns_resolver(dns)
+        .http3(Http3::Auto)
+        .http3_discovery(true)
+        .http3_optimistic(false)
+        .http3_race_delay(Duration::from_millis(200))
+        .build()
+        .unwrap();
+
+    let response = client
+        .send(request(Method::GET, format!("https://example.com:{}/", tcp.addr.port())))
+        .await
+        .unwrap();
+    assert_ne!(response.version(), Version::HTTP_3);
+    assert_eq!(&response.bytes().await.unwrap()[..], b"tcp");
+
+    let mut buf = [0u8; 2048];
+    // Drain everything the abandoned handshake already sent: the Initial and,
+    // once cancellation works, the CONNECTION_CLOSE.
+    let mut seen = 0usize;
+    while tokio::time::timeout(Duration::from_millis(100), blackhole.recv_from(&mut buf))
+        .await
+        .is_ok()
+    {
+        seen += 1;
+    }
+    assert!(seen > 0, "HTTP/3 attempt did not reach the UDP port");
+
+    // Without explicit cancellation the QUIC actor retransmits its Initial on
+    // the PTO (about one second). The losing connection must be closed.
+    let retransmit = tokio::time::timeout(Duration::from_millis(1500), blackhole.recv_from(&mut buf)).await;
+    assert!(
+        retransmit.is_err(),
+        "abandoned HTTP/3 connection kept transmitting after losing the race"
+    );
+}
+
+#[tokio::test]
 async fn required_http3_fails_without_a_server() {
     let dns = example_dns();
     let client = client_with_ca()

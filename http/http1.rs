@@ -7,6 +7,12 @@
 //! The codec is strict about message framing. It rejects header folding,
 //! conflicting `Content-Length` values, invalid chunk framing, oversized
 //! header sections, and body-length mismatches instead of guessing.
+//!
+//! The connection driver accumulates head bytes in a buffer that grows with
+//! the received data and stops at [`Limits::max_header_bytes`]; body chunks
+//! are sliced from that buffer and bounded by the chunk/trailer limits. Bare
+//! LF line endings are accepted by default; enable [`Limits::require_crlf`] to
+//! reject them.
 
 pub mod chunked;
 pub(crate) mod conn;

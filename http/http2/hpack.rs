@@ -463,7 +463,7 @@ impl HpackDecoder {
             method,
             scheme,
             authority,
-            path: path.ok_or(HpackError::InvalidHeader)?,
+            path: path.unwrap_or_else(|| "/".into()),
             protocol,
             headers,
         })
@@ -839,6 +839,29 @@ mod tests {
         assert_eq!(head.path, "/upload");
         assert_eq!(head.headers.get("user-agent").unwrap(), "stdx");
         assert_eq!(head.headers.get("content-length").unwrap(), "424242");
+    }
+
+    #[test]
+    fn plain_connect_decodes_without_path() {
+        let block = response(&[(b":method", b"CONNECT"), (b":authority", b"example.com:443")]);
+        let mut decoder = HpackDecoder::default();
+        let head = decoder.decode_request(&block).unwrap();
+        assert_eq!(head.method, Method::CONNECT);
+        assert_eq!(head.path, "/");
+    }
+
+    #[test]
+    fn plain_connect_rejects_path_and_scheme() {
+        for extra in [(b":path".as_slice(), b"/".as_slice()), (b":scheme", b"https")] {
+            let fields = [
+                (b":method".as_slice(), b"CONNECT".as_slice()),
+                (b":authority", b"example.com:443"),
+                extra,
+            ];
+            let block = response(&fields);
+            let mut decoder = HpackDecoder::default();
+            assert!(matches!(decoder.decode_request(&block), Err(HpackError::InvalidHeader)));
+        }
     }
 
     #[test]

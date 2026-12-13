@@ -2,6 +2,9 @@
 
 use super::{DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE, Error};
 
+/// The stream receive window this client advertises.
+pub const LOCAL_INITIAL_WINDOW_SIZE: u32 = 1024 * 1024;
+
 /// SETTINGS parameter identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
@@ -97,7 +100,7 @@ impl Settings {
             header_table_size: 4096,
             enable_push: false,
             max_concurrent_streams: 128,
-            initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+            initial_window_size: LOCAL_INITIAL_WINDOW_SIZE,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             max_header_list_size: DEFAULT_MAX_HEADER_LIST_SIZE as u32,
             enable_connect_protocol: false,
@@ -110,7 +113,7 @@ impl Settings {
             (SettingId::HeaderTableSize.as_u16(), 4096),
             (SettingId::EnablePush.as_u16(), 0),
             (SettingId::MaxConcurrentStreams.as_u16(), 128),
-            (SettingId::InitialWindowSize.as_u16(), DEFAULT_INITIAL_WINDOW_SIZE),
+            (SettingId::InitialWindowSize.as_u16(), LOCAL_INITIAL_WINDOW_SIZE),
             (SettingId::MaxFrameSize.as_u16(), DEFAULT_MAX_FRAME_SIZE),
             (SettingId::MaxHeaderListSize.as_u16(), DEFAULT_MAX_HEADER_LIST_SIZE as u32),
         ]

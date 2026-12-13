@@ -30,7 +30,7 @@ use super::{
     DEFAULT_MAX_HEADER_BLOCK, DEFAULT_MAX_HEADER_FIELDS, DEFAULT_MAX_HEADER_LIST_SIZE, Error, PREFACE,
     frame::{self, Frame, FrameDecoder},
     hpack::{HpackDecoder, HpackEncoder},
-    settings::Settings,
+    settings::{LOCAL_INITIAL_WINDOW_SIZE, Settings},
 };
 use crate::http_types::{
     Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Version, response::Parts as ResponseParts,
@@ -50,12 +50,14 @@ const MAX_WEBSOCKET_WRITE_QUEUE: usize = 1024 * 1024;
 /// Maximum response-body bytes buffered for a stream whose consumer is slower
 /// than the peer. Beyond this, the stream fails instead of stalling the
 /// connection (which would block every other stream).
-const MAX_BUFFERED_BODY: usize = 256 * 1024;
+const MAX_BUFFERED_BODY: usize = 1024 * 1024;
 /// Maximum response-body bytes buffered across all streams on a connection.
 ///
 /// A peer controls how many streams the client has open, so the per-stream
 /// bound alone is not a connection-wide memory bound.
 const MAX_BUFFERED_BODY_TOTAL: usize = 8 * 1024 * 1024;
+/// Connection-level receive window advertised at connection start.
+const CONNECTION_RECV_WINDOW: i64 = 8 * 1024 * 1024;
 /// A write that makes no progress for this long closes the connection.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a partially received frame may make no progress before the
@@ -69,7 +71,6 @@ const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum number of CONTINUATION frames accepted for one header block.
 const MAX_CONTINUATION_FRAMES: u32 = 64;
 /// Maximum number of SETTINGS frames accepted on a connection.
-const MAX_SETTINGS_FRAMES: u32 = 64;
 /// Maximum number of cheap frames accepted without a DATA/HEADERS progress
 /// frame. This bounds empty-DATA, PING, SETTINGS, RST_STREAM, WINDOW_UPDATE,
 /// PRIORITY and unknown-frame floods.
@@ -80,7 +81,7 @@ pub struct IncomingBody {
     rx: mpsc::Receiver<Result<Bytes, Error>>,
     content_length: Option<u64>,
     cancel_tx: mpsc::Sender<u32>,
-    drain_tx: mpsc::UnboundedSender<u32>,
+    drain_tx: mpsc::UnboundedSender<(u32, usize)>,
     terminal: Arc<Mutex<Option<Error>>>,
     stream_id: u32,
     received: u64,
@@ -92,7 +93,7 @@ impl IncomingBody {
         rx: mpsc::Receiver<Result<Bytes, Error>>,
         content_length: Option<u64>,
         cancel_tx: mpsc::Sender<u32>,
-        drain_tx: mpsc::UnboundedSender<u32>,
+        drain_tx: mpsc::UnboundedSender<(u32, usize)>,
         terminal: Arc<Mutex<Option<Error>>>,
         stream_id: u32,
     ) -> Self {
@@ -131,9 +132,9 @@ impl Stream for IncomingBody {
                     this.finished = true;
                     return Poll::Ready(Some(Err(Error::Protocol("response body exceeds Content-Length".into()))));
                 }
-                // Let the driver move any buffered chunks into the channel now
-                // that the consumer made space.
-                let _ = this.drain_tx.send(this.stream_id);
+                // Let the driver credit the flow-control windows now that the
+                // application consumed this chunk.
+                let _ = this.drain_tx.send((this.stream_id, bytes.len()));
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(Some(Err(error))) => {
@@ -267,7 +268,7 @@ struct Shared {
     max_streams: AtomicUsize,
     changed: Arc<Notify>,
     cancel_tx: mpsc::Sender<u32>,
-    drain_tx: mpsc::UnboundedSender<u32>,
+    drain_tx: mpsc::UnboundedSender<(u32, usize)>,
     settings_received: AtomicBool,
     enable_connect_protocol: AtomicBool,
     settings_notify: Arc<Notify>,
@@ -574,6 +575,7 @@ struct StreamState {
     close_after: bool,
     declared: Option<u64>,
     received: u64,
+    credited: u64,
     informational: usize,
 }
 
@@ -594,7 +596,7 @@ struct Driver<T> {
     io: T,
     rx: mpsc::Receiver<Command>,
     cancel_rx: mpsc::Receiver<u32>,
-    drain_rx: mpsc::UnboundedReceiver<u32>,
+    drain_rx: mpsc::UnboundedReceiver<(u32, usize)>,
     out_tx: mpsc::Sender<Outbound>,
     write_err_rx: mpsc::Receiver<Error>,
     decoder: FrameDecoder,
@@ -603,6 +605,7 @@ struct Driver<T> {
     peer: Settings,
     conn_send_window: i64,
     conn_recv_window: i64,
+    conn_window_extended: bool,
     next_stream_id: u32,
     streams: HashMap<u32, StreamState>,
     pending: VecDeque<Command>,
@@ -610,9 +613,9 @@ struct Driver<T> {
     closed: bool,
     header_assembly: Option<HeaderAssembly>,
     buffered_body_bytes: usize,
+    pending_conn_credit: u64,
     last_read: tokio::time::Instant,
     peer_settings_seen: bool,
-    settings_frames: u32,
     cheap_frames: u32,
     sweep: Interval,
 }
@@ -625,7 +628,7 @@ where
         io: T,
         rx: mpsc::Receiver<Command>,
         cancel_rx: mpsc::Receiver<u32>,
-        drain_rx: mpsc::UnboundedReceiver<u32>,
+        drain_rx: mpsc::UnboundedReceiver<(u32, usize)>,
         out_tx: mpsc::Sender<Outbound>,
         write_err_rx: mpsc::Receiver<Error>,
         shared: Arc<Shared>,
@@ -648,6 +651,7 @@ where
             },
             conn_send_window: 65_535,
             conn_recv_window: 65_535,
+            conn_window_extended: false,
             next_stream_id: 1,
             streams: HashMap::new(),
             pending: VecDeque::new(),
@@ -655,9 +659,9 @@ where
             closed: false,
             header_assembly: None,
             buffered_body_bytes: 0,
+            pending_conn_credit: 0,
             last_read: tokio::time::Instant::now(),
             peer_settings_seen: false,
-            settings_frames: 0,
             cheap_frames: 0,
             sweep,
         }
@@ -685,6 +689,7 @@ where
             if self.closed {
                 break;
             }
+            self.flush_conn_credit().await?;
             self.dispatch_pending().await?;
             self.pump_request_bodies().await?;
             self.drain_pending_bodies();
@@ -731,7 +736,8 @@ where
                     }
                 },
                 drained = drain_rx.recv() => {
-                    if let Some(stream_id) = drained {
+                    if let Some((stream_id, consumed)) = drained {
+                        self.on_body_consumed(stream_id, consumed).await?;
                         self.drain_pending(stream_id);
                     }
                 },
@@ -759,6 +765,7 @@ where
                 self.fail_all(Error::Closed);
                 return Err(error);
             }
+            self.flush_conn_credit().await?;
             if sweep_now {
                 self.sweep().await?;
             }
@@ -933,6 +940,7 @@ where
             self.write_owned(frame.freeze()).await?;
         }
         self.flush().await?;
+        self.extend_conn_window().await?;
 
         let (_, body) = (*request).into_parts();
         let mut stream = StreamState {
@@ -947,7 +955,7 @@ where
             end_sent: end_stream,
             body_done: body_done.clone(),
             send_window: self.peer.initial_window_size as i64,
-            recv_window: 65_535,
+            recv_window: LOCAL_INITIAL_WINDOW_SIZE as i64,
             headers_received: false,
             end_received: false,
             no_body: false,
@@ -955,6 +963,7 @@ where
             close_after: verbatim,
             declared: None,
             received: 0,
+            credited: 0,
             informational: 0,
         };
         if let Some(body) = body_bytes
@@ -1130,6 +1139,58 @@ where
         self.flush().await
     }
 
+    /// Raises the connection receive window once, after the first request
+    /// headers have been written so peers that expect the request to start
+    /// immediately still see the HEADERS frame first.
+    async fn extend_conn_window(&mut self) -> Result<(), Error> {
+        if self.conn_window_extended {
+            return Ok(());
+        }
+        self.conn_window_extended = true;
+        let increment = (CONNECTION_RECV_WINDOW - self.conn_recv_window).max(0) as u32;
+        if increment > 0 {
+            self.write(&frame::window_update_bytes(0, increment)).await?;
+            self.conn_recv_window = self.conn_recv_window.saturating_add(i64::from(increment));
+        }
+        Ok(())
+    }
+
+    /// Credits flow-control windows for bytes the application actually
+    /// consumed. Unlike the old auto-credit behavior this provides real
+    /// backpressure and avoids resetting a merely slow consumer.
+    async fn on_body_consumed(&mut self, stream_id: u32, consumed: usize) -> Result<(), Error> {
+        if consumed == 0 {
+            return Ok(());
+        }
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        let credit = stream.received.saturating_sub(stream.credited).min(consumed as u64);
+        if credit == 0 {
+            return Ok(());
+        }
+        stream.credited = stream.credited.saturating_add(credit);
+        stream.recv_window = stream.recv_window.saturating_add(credit as i64);
+        self.conn_recv_window = self.conn_recv_window.saturating_add(credit as i64);
+        let update = frame::window_update_bytes(stream_id, credit as u32);
+        self.write(&update).await?;
+        let update = frame::window_update_bytes(0, credit as u32);
+        self.write(&update).await?;
+        self.flush().await?;
+        self.maybe_remove_stream(stream_id);
+        Ok(())
+    }
+
+    async fn flush_conn_credit(&mut self) -> Result<(), Error> {
+        while self.pending_conn_credit > 0 {
+            let take = self.pending_conn_credit.min(0x7FFF_FFFF) as u32;
+            let update = frame::window_update_bytes(0, take);
+            self.write(&update).await?;
+            self.pending_conn_credit -= u64::from(take);
+        }
+        Ok(())
+    }
+
     /// Moves buffered DATA into the body channel while it has capacity.
     fn drain_pending(&mut self, stream_id: u32) {
         loop {
@@ -1227,20 +1288,6 @@ where
             }
         }
 
-        if matches!(
-            &frame,
-            Frame::Settings {
-                ack: false,
-                ..
-            }
-        ) {
-            self.settings_frames = self.settings_frames.saturating_add(1);
-            if self.settings_frames > MAX_SETTINGS_FRAMES {
-                return self
-                    .connection_error_code(Error::Protocol("too many SETTINGS frames".into()), ERROR_ENHANCE_YOUR_CALM)
-                    .await;
-            }
-        }
         let cheap = match &frame {
             Frame::Data {
                 data, ..
@@ -1328,6 +1375,11 @@ where
                 stream_id,
                 error_code,
             } => {
+                if stream_id.is_multiple_of(2) || stream_id >= self.next_stream_id {
+                    return self
+                        .connection_error(Error::Protocol("RST_STREAM on an idle stream".into()))
+                        .await;
+                }
                 let error = if error_code == ERROR_REFUSED_STREAM {
                     Error::RefusedStream(stream_id)
                 } else {
@@ -1360,6 +1412,13 @@ where
                 error_code,
                 ..
             } => {
+                if let Some(previous) = self.goaway
+                    && last_stream_id > previous
+                {
+                    return self
+                        .connection_error(Error::Protocol("GOAWAY last stream ID increased".into()))
+                        .await;
+                }
                 self.goaway = Some(last_stream_id);
                 // New requests must use a fresh connection.
                 self.shared.closed.store(true, Ordering::Release);
@@ -1594,16 +1653,6 @@ where
                     )
                     .await;
             }
-        }
-        if flow_len > 0 {
-            let update = frame::window_update_bytes(stream_id, flow_len as u32);
-            self.write(&update).await?;
-            let update = frame::window_update_bytes(0, flow_len as u32);
-            self.write(&update).await?;
-            if let Some(stream) = self.streams.get_mut(&stream_id) {
-                stream.recv_window += flow_len as i64;
-            }
-            self.conn_recv_window += flow_len as i64;
         }
 
         if !data.is_empty() {
@@ -1902,12 +1951,21 @@ where
     fn take_stream(&mut self, stream_id: u32) -> Option<StreamState> {
         let stream = self.streams.remove(&stream_id)?;
         self.buffered_body_bytes = self.buffered_body_bytes.saturating_sub(stream.pending_body_bytes);
+        let unread = stream.received.saturating_sub(stream.credited);
+        if unread > 0 {
+            self.conn_recv_window = self.conn_recv_window.saturating_add(unread as i64);
+            self.pending_conn_credit = self.pending_conn_credit.saturating_add(unread);
+        }
         Some(stream)
     }
 
     fn maybe_remove_stream(&mut self, stream_id: u32) {
         let remove = self.streams.get(&stream_id).is_some_and(|stream| {
-            stream.end_sent && stream.end_received && stream.pending_body.is_empty() && stream.body_tx.is_none()
+            stream.end_sent
+                && stream.end_received
+                && stream.pending_body.is_empty()
+                && stream.body_tx.is_none()
+                && stream.received <= stream.credited
         });
         if remove {
             let close_after = self.streams.get(&stream_id).is_some_and(|stream| stream.close_after);

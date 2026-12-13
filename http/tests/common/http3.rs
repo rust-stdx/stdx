@@ -23,7 +23,7 @@ use http::{
 };
 use quic::{
     Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, SystemRandom, TransportConfig,
-    proto::token::TokenKey, rustls::ServerConfigImpl,
+    protocol::token::TokenKey, rustls::ServerConfigImpl,
 };
 use tokio::{net::UdpSocket, task::JoinHandle};
 

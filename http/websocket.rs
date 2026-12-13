@@ -1,7 +1,10 @@
-//! Client-side WebSocket support.
+//! WebSocket support shared by the client and the server.
 //!
 //! The client implements the RFC 6455 opening handshake and framing over
 //! HTTP/1.1, and the RFC 8441 extended `CONNECT` handshake over HTTP/2.
+//! The server side lives in [`crate::server::websocket`] and reuses the same
+//! frame state machine with the opposite role: it never masks outgoing frames
+//! and requires masked incoming frames.
 //!
 //! # Example
 //!
@@ -40,21 +43,23 @@
 //! - Every client frame is masked with a fresh, unpredictable key.
 //! - Message and fragment sizes are bounded; see [`WebSocketConfig`].
 
+pub(crate) mod core;
 mod frame;
 mod handshake;
-mod stream;
 
-use std::{collections::VecDeque, fmt, future::poll_fn, pin::Pin, time::Duration};
-
-use bytes::{Bytes, BytesMut};
-use frame::{FrameHeader, OpCode};
-use futures_util::{SinkExt, StreamExt};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::OwnedSemaphorePermit,
-    task::JoinHandle,
-    time::Sleep,
+use core::{AsyncReadWrite, Core, Role, State};
+use std::{
+    fmt,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
 };
+
+use bytes::Bytes;
+use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::FusedStream};
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(feature = "http2")]
+use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::{
@@ -78,6 +83,17 @@ pub const DEFAULT_MAX_PENDING_CONTROL_FRAMES: usize = 64;
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The default close-handshake timeout.
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The default server maximum size of an incoming message.
+pub const DEFAULT_SERVER_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// The default server maximum size of a single incoming frame.
+pub const DEFAULT_SERVER_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// The default server maximum number of frames in one incoming message.
+pub const DEFAULT_SERVER_MAX_FRAGMENTS: usize = 1024;
+/// The default server size of an outgoing frame.
+pub const DEFAULT_SERVER_WRITE_FRAME_SIZE: usize = 16 * 1024;
+/// The default server-wide budget for bytes buffered in partial messages.
+pub const DEFAULT_SERVER_MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Configuration for one WebSocket connection.
 ///
@@ -115,6 +131,24 @@ impl Default for WebSocketConfig {
 }
 
 impl WebSocketConfig {
+    /// Returns the default configuration for a server-side connection.
+    ///
+    /// Servers default to a smaller message and frame size than clients
+    /// because a server pays for every connection at once.
+    pub const fn server() -> Self {
+        WebSocketConfig {
+            max_message_size: DEFAULT_SERVER_MAX_MESSAGE_SIZE,
+            max_frame_size: DEFAULT_SERVER_MAX_FRAME_SIZE,
+            max_fragments: DEFAULT_SERVER_MAX_FRAGMENTS,
+            write_frame_size: DEFAULT_SERVER_WRITE_FRAME_SIZE,
+            max_pending_control_frames: DEFAULT_MAX_PENDING_CONTROL_FRAMES,
+            read_timeout: None,
+            write_timeout: Some(DEFAULT_WRITE_TIMEOUT),
+            close_timeout: Some(DEFAULT_CLOSE_TIMEOUT),
+            auto_pong: true,
+        }
+    }
+
     /// Sets the maximum size of an incoming message after reassembly.
     pub fn max_message_size(mut self, value: usize) -> Self {
         self.max_message_size = value;
@@ -146,6 +180,10 @@ impl WebSocketConfig {
     }
 
     /// Sets how long a read may wait for data before timing out.
+    ///
+    /// The timer restarts whenever any bytes arrive. A peer that sends a
+    /// partial frame one byte at a time therefore keeps the read alive; if that
+    /// matters, enforce a separate overall deadline for the message.
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -663,6 +701,9 @@ pub enum WebSocketError {
     /// The write buffer or control queue is full.
     #[error("WebSocket write buffer is full")]
     WriteBufferFull,
+    /// The server-wide message buffer budget is exhausted.
+    #[error("WebSocket server is buffering too much message data")]
+    Overloaded,
     /// An I/O operation failed.
     #[error("WebSocket I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -979,7 +1020,7 @@ impl fmt::Debug for WebSocketRequest {
     }
 }
 
-/// Aborts the HTTP/2 bridge tasks when the WebSocket is closed or dropped.
+/// Stops the HTTP/2 bridge tasks when the WebSocket is closed or dropped.
 #[cfg(feature = "http2")]
 pub(crate) struct BridgeGuard {
     handles: Vec<JoinHandle<()>>,
@@ -990,6 +1031,21 @@ impl BridgeGuard {
     pub(crate) fn new(handles: Vec<JoinHandle<()>>) -> Self {
         BridgeGuard {
             handles,
+        }
+    }
+
+    /// Lets the bridge tasks observe the closed duplex and finish on their
+    /// own, then aborts whatever is left.
+    ///
+    /// This must run *after* the duplex has been shut down; aborting first
+    /// would leave the HTTP/2 stream without `END_STREAM` until the whole
+    /// connection is closed.
+    pub(crate) async fn shutdown(mut self) {
+        let timeout = Duration::from_secs(1);
+        for mut handle in self.handles.drain(..) {
+            if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+                handle.abort();
+            }
         }
     }
 }
@@ -1014,7 +1070,7 @@ impl Drop for BridgeGuard {
 /// close frame. Call [`close`](Self::close) (or [`close_without_code`](Self::close_without_code))
 /// for a graceful closing handshake.
 pub struct WebSocket {
-    pub(crate) io: Option<Box<dyn AsyncReadWrite + Send + Unpin>>,
+    pub(crate) core: Core,
     pub(crate) url: Url,
     pub(crate) version: Version,
     pub(crate) subprotocol: Option<String>,
@@ -1023,58 +1079,44 @@ pub struct WebSocket {
     pub(crate) _permit: Option<OwnedSemaphorePermit>,
     #[cfg(feature = "http2")]
     pub(crate) bridge: Option<BridgeGuard>,
-
-    pub(crate) read_buf: BytesMut,
-    pub(crate) read_state: ReadState,
-    pub(crate) message_buf: BytesMut,
-    pub(crate) message_opcode: Option<OpCode>,
-    pub(crate) message_len: usize,
-    pub(crate) message_fragments: usize,
-    pub(crate) utf8_tail: [u8; 4],
-    pub(crate) utf8_tail_len: usize,
-    pub(crate) control_payload: Vec<u8>,
-    pub(crate) close_info: Option<CloseFrame>,
-    pub(crate) close_sent: bool,
-    pub(crate) state: State,
-    pub(crate) read_done: bool,
-    pub(crate) failed: bool,
-    pub(crate) pending_error: Option<WebSocketError>,
-
-    pub(crate) write_buf: BytesMut,
-    pub(crate) pending_send: Option<PendingSend>,
-    pub(crate) pending_control: VecDeque<ControlFrame>,
-    pub(crate) read_sleep: Option<Pin<Box<Sleep>>>,
-    pub(crate) write_sleep: Option<Pin<Box<Sleep>>>,
 }
 
-pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite {}
-impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
+impl Stream for WebSocket {
+    type Item = Result<Message, WebSocketError>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum State {
-    Open,
-    Closing,
-    Closed,
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().core.poll_next(cx)
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ReadState {
-    Header,
-    Payload { header: FrameHeader, remaining: usize },
+impl FusedStream for WebSocket {
+    fn is_terminated(&self) -> bool {
+        self.core.is_failed()
+    }
 }
 
-#[derive(Debug)]
-pub(crate) struct PendingSend {
-    pub(crate) opcode: OpCode,
-    pub(crate) data: Bytes,
-    pub(crate) offset: usize,
-    pub(crate) first: bool,
-}
+impl Sink<Message> for WebSocket {
+    type Error = WebSocketError;
 
-#[derive(Debug)]
-pub(crate) struct ControlFrame {
-    pub(crate) opcode: OpCode,
-    pub(crate) payload: Bytes,
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        if this.core.state() != State::Open {
+            return Poll::Ready(Err(WebSocketError::AlreadyClosed));
+        }
+        this.core.poll_flush_inner(cx)
+    }
+
+    fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
+        self.get_mut().core.start_send(message)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().core.poll_flush_inner(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().core.poll_close(cx)
+    }
 }
 
 impl WebSocket {
@@ -1089,7 +1131,7 @@ impl WebSocket {
         #[cfg(feature = "http2")] bridge: Option<BridgeGuard>,
     ) -> Self {
         WebSocket {
-            io: Some(io),
+            core: Core::new(io, Role::Client, config, None, None, None),
             url,
             version,
             subprotocol,
@@ -1098,26 +1140,6 @@ impl WebSocket {
             _permit: Some(permit),
             #[cfg(feature = "http2")]
             bridge,
-            read_buf: BytesMut::with_capacity(8 * 1024),
-            read_state: ReadState::Header,
-            message_buf: BytesMut::new(),
-            message_opcode: None,
-            message_len: 0,
-            message_fragments: 0,
-            utf8_tail: [0; 4],
-            utf8_tail_len: 0,
-            control_payload: Vec::new(),
-            close_info: None,
-            close_sent: false,
-            state: State::Open,
-            read_done: false,
-            failed: false,
-            pending_error: None,
-            write_buf: BytesMut::with_capacity(8 * 1024),
-            pending_send: None,
-            pending_control: VecDeque::new(),
-            read_sleep: None,
-            write_sleep: None,
         }
     }
 
@@ -1181,105 +1203,15 @@ impl WebSocket {
     }
 
     async fn close_inner(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WebSocketError> {
-        if self.state == State::Closed {
-            return Ok(());
-        }
-
-        // `feed`/`send` may have accepted a final message without flushing it.
-        // Deliver it before the Close frame; RFC 6455 forbids DATA afterwards.
-        while self.pending_send.is_some() {
-            if let Err(error) = poll_fn(|cx| self.poll_flush_inner(cx)).await {
-                self.state = State::Closed;
-                self.read_done = true;
-                self._permit.take();
-                self.shutdown_io().await;
-                return Err(error);
-            }
-        }
-
-        self.start_close(code, reason)?;
-
-        if let Err(error) = poll_fn(|cx| self.poll_flush_inner(cx)).await {
-            self.state = State::Closed;
-            self.read_done = true;
-            self._permit.take();
-            self.shutdown_io().await;
-            return Err(error);
-        }
-
-        let close_timeout = self.config.close_timeout;
-        let wait = async {
-            loop {
-                match self.receive().await {
-                    Ok(_) => continue,
-                    Err(
-                        WebSocketError::Closed {
-                            ..
-                        }
-                        | WebSocketError::AbnormalClosure
-                        | WebSocketError::AlreadyClosed,
-                    ) => return Ok(()),
-                    Err(WebSocketError::Timeout {
-                        ..
-                    }) => return Ok(()),
-                    Err(error) => return Err(error),
-                }
-            }
-        };
-
-        let result = match close_timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, wait).await {
-                Ok(result) => result,
-                Err(_) => Ok(()),
-            },
-            None => wait.await,
-        };
-
-        self.state = State::Closed;
-        self.read_done = true;
+        let result = self.core.close(code, reason).await;
         self._permit.take();
+        // `Core::close` already shut the transport down, so the bridge tasks
+        // can observe EOF and send `END_STREAM` before they are aborted.
         #[cfg(feature = "http2")]
-        {
-            self.bridge.take();
+        if let Some(bridge) = self.bridge.take() {
+            bridge.shutdown().await;
         }
-        self.shutdown_io().await;
         result
-    }
-
-    async fn shutdown_io(&mut self) {
-        if let Some(mut io) = self.io.take() {
-            let _ = poll_fn(|cx| Pin::new(&mut io).poll_shutdown(cx)).await;
-        }
-    }
-
-    pub(crate) fn start_close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WebSocketError> {
-        if self.close_sent {
-            return Ok(());
-        }
-        let payload = match code {
-            Some(code) => frame::encode_close(Some(&CloseFrame {
-                code,
-                reason: reason.to_owned(),
-            }))?,
-            None => Bytes::new(),
-        };
-        if self.pending_control.len() >= self.config.max_pending_control_frames {
-            self.pending_control.clear();
-        }
-        self.pending_control.push_back(ControlFrame {
-            opcode: OpCode::Close,
-            payload,
-        });
-        self.close_sent = true;
-        self.state = State::Closing;
-        Ok(())
-    }
-
-    pub(crate) fn queue_close_reply(&mut self, code: CloseCode) {
-        // A peer-initiated close or a protocol error abandons queued data: no
-        // DATA frame may follow the Close frame.
-        self.pending_send = None;
-        let _ = self.start_close(Some(code), "");
     }
 
     /// Returns the negotiated subprotocol, if any.
@@ -1289,12 +1221,12 @@ impl WebSocket {
 
     /// Returns the close code received from the peer, if any.
     pub fn close_code(&self) -> Option<CloseCode> {
-        self.close_info.as_ref().map(|frame| frame.code)
+        self.core.close_info().map(|frame| frame.code)
     }
 
     /// Returns the close reason received from the peer, if any.
     pub fn close_reason(&self) -> Option<&str> {
-        self.close_info.as_ref().map(|frame| frame.reason.as_str())
+        self.core.close_info().map(|frame| frame.reason.as_str())
     }
 
     /// Returns the handshake response headers.
@@ -1322,7 +1254,7 @@ impl WebSocket {
     /// Protocol, frame-size, UTF-8, and timeout errors also close the
     /// connection, but are reported as their specific variant.
     pub fn is_closed(&self) -> bool {
-        self.state == State::Closed
+        self.core.state() == State::Closed
     }
 }
 
@@ -1332,7 +1264,7 @@ impl fmt::Debug for WebSocket {
             .field("url", &self.url)
             .field("version", &self.version)
             .field("subprotocol", &self.subprotocol)
-            .field("state", &self.state)
+            .field("state", &self.core.state())
             .finish_non_exhaustive()
     }
 }
@@ -1365,6 +1297,20 @@ impl Client {
 pub(crate) fn fuzz_frame(data: &[u8]) {
     let _ = frame::parse_header(data, DEFAULT_MAX_FRAME_SIZE);
     let _ = frame::decode_close(data);
+    core::fuzz(data, false);
+    core::fuzz(data, true);
+}
+
+#[allow(dead_code)]
+#[doc(hidden)]
+pub(crate) fn bench_mask(data: &mut [u8], offset: usize) {
+    frame::apply_mask(data, [1, 2, 3, 4], offset);
+}
+
+#[allow(dead_code)]
+#[doc(hidden)]
+pub(crate) fn bench_parse_header(data: &[u8], max: usize) {
+    let _ = frame::parse_header(data, max);
 }
 
 fn _assert_web_socket_is_send() {

@@ -304,7 +304,29 @@ impl Http3Pool {
     /// suppressing optimistic racing.
     pub(crate) fn suppress_origin(&self, url: &Url) {
         if let Ok(origin) = Origin::from_url(url) {
+            self.retire_idle_connection(&origin);
             self.note_failure(&origin);
+        }
+    }
+
+    /// Closes an idle pooled connection for `origin`, if no request is using
+    /// it and the pool holds the only reference.
+    ///
+    /// This is used when a connection race is lost: a QUIC connection that
+    /// was established just as the race was decided must not linger in the
+    /// pool while HTTP/3 is suppressed for the origin.
+    fn retire_idle_connection(&self, origin: &Origin) {
+        let Some(state) = self.existing_origin(origin) else {
+            return;
+        };
+        let mut slot = state.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle = slot
+            .as_ref()
+            .is_some_and(|conn| conn.in_flight.load(Ordering::Acquire) == 0 && Arc::strong_count(conn) == 1);
+        if idle {
+            let conn = slot.take().expect("checked above");
+            drop(slot);
+            conn.close();
         }
     }
 
