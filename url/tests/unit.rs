@@ -615,7 +615,8 @@ fn test_origin_unicode_serialization() {
 fn test_socket_addrs() {
     use std::net::ToSocketAddrs;
 
-    let data = [
+    // IP literal hosts are turned into socket addresses without a DNS lookup.
+    let ip_hosts = [
         ("https://127.0.0.1/", "127.0.0.1", 443),
         ("https://127.0.0.1:9742/", "127.0.0.1", 9742),
         ("custom-protocol://127.0.0.1:9742/", "127.0.0.1", 9742),
@@ -624,13 +625,24 @@ fn test_socket_addrs() {
         ("https://[::1]:9742/", "::1", 9742),
         ("custom-protocol://[::1]:9742/", "::1", 9742),
         ("custom-protocol://[::1]/", "::1", 9743),
+    ];
+
+    // Domain hosts require the system resolver, which WASI Preview 1 does not
+    // provide: `std::net::lookup_host` always returns `io::ErrorKind::Unsupported`.
+    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
+    let domain_hosts = [
         ("https://localhost/", "localhost", 443),
         ("https://localhost:9742/", "localhost", 9742),
         ("custom-protocol://localhost:9742/", "localhost", 9742),
         ("custom-protocol://localhost/", "localhost", 9743),
     ];
 
-    for (url_string, host, port) in &data {
+    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
+    let data = ip_hosts.iter().chain(domain_hosts.iter());
+    #[cfg(all(target_os = "wasi", target_env = "p1"))]
+    let data = ip_hosts.iter();
+
+    for (url_string, host, port) in data {
         let url = url::Url::parse(url_string).unwrap();
         let addrs = url
             .socket_addrs(|| match url.scheme() {

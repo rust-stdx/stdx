@@ -1262,6 +1262,8 @@ impl Url {
     /// or by matching on the URL’s `.scheme()`.
     ///
     /// If the host is a domain, it is resolved using the standard library’s DNS support.
+    /// WASI Preview 1 has no DNS resolver, so there a domain host makes this method
+    /// return an error of kind `io::ErrorKind::Unsupported`.
     ///
     /// # Examples
     ///
