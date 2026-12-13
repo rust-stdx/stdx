@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 
 use super::*;
-use crate::protocol::varint::VarInt;
+use crate::protocol::{normalize_addr, varint::VarInt};
 
 /// Rotate keys this many packets before the AEAD confidentiality limit.
 const KEY_UPDATE_MARGIN: u64 = 32;
@@ -1447,16 +1447,6 @@ impl Connection {
     /// Installs Initial keys before processing the first client packet.
     pub fn install_initial_keys(&mut self, keys: crate::protocol::crypto::Keys) {
         self.spaces[SpaceId::Initial.index()].keys = Some(keys);
-    }
-}
-
-fn normalize_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::V4(core::net::SocketAddrV4::new(ip, v6.port())),
-            None => addr,
-        },
-        _ => addr,
     }
 }
 

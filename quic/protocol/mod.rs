@@ -41,6 +41,24 @@ pub use stream::{Dir, StreamId};
 pub use time::Instant;
 pub use varint::VarInt;
 
+/// Converts an IPv4-mapped IPv6 address back to its IPv4 form.
+///
+/// Datagrams received on a dual-stack IPv6 socket report IPv4 peers as
+/// IPv4-mapped IPv6 addresses. Connections store and compare peers in their
+/// native family, so callers must normalize before routing or creating a
+/// connection.
+pub(crate) fn normalize_addr(addr: core::net::SocketAddr) -> core::net::SocketAddr {
+    use core::net::{IpAddr, SocketAddr};
+
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
 /// Which side of a connection an endpoint implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {

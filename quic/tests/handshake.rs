@@ -45,6 +45,23 @@ fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
 
 #[tokio::test]
 async fn handshake_and_echo() {
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    echo_handshake(client_socket).await;
+}
+
+/// A client bound to an IPv6 socket must be able to reach an IPv4 server.
+///
+/// macOS rejects a raw IPv4 `sockaddr` on an IPv6 socket, so the endpoint maps
+/// the destination to an IPv4-mapped IPv6 address.
+#[tokio::test]
+async fn dual_stack_client_reaches_ipv4_server() {
+    let Ok(client_socket) = std::net::UdpSocket::bind("[::]:0") else {
+        return;
+    };
+    echo_handshake(client_socket).await;
+}
+
+async fn echo_handshake(client_socket: std::net::UdpSocket) {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
@@ -67,7 +84,6 @@ async fn handshake_and_echo() {
     )
     .unwrap();
 
-    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let client = Endpoint::new(
         EndpointConfig::new(reset),
         None,
@@ -82,11 +98,15 @@ async fn handshake_and_echo() {
     transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_secs(5)).unwrap()));
     client_config.transport_config(Arc::new(transport));
 
-    let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
-    let (client_conn, server_conn) = tokio::join!(connecting, async {
-        let incoming = server.accept().await.unwrap();
-        incoming.accept().unwrap().await
-    });
+    let (client_conn, server_conn) = tokio::time::timeout(Duration::from_secs(10), async {
+        let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+        tokio::join!(connecting, async {
+            let incoming = server.accept().await.unwrap();
+            incoming.accept().unwrap().await
+        })
+    })
+    .await
+    .expect("handshake timed out");
     let client_conn = client_conn.unwrap();
     let server_conn = server_conn.unwrap();
 

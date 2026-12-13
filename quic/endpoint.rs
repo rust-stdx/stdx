@@ -3,7 +3,7 @@
 use alloc::string::String;
 use core::{
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
@@ -477,6 +477,7 @@ impl Endpoint {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectionError> {
+        let addr = protocol::normalize_addr(addr);
         let now = self.inner.clock.now();
         let client = Arc::new(config.inner);
         self.inner
@@ -703,6 +704,7 @@ async fn driver(inner: Arc<EndpointInner>, mut events: mpsc::Receiver<ActorEvent
 }
 
 async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: Bytes) {
+    let remote = protocol::normalize_addr(remote);
     if let Ok((header, _)) = protocol::packet::parse_invariant(&data, inner.cid_len, inner.grease_quic_bit)
         && let Some(actor) = inner
             .routes
@@ -789,7 +791,8 @@ async fn route_datagram(inner: &Arc<EndpointInner>, remote: SocketAddr, data: By
         pending
     };
     for datagram in pending {
-        let _ = inner.socket.send_to(&datagram.payload, datagram.destination).await;
+        let destination = socket_destination(inner.local_addr, datagram.destination);
+        let _ = inner.socket.send_to(&datagram.payload, destination).await;
     }
 }
 
@@ -836,6 +839,7 @@ async fn handle_event(inner: &Arc<EndpointInner>, event: ActorEvent) {
             destination,
             packet,
         } => {
+            let destination = socket_destination(inner.local_addr, destination);
             let _ = inner.socket.send_to(&packet, destination).await;
         }
         ActorEvent::Closed {
@@ -868,6 +872,22 @@ pub(crate) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Maps an IPv4 destination to an IPv4-mapped IPv6 address when the socket is
+/// IPv6.
+///
+/// Linux accepts a raw IPv4 `sockaddr` on a dual-stack IPv6 socket, but
+/// BSD-derived platforms such as macOS reject it. Sending to an IPv4-mapped
+/// destination avoids that rejection and also works on dual-stack Linux
+/// sockets.
+fn socket_destination(local: SocketAddr, destination: SocketAddr) -> SocketAddr {
+    if local.is_ipv6()
+        && let SocketAddr::V4(v4) = destination
+    {
+        return SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
+    }
+    destination
+}
+
 fn map_connect(error: protocol::endpoint::EndpointError) -> ConnectionError {
     match error {
         protocol::endpoint::EndpointError::TooManyConnections => ConnectionError::ConnectionClosed {
@@ -876,5 +896,40 @@ fn map_connect(error: protocol::endpoint::EndpointError) -> ConnectionError {
         },
         protocol::endpoint::EndpointError::Closed => ConnectionError::LocallyClosed,
         other => ConnectionError::Handshake(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    fn v4(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    fn v6(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
+    }
+
+    #[test]
+    fn ipv4_destinations_are_mapped_for_ipv6_sockets() {
+        let local = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        assert_eq!(
+            socket_destination(local, v4(8443)),
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 8443)
+        );
+    }
+
+    #[test]
+    fn ipv4_destinations_stay_native_for_ipv4_sockets() {
+        assert_eq!(socket_destination(v4(0), v4(8443)), v4(8443));
+    }
+
+    #[test]
+    fn ipv6_destinations_are_unchanged() {
+        let local = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        assert_eq!(socket_destination(local, v6(8443)), v6(8443));
     }
 }
