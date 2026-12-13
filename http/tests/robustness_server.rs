@@ -190,9 +190,13 @@ async fn empty_continuation_flood_is_closed() {
 
     io.write_all(&raw_frame(0x01, 0x00, 1, &[])).await.unwrap();
     for _ in 0..1000 {
-        io.write_all(&raw_frame(0x09, 0x00, 1, &[])).await.unwrap();
+        if io.write_all(&raw_frame(0x09, 0x00, 1, &[])).await.is_err() {
+            // The server already enforced the frame cap and closed the
+            // connection, which is the behavior under test.
+            break;
+        }
     }
-    io.flush().await.unwrap();
+    let _ = io.flush().await;
     let (closed, headers) = read_until_close(&mut io).await;
     assert!(headers.is_empty(), "server completed a request after a CONTINUATION flood");
     assert!(closed, "server accepted 1000 empty CONTINUATION frames");
