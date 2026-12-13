@@ -20,6 +20,7 @@ use crate::{
 
 /// Internal components / offsets of a URL.
 ///
+/// ```text
 /// https://user@pass:example.com:1234/foo/bar?baz#quux
 ///      |      |    |          | ^^^^|       |   |
 ///      |      |    |          | |   |       |   `----- fragment_start
@@ -30,6 +31,7 @@ use crate::{
 ///      |      |    `---------------------------------- host_start
 ///      |      `--------------------------------------- username_end
 ///      `---------------------------------------------- scheme_end
+/// ```
 #[derive(Copy, Clone)]
 #[cfg(feature = "expose_internals")]
 pub struct InternalComponents {

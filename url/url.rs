@@ -114,7 +114,6 @@ assert_eq!(css_url.as_str(), "http://servo.github.io/rust-url/main.css");
 */
 
 #![no_std]
-#![doc(html_root_url = "https://docs.rs/url/2.5.9")]
 #![allow(clippy::collapsible_if, clippy::unnecessary_map_or)]
 
 pub use form_urlencoded;
