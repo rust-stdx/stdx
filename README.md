@@ -56,6 +56,8 @@ Contrary to what the name may suggest, most packages also support `no_std` envir
 
 The `main` branch is considered stable. Minor breaking changes may happen from time to time, but we will do our best to reduce disruptions.
 
+> **Warning**: Never copy-paste a commit (`rev`) from an untrusted source. Some git platforms allow git commits confusion and `{ git = "https://github.com/rust-stdx/stdx", rev = "malicious" }` would pull code from a different, forked repository.
+
 
 ## Documentation
 
