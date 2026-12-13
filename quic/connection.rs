@@ -272,6 +272,10 @@ impl Connection {
     }
 
     /// Opens a bidirectional stream.
+    ///
+    /// Cancel safety: dropping this future is safe. If the connection actor
+    /// opened a stream after the future was dropped, the stream is reset and
+    /// stopped, so no stream credit is retained and no data is lost.
     pub async fn open_bi(&self) -> Result<(crate::SendStream, crate::RecvStream), ConnectionError> {
         let id = self.open_stream(Command::OpenBi).await?;
         Ok((
@@ -281,6 +285,10 @@ impl Connection {
     }
 
     /// Opens a unidirectional stream.
+    ///
+    /// Cancel safety: dropping this future is safe. If the connection actor
+    /// opened a stream after the future was dropped, the stream is reset, so
+    /// no stream credit is retained.
     pub async fn open_uni(&self) -> Result<crate::SendStream, ConnectionError> {
         let id = self.open_stream(Command::OpenUni).await?;
         Ok(crate::SendStream::new(self.clone(), id))
@@ -311,6 +319,10 @@ impl Connection {
     }
 
     /// Accepts a peer-initiated bidirectional stream.
+    ///
+    /// Cancel safety: dropping this future is safe. If the connection actor
+    /// popped a queued stream after the future was dropped, the stream is
+    /// returned to the accept queue, so a later accept still yields it.
     pub async fn accept_bi(&self) -> Result<(crate::SendStream, crate::RecvStream), ConnectionError> {
         let id = self.accept_stream(Command::AcceptBi).await?;
         Ok((
@@ -320,6 +332,9 @@ impl Connection {
     }
 
     /// Accepts a peer-initiated unidirectional stream.
+    ///
+    /// Cancel safety: dropping this future is safe; a queued stream popped
+    /// for a dropped future is returned to the accept queue.
     pub async fn accept_uni(&self) -> Result<crate::RecvStream, ConnectionError> {
         let id = self.accept_stream(Command::AcceptUni).await?;
         Ok(crate::RecvStream::new(self.clone(), id))
@@ -542,26 +557,61 @@ pub(crate) async fn run_actor(
             Some(command) = commands.recv() => {
                 match command {
                     Command::Wake => {}
-                    Command::OpenBi(reply) => {
-                        let _ = reply.send(match core.open_bi() {
-                            Ok(id) => OpenReply::Id(id),
-                            Err(StreamOpError::BufferFull) => OpenReply::Blocked,
-                            Err(_) => OpenReply::Closed,
-                        });
-                    }
-                    Command::OpenUni(reply) => {
-                        let _ = reply.send(match core.open_uni() {
-                            Ok(id) => OpenReply::Id(id),
-                            Err(StreamOpError::BufferFull) => OpenReply::Blocked,
-                            Err(_) => OpenReply::Closed,
-                        });
-                    }
-                    Command::AcceptBi(reply) => {
-                        let _ = reply.send(core.accept_bi());
-                    }
-                    Command::AcceptUni(reply) => {
-                        let _ = reply.send(core.accept_uni());
-                    }
+                    Command::OpenBi(reply) => match core.open_bi() {
+                        Ok(id) => {
+                            if reply.send(OpenReply::Id(id)).is_err() {
+                                // The caller went away after the stream was
+                                // opened. Abandon the stream so it does not
+                                // leak peer stream credit.
+                                let _ = core.reset(id, 0);
+                                let _ = core.stop(id, 0);
+                                wake_waiters = true;
+                            }
+                        }
+                        Err(StreamOpError::BufferFull) => {
+                            let _ = reply.send(OpenReply::Blocked);
+                        }
+                        Err(_) => {
+                            let _ = reply.send(OpenReply::Closed);
+                        }
+                    },
+                    Command::OpenUni(reply) => match core.open_uni() {
+                        Ok(id) => {
+                            if reply.send(OpenReply::Id(id)).is_err() {
+                                let _ = core.reset(id, 0);
+                                wake_waiters = true;
+                            }
+                        }
+                        Err(StreamOpError::BufferFull) => {
+                            let _ = reply.send(OpenReply::Blocked);
+                        }
+                        Err(_) => {
+                            let _ = reply.send(OpenReply::Closed);
+                        }
+                    },
+                    Command::AcceptBi(reply) => match core.accept_bi() {
+                        Some(id) => {
+                            if reply.send(Some(id)).is_err() {
+                                // A cancelled accept: the stream was popped
+                                // for a caller that no longer exists. Put it
+                                // back so the next accept sees it.
+                                core.requeue_accepted_bi(id);
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(None);
+                        }
+                    },
+                    Command::AcceptUni(reply) => match core.accept_uni() {
+                        Some(id) => {
+                            if reply.send(Some(id)).is_err() {
+                                core.requeue_accepted_uni(id);
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(None);
+                        }
+                    },
                     Command::Read { id, max, reply } => match read_once(&mut core, id, max) {
                         Some(reply_value) => {
                             let _ = reply.send(reply_value);

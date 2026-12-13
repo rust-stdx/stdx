@@ -136,6 +136,163 @@ async fn echo_handshake(client_socket: std::net::UdpSocket) {
     .await;
 }
 
+/// Establishes a connection and returns the `(client, server)` handles.
+///
+/// Both sides use short idle timeouts so a stalled test fails quickly
+/// instead of hanging for the default timeout.
+async fn handshake_connections() -> (quic::Connection, quic::Connection) {
+    let (server_tls, client_tls) = tls_configs();
+    let mut rng = SystemRandom::new();
+    let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
+
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let server_crypto = Arc::new(ServerConfigImpl::new(server_tls).unwrap());
+    let mut server_config = ServerConfig::new(server_crypto, token);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_secs(5)).unwrap()));
+    server_config.transport_config(Arc::new(transport));
+    let server = Endpoint::new(
+        EndpointConfig::new(reset.clone()),
+        Some(server_config),
+        server_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = Endpoint::new(
+        EndpointConfig::new(reset),
+        None,
+        client_socket,
+        quic::default_runtime().unwrap(),
+    )
+    .unwrap();
+
+    let client_crypto = Arc::new(ClientConfigImpl::new(client_tls).unwrap());
+    let mut client_config = quic::ClientConfig::new(client_crypto);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(quic::IdleTimeout::try_from(Duration::from_secs(5)).unwrap()));
+    client_config.transport_config(Arc::new(transport));
+
+    let (client, server) = tokio::time::timeout(Duration::from_secs(10), async {
+        let connecting = client.connect_with(client_config, server_addr, "example.com").unwrap();
+        tokio::join!(connecting, async {
+            let incoming = server.accept().await.unwrap();
+            incoming.accept().unwrap().await
+        })
+    })
+    .await
+    .expect("handshake timed out");
+    (client.unwrap(), server.unwrap())
+}
+
+/// Polls `future` once and then drops it, like `tokio::select!` does when
+/// another branch completes first.
+///
+/// The future must not complete on the first poll: the point of the helper is
+/// to drop a future whose command has been sent but whose reply has not
+/// arrived yet.
+async fn poll_once_then_drop<F>(future: F)
+where
+    F: Future,
+    F::Output: core::fmt::Debug,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => panic!("future completed early: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+/// A cancelled `accept_bi` must not lose a stream that was already queued.
+///
+/// The connection actor pops the stream from its accept queue when it
+/// processes the accept command. If the accept future is dropped before the
+/// reply is delivered, the stream must go back to the queue, or the peer waits
+/// for a response that never comes.
+#[tokio::test]
+async fn cancelled_accept_bi_keeps_the_stream() {
+    let (client, server) = handshake_connections().await;
+
+    let (mut send, _recv) = client.open_bi().await.unwrap();
+    send.write_all(b"hello").await.unwrap();
+    // Let the stream reach the server's accept queue before cancelling.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    poll_once_then_drop(server.accept_bi()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(1), server.accept_bi())
+        .await
+        .expect("a cancelled accept must not lose the stream")
+        .unwrap();
+    let mut buf = [0u8; 5];
+    let n = recv.read(&mut buf).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"hello");
+}
+
+/// A cancelled `accept_uni` must not lose a stream that was already queued.
+#[tokio::test]
+async fn cancelled_accept_uni_keeps_the_stream() {
+    let (client, server) = handshake_connections().await;
+
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(b"hi").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    poll_once_then_drop(server.accept_uni()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut recv = tokio::time::timeout(Duration::from_secs(1), server.accept_uni())
+        .await
+        .expect("a cancelled accept must not lose the stream")
+        .unwrap();
+    let mut buf = [0u8; 2];
+    let n = recv.read(&mut buf).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"hi");
+}
+
+/// A cancelled `open_bi` must not leak the stream it opened.
+///
+/// The abandoned stream is reset and stopped, so the peer sees a dead stream
+/// instead of the client silently holding stream credit for a stream that
+/// nobody owns.
+#[tokio::test]
+async fn cancelled_open_bi_abandons_the_stream() {
+    let (client, server) = handshake_connections().await;
+
+    poll_once_then_drop(client.open_bi()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(1), server.accept_bi())
+        .await
+        .expect("a cancelled open must reset the stream instead of leaking it")
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let error = recv.read(&mut buf).await.unwrap_err();
+    assert!(matches!(error, quic::ReadError::Reset(_)), "{error:?}");
+}
+
+/// A cancelled `open_uni` must not leak the stream it opened.
+#[tokio::test]
+async fn cancelled_open_uni_abandons_the_stream() {
+    let (client, server) = handshake_connections().await;
+
+    poll_once_then_drop(client.open_uni()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut recv = tokio::time::timeout(Duration::from_secs(1), server.accept_uni())
+        .await
+        .expect("a cancelled open must reset the stream instead of leaking it")
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let error = recv.read(&mut buf).await.unwrap_err();
+    assert!(matches!(error, quic::ReadError::Reset(_)), "{error:?}");
+}
+
 async fn run_handshake(version: quic::protocol::version::Version, retry: bool) {
     let (server_tls, client_tls) = tls_configs();
     let mut rng = SystemRandom::new();

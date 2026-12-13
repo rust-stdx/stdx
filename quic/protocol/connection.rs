@@ -785,6 +785,23 @@ impl Connection {
         self.accept_uni.pop_front().map(StreamId::from_u64)
     }
 
+    /// Returns a bidirectional stream to the front of the accept queue.
+    ///
+    /// The async facade pops a stream from the queue when it processes an
+    /// accept command. If the accept future was dropped in the meantime, the
+    /// reply cannot be delivered and the stream must be put back, or the
+    /// next accept would never see it and the peer would wait forever.
+    pub(crate) fn requeue_accepted_bi(&mut self, id: StreamId) {
+        self.accept_bi.push_front(id.into_inner());
+    }
+
+    /// Returns a unidirectional stream to the front of the accept queue.
+    ///
+    /// See [`Self::requeue_accepted_bi`].
+    pub(crate) fn requeue_accepted_uni(&mut self, id: StreamId) {
+        self.accept_uni.push_front(id.into_inner());
+    }
+
     /// Writes data to a stream.
     pub fn write(&mut self, id: StreamId, data: Bytes, fin: bool) -> Result<usize, WriteError> {
         if self.is_closed() {
@@ -917,8 +934,10 @@ impl Connection {
                 timeout = Some(timeout.map_or(deadline, |value| value.min(deadline)));
             }
             // Once a probe is pending, do not keep returning an expired PTO
-            // deadline: the probe may be blocked by the congestion window and
-            // the actor would otherwise spin until an ACK or the idle timeout.
+            // deadline: the probe is transmitted on the next `poll_transmit`
+            // regardless of the congestion window, so the deadline would only
+            // make the actor spin if the probe still cannot be sent (for
+            // example under an anti-amplification limit).
             if !self.loss[index].probe_required
                 && let Some(last) = self.loss[index].last_ack_eliciting
             {

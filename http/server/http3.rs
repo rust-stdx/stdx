@@ -339,13 +339,17 @@ pub(crate) async fn serve_connection(
         if closed.load(Ordering::Acquire) {
             break;
         }
-        if goaway && requests.is_empty() {
+        if goaway {
+            // No new streams may be accepted: drain the in-flight requests
+            // after the loop and close the connection.
             break;
         }
+        // Reap finished request tasks without racing `accept_bi`: a cancelled
+        // accept can strand a stream the peer already opened.
+        while requests.try_join_next().is_some() {}
         let accepted = tokio::select! {
             _ = shutdown.changed() => continue,
-            accepted = connection.accept_bi(), if !goaway => accepted,
-            Some(_) = requests.join_next(), if !requests.is_empty() => continue,
+            accepted = connection.accept_bi() => accepted,
         };
         let Ok((send, recv)) = accepted else {
             break;

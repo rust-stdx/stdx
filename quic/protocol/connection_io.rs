@@ -1597,12 +1597,20 @@ impl Connection {
             path_response: frame.kind == PathFrameKind::Response,
             control: true,
         };
-        self.spaces[index].sent.insert(sent);
+        let mut evicted = Vec::new();
+        self.spaces[index].sent.insert(sent, &mut evicted);
         self.spaces[index].next_pn = pn.saturating_add(1);
         self.spaces[index].largest_sent = Some(pn);
         self.loss[index].on_packet_sent(now, ack_eliciting);
         if ack_eliciting {
             self.cc.on_packet_sent(total_len as u64);
+        }
+        // Packets that stopped being tracked must leave the in-flight count,
+        // or the congestion window stays blocked forever.
+        for packet in evicted {
+            if packet.in_flight {
+                self.cc.on_packet_discarded(packet.size as u64);
+            }
         }
         self.sent_since_key_update = self.sent_since_key_update.saturating_add(1);
         if let Some(candidate) = self.candidate.as_mut().filter(|c| c.remote == frame.destination) {
@@ -2008,10 +2016,12 @@ impl Connection {
             }
         }
 
-        if !congestion_blocked
-            && (self.loss[index].probe_required || self.spaces[index].pending_ping)
-            && remaining(out.len()) >= 1
-        {
+        // A PTO probe or keep-alive PING must go out even when the congestion
+        // window is full (RFC 9002 §7.5): suppressing the probe would leave
+        // the connection with no armed retransmission timer, because
+        // `poll_timeout` does not return the PTO deadline while a probe is
+        // pending. The probe still counts toward the in-flight bytes.
+        if (self.loss[index].probe_required || self.spaces[index].pending_ping) && remaining(out.len()) >= 1 {
             VarInt::from_u64_saturating(0x01).encode(out);
             self.spaces[index].pending_ping = false;
             self.loss[index].probe_required = false;
@@ -2111,12 +2121,20 @@ impl Connection {
         if is_short {
             self.sent_since_key_update = self.sent_since_key_update.saturating_add(1);
         }
-        self.spaces[index].sent.insert(sent);
+        let mut evicted = Vec::new();
+        self.spaces[index].sent.insert(sent, &mut evicted);
         self.spaces[index].next_pn = pn.saturating_add(1);
         self.spaces[index].largest_sent = Some(pn);
         self.loss[index].on_packet_sent(now, ack_eliciting);
         if in_flight {
             self.cc.on_packet_sent(total_len as u64);
+        }
+        // Packets that stopped being tracked must leave the in-flight count,
+        // or the congestion window stays blocked forever.
+        for packet in evicted {
+            if packet.in_flight {
+                self.cc.on_packet_discarded(packet.size as u64);
+            }
         }
         self.anti_amp.on_sent(total_len);
         if close_frame {

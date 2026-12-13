@@ -276,19 +276,30 @@ impl SentPackets {
         self.capacity < self.max_capacity
     }
 
-    /// Inserts a sent packet. Returns `false` if the packet is too old or the
-    /// ring cannot make room.
-    pub fn insert(&mut self, packet: SentPacket) -> bool {
+    /// Inserts a sent packet, moving every live packet evicted to make room
+    /// (and `packet` itself, when it is too old to be tracked) into
+    /// `evicted`.
+    ///
+    /// The caller must account each evicted packet as discarded from the
+    /// congestion controller's in-flight count. A packet that stops being
+    /// tracked without accounting leaves its bytes in flight forever, which
+    /// permanently blocks the congestion window.
+    pub fn insert(&mut self, packet: SentPacket, evicted: &mut Vec<SentPacket>) {
         let pn = packet.pn;
         if self.len == 0 {
             self.base = pn;
         } else if pn < self.base {
-            return false;
+            // Older than anything tracked: the packet counts as in flight
+            // for the congestion controller but cannot be tracked here.
+            evicted.push(packet);
+            return;
         }
         if pn - self.base >= self.capacity as u64 && !self.grow() {
             // Drop the entire window; the packet is far ahead.
-            for slot in &mut self.slots {
-                *slot = None;
+            for slot in self.slots.iter_mut() {
+                if let Some(packet) = slot.take() {
+                    evicted.push(packet);
+                }
             }
             self.len = 0;
             self.base = pn;
@@ -296,19 +307,23 @@ impl SentPackets {
         while pn - self.base >= self.capacity as u64 {
             let old = self.base;
             let index = (old as usize) & (self.capacity - 1);
-            if self.slots[index].as_ref().is_some_and(|packet| packet.pn == old) {
-                self.slots[index] = None;
-                self.len = self.len.saturating_sub(1);
+            if let Some(evicted_packet) = self.slots[index].take() {
+                if evicted_packet.pn == old {
+                    self.len = self.len.saturating_sub(1);
+                    evicted.push(evicted_packet);
+                } else {
+                    self.slots[index] = Some(evicted_packet);
+                }
             }
             self.base = self.base.saturating_add(1);
         }
         let index = ((pn - self.base) as usize) & (self.capacity - 1);
-        if self.slots[index].take().is_some() {
+        if let Some(packet) = self.slots[index].take() {
             self.len = self.len.saturating_sub(1);
+            evicted.push(packet);
         }
         self.slots[index] = Some(packet);
         self.len += 1;
-        true
     }
 
     /// Returns a sent packet by packet number.
@@ -434,20 +449,38 @@ mod tests {
     fn sent_packets_ring_wraps() {
         let mut ring = SentPackets::new(16, 64);
         let now = Instant::ZERO;
+        let mut evicted = Vec::new();
         for pn in 0..100 {
-            assert!(ring.insert(packet(pn, now)));
+            ring.insert(packet(pn, now), &mut evicted);
         }
         assert!(ring.len() <= 64);
         assert!(ring.get(99).is_some());
+        // Every packet is either still tracked or was reported as evicted.
+        assert_eq!(ring.len() + evicted.len(), 100);
     }
 
     #[test]
     fn sent_packets_round_trip() {
         let mut ring = SentPackets::new(16, 64);
         let now = Instant::ZERO;
-        ring.insert(packet(42, now));
+        let mut evicted = Vec::new();
+        ring.insert(packet(42, now), &mut evicted);
+        assert!(evicted.is_empty());
         assert!(ring.get(42).is_some());
         assert!(ring.remove(42).is_some());
         assert!(ring.get(42).is_none());
+    }
+
+    #[test]
+    fn too_old_packets_are_reported_as_evicted() {
+        let mut ring = SentPackets::new(16, 64);
+        let now = Instant::ZERO;
+        let mut evicted = Vec::new();
+        ring.insert(packet(50, now), &mut evicted);
+        assert!(evicted.is_empty());
+        ring.insert(packet(10, now), &mut evicted);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].pn, 10);
+        assert!(ring.get(50).is_some());
     }
 }
