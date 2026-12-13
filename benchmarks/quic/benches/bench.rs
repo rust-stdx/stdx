@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use quic::proto::{
+use quic::protocol::{
     assembler::Assembler,
     frame::{self, FrameIter},
     varint::VarInt,

@@ -235,6 +235,30 @@ fn h2_frame(c: &mut Criterion) {
     group.finish();
 }
 
+fn websocket(c: &mut Criterion) {
+    let mut group = c.benchmark_group("websocket");
+    let mut buffer = vec![0u8; 1024 * 1024];
+    for size in [0usize, 3, 64, 1024, 16 * 1024, 1024 * 1024] {
+        let mut data = vec![7u8; size];
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::new("mask_offset_0", size), &size, |b, _| {
+            b.iter(|| http::bench_websocket_mask(black_box(&mut data), 0));
+        });
+        group.bench_with_input(BenchmarkId::new("mask_offset_1", size), &size, |b, _| {
+            b.iter(|| http::bench_websocket_mask(black_box(&mut data), 1));
+        });
+    }
+    let header = [0x82u8, 0x7E, 0x00, 0x7E];
+    group.bench_function("parse_header_126", |b| {
+        b.iter(|| http::bench_websocket_parse_header(black_box(&header), 64 * 1024));
+    });
+    group.throughput(Throughput::Bytes(1024));
+    group.bench_function("mask_1k_in_1m_buffer", |b| {
+        b.iter(|| http::bench_websocket_mask(black_box(&mut buffer[..1024]), 0));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     header_ops,
@@ -244,6 +268,7 @@ criterion_group!(
     h1_encode_head,
     hpack,
     qpack,
-    h2_frame
+    h2_frame,
+    websocket
 );
 criterion_main!(benches);

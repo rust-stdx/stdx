@@ -65,7 +65,7 @@ async fn our_server(retry: bool) -> (SocketAddr, quic::Endpoint) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let mut rng = SystemRandom::new();
-    let token = Arc::new(quic::proto::token::TokenKey::new(&mut rng).unwrap());
+    let token = Arc::new(quic::protocol::token::TokenKey::new(&mut rng).unwrap());
     let reset = Arc::new(quic::ResetKey::new(&mut rng).unwrap());
     let crypto = Arc::new(ServerConfigImpl::new(our_server_tls()).unwrap());
     let mut config = ServerConfig::new(crypto, token);
