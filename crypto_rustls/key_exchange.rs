@@ -477,14 +477,14 @@ pub(crate) static X25519MLKEM768: &dyn SupportedKxGroup = &crate::hybrid_key_exc
     },
 };
 
-/// TLS `NamedGroup` code point for `SecP384r1MLKEM1024` (RFC 10024).
-///
-/// rustls 0.23 does not yet have a named variant for this group, so the
-/// documented [`NamedGroup::Unknown`] fallback is used. Replace this with the
-/// named constant if a future rustls release adds one.
-const SECP384R1MLKEM1024_GROUP: NamedGroup = NamedGroup::Unknown(0x11ed);
-
 /// The `SecP384r1MLKEM1024` post-quantum hybrid group (RFC 10024).
+///
+/// `NamedGroup::secp384r1MLKEM1024` requires rustls 0.23.49 or later. Do not
+/// spell the name as `NamedGroup::Unknown(0x11ed)` instead: rustls matches
+/// groups by `NamedGroup` equality against the variant its parser produces
+/// from the wire, and `Unknown(0x11ed)` never equals
+/// `NamedGroup::secp384r1MLKEM1024`. The handshake would fail with
+/// `NoKxGroupsInCommon` (server) or `WrongGroupForKeyShare` (client).
 ///
 /// The client share is `secp384r1 public key || ML-KEM-1024 encapsulation
 /// key` and the server share is `secp384r1 public key || ML-KEM-1024
@@ -493,7 +493,7 @@ const SECP384R1MLKEM1024_GROUP: NamedGroup = NamedGroup::Unknown(0x11ed);
 pub(crate) static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &crate::hybrid_key_exchange::Hybrid {
     classical: &SECP384R1,
     post_quantum: &MlKem1024,
-    name: SECP384R1MLKEM1024_GROUP,
+    name: NamedGroup::secp384r1MLKEM1024,
     layout: crate::hybrid_key_exchange::Layout {
         classical_share_len: 97,
         post_quantum_client_share_len: PUBLIC_KEY_SIZE_1024,
@@ -504,6 +504,11 @@ pub(crate) static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &crate::hybrid_key
 
 /// TLS `NamedGroup` code point for `MLKEM1024X448`
 /// (`draft-preussmattsson-tls-mlkem1024-x448-01`, IANA value 4591/0x11EF).
+///
+/// rustls does not name this code point yet, so it is reported as
+/// `NamedGroup::Unknown`. The `advertised_group_names_decode_to_themselves`
+/// test guards against a future rustls release naming it without this crate
+/// being updated to the named variant.
 const MLKEM1024X448_GROUP: NamedGroup = NamedGroup::Unknown(0x11ef);
 
 /// The `MLKEM1024X448` post-quantum hybrid group.
@@ -849,6 +854,35 @@ mod tests {
     #[test]
     fn secp384r1_mlkem1024_uses_rfc10024_code_point() {
         assert_eq!(u16::from(SECP384R1MLKEM1024.name()), 0x11ed);
+    }
+
+    /// rustls matches key exchange groups by `NamedGroup` equality and decodes
+    /// the peer's code points with `NamedGroup::from`, which returns a named
+    /// variant for every group the rustls version in use knows about. A group
+    /// that reports `NamedGroup::Unknown(x)` for a code point rustls has named
+    /// never matches, and the handshake fails with
+    /// `PeerIncompatible::NoKxGroupsInCommon`. Every advertised name must
+    /// therefore decode to itself; this fails when a rustls update names a
+    /// code point that this crate still spells as `NamedGroup::Unknown`.
+    #[test]
+    fn advertised_group_names_decode_to_themselves() {
+        let all: [&dyn SupportedKxGroup; 6] = [
+            X25519MLKEM768,
+            SECP384R1MLKEM1024,
+            MLKEM1024X448,
+            &X448,
+            &SECP521R1,
+            &SECP256R1,
+        ];
+        for group in all {
+            let name = group.name();
+            assert_eq!(
+                NamedGroup::from(u16::from(name)),
+                name,
+                "{name:?} (0x{:04x}) is not the variant rustls decodes for this code point",
+                u16::from(name),
+            );
+        }
     }
 
     #[test]

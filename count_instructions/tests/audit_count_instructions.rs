@@ -24,6 +24,16 @@ fn run_isolated(case: &str, timeout: Duration) -> std::process::Output {
     let mut child: Child = Command::new(exe)
         .args(["--exact", &format!("child_{case}"), "--test-threads=1"])
         .env("AUDIT_CI_CHILD", case)
+        // A panic raised inside the traced closure is traced too. With
+        // `RUST_BACKTRACE` set, the default panic hook symbolizes the
+        // backtrace with addr2line/gimli, which executes tens of millions of
+        // instructions in a debug build; single-stepping them takes minutes,
+        // far longer than the timeout below. These scenarios exercise the
+        // tracer's stop state machine, not backtrace printing, so run them
+        // without backtraces however the test binary was started (CI exports
+        // `RUST_BACKTRACE=1` to get backtraces for genuine failures).
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

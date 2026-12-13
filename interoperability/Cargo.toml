@@ -15,7 +15,7 @@ repository = "https://github.com/rust-stdx/stdx"
 bytes = { version = "1", default-features = false }
 quinn = { version = "0.11.12", features = ["rustls"] }
 quiche = { version = "0.30.1" }
-rustls = { version = "0.23", default-features = false }
+rustls = { version = "0.23.49", default-features = false }
 tokio = { version = "1", default-features = false }
 
 [workspace.lints.clippy]
